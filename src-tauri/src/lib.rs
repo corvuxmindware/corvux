@@ -19,6 +19,7 @@ pub mod entitlement;
 // generated `bindings.ts` `events` object in lockstep.
 pub mod events;
 mod ios_backup;
+mod keychain_message;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(dead_code)] // disabled at runtime (decorations:false owns chrome); kept for re-enablement
 mod menu;

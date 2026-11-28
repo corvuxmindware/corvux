@@ -829,11 +829,19 @@ fn pin_for_listener(
     loaded: Result<&crate::sensitive::SecretString, &str>,
     rotate: bool,
 ) -> Result<Pin, String> {
+    // `loaded` fails on a keychain READ, or on the one-time WRITE that moves a
+    // 0.2.5-era plaintext PIN into the keychain — so don't call it a read
+    // failure, and don't stack generic advice on a message that already says
+    // what to do (a full Windows Credential Manager, field report 2026-11-28).
     let saved = loaded.map_err(|e| {
-        format!(
-            "Could not read the saved pairing PIN from the system keychain ({e}). \
-             Unlock or repair the keychain and try again."
-        )
+        if crate::keychain_message::has_advice(e) {
+            format!("Could not use the saved pairing PIN: {e}")
+        } else {
+            format!(
+                "Could not use the saved pairing PIN in the system keychain ({e}). \
+                 Unlock or repair the keychain and try again."
+            )
+        }
     })?;
     Ok(match (rotate, Pin::parse(saved)) {
         (false, Some(pin)) => pin,
@@ -969,6 +977,23 @@ mod hosting_secret_tests {
             err.contains("locked"),
             "rotate must not bypass a failed read"
         );
+    }
+
+    /// Field report 2026-11-28: the PIN migration's keychain WRITE failed
+    /// because Windows Credential Manager was full, and the panel said
+    /// "Could not read … unlock or repair the keychain" — wrong on both
+    /// counts. A store-full error must reach the user with its own advice.
+    #[test]
+    fn a_full_credential_store_is_reported_as_such_when_hosting() {
+        // The exact text the keychain layer produces for CredWriteW error 8.
+        let full = crate::keychain_message::keychain_error(
+            "set",
+            "Platform secure storage failure: Windows error code 8",
+        );
+        let err = pin_for_listener(Err(&full), false).unwrap_err();
+        assert!(err.contains("Credential Manager is full"), "{err}");
+        assert!(!err.contains("Unlock or repair"), "{err}");
+        assert!(!err.contains("Could not read"), "{err}");
     }
 
     #[test]

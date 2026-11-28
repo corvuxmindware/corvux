@@ -463,7 +463,7 @@ pub fn encode_ticket(
     let encoded = zeroize::Zeroizing::new(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()),
     );
-    Ok(format!("corvux1:{}", &*encoded).into())
+    Ok(format!("corvux1:{}", encoded.as_str()).into())
 }
 
 /// SRX layer 3: extract just the one-time [`PairingSecret`] from a ticket, if it

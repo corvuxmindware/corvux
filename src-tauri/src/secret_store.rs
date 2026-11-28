@@ -34,39 +34,88 @@
 //! from launching. Callers fall back to in-memory state when this returns
 //! `Err`.
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+// Unused in test builds too: they use the in-memory `test_store`.
+#[cfg_attr(any(target_os = "android", target_os = "ios", test), allow(dead_code))]
 const SERVICE: &str = "com.corvuxmindware.corvux";
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+// The real OS keychain. NOT compiled into test binaries: tests that build a
+// `SyncEngine` (or anything else that reaches the secret store) used to write
+// real Windows Credential Manager entries and never delete them — ~430 piled
+// up on the dev PC until Windows refused new writes (error code 8). Tests get
+// the in-memory `test_store` below instead.
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 mod imp {
     use super::SERVICE;
+    // Error wording (incl. the "Credential Manager is full" advice) lives in
+    // `keychain_message` so non-store callers can use it too.
+    use crate::keychain_message::keychain_error;
 
     pub fn get(key: &str) -> Result<Option<crate::sensitive::SecretString>, String> {
         match keyring::Entry::new(SERVICE, key)
-            .map_err(|e| format!("keyring open: {e}"))?
+            .map_err(|e| keychain_error("open", &e.to_string()))?
             .get_password()
         {
             Ok(s) => Ok(Some(s.into())),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("keyring get: {e}")),
+            Err(e) => Err(keychain_error("get", &e.to_string())),
         }
     }
 
     pub fn set(key: &str, value: &str) -> Result<(), String> {
         keyring::Entry::new(SERVICE, key)
-            .map_err(|e| format!("keyring open: {e}"))?
+            .map_err(|e| keychain_error("open", &e.to_string()))?
             .set_password(value)
-            .map_err(|e| format!("keyring set: {e}"))
+            .map_err(|e| keychain_error("set", &e.to_string()))
     }
 
     pub fn delete(key: &str) -> Result<(), String> {
         match keyring::Entry::new(SERVICE, key)
-            .map_err(|e| format!("keyring open: {e}"))?
+            .map_err(|e| keychain_error("open", &e.to_string()))?
             .delete_credential()
         {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("keyring delete: {e}")),
+            Err(e) => Err(keychain_error("delete", &e.to_string())),
         }
+    }
+}
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), test))]
+use test_store as imp;
+
+/// Process-wide in-memory secret store for test builds on desktop. Same
+/// get/set/delete contract as the keychain (a missing key is `Ok(None)`;
+/// deleting a missing key is `Ok`), shared by every test in the process the
+/// way the real keychain was, but gone when the process exits.
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), test))]
+mod test_store {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Compile-time marker: `tests::test_builds_never_touch_the_os_keychain`
+    /// names it, so routing test builds back to the real keychain fails to
+    /// compile instead of silently refilling Credential Manager.
+    pub const IN_MEMORY: bool = true;
+
+    fn map() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+        static STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        STORE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn get(key: &str) -> Result<Option<crate::sensitive::SecretString>, String> {
+        Ok(map().get(key).map(|v| v.as_str().into()))
+    }
+
+    pub fn set(key: &str, value: &str) -> Result<(), String> {
+        map().insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    pub fn delete(key: &str) -> Result<(), String> {
+        map().remove(key);
+        Ok(())
     }
 }
 
@@ -451,6 +500,24 @@ pub mod keys {
 
 #[cfg(test)]
 mod tests {
+    /// Test builds must never write the real OS keychain (see `test_store`).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn test_builds_never_touch_the_os_keychain() {
+        // Names `imp`, not `test_store`: fails to compile if `imp` is ever the
+        // keyring module in a test build.
+        const { assert!(super::imp::IN_MEMORY) };
+        let key = "test_builds_never_touch_the_os_keychain:probe";
+        assert!(super::get(key).unwrap().is_none());
+        super::set(key, "v1").unwrap();
+        assert_eq!(super::get(key).unwrap().as_deref(), Some("v1"));
+        super::set(key, "v2").unwrap();
+        assert_eq!(super::get(key).unwrap().as_deref(), Some("v2"));
+        super::delete(key).unwrap();
+        assert!(super::get(key).unwrap().is_none());
+        super::delete(key).unwrap(); // deleting a missing key is fine
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios"))]
     #[test]
     fn encrypt_decrypt_roundtrip() {

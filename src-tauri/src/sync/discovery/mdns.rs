@@ -38,7 +38,10 @@
 //!   node_id      = iroh EndpointId (NodeId), hex -- OMITTED when the
 //!                  iroh listener has not bound yet at announce time
 //!   iroh_addrs   = comma-joined `ip:port` direct UDP addresses of the
-//!                  iroh endpoint -- OMITTED alongside `node_id`
+//!                  iroh endpoint -- OMITTED alongside `node_id`. Only
+//!                  LAN addresses (the receiver drops the rest), IPv4
+//!                  first, trimmed to fit one TXT string (see
+//!                  [`txt_iroh_addrs`]).
 //!
 //! `node_id` / `iroh_addrs` exist so a LAN peer's discovery result is
 //! directly usable by iroh's dialer (`SyncEngine::feed_lan_endpoint`):
@@ -448,14 +451,69 @@ fn build_txt_properties(
     txt.insert("port".into(), port.to_string());
     if !node_id.is_empty() {
         txt.insert("node_id".into(), node_id.to_string());
-        let addrs_str = iroh_addrs
-            .iter()
-            .map(|a| a.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        txt.insert("iroh_addrs".into(), addrs_str);
+        txt.insert(TXT_IROH_ADDRS_KEY.into(), txt_iroh_addrs(iroh_addrs));
     }
     txt
+}
+
+const TXT_IROH_ADDRS_KEY: &str = "iroh_addrs";
+
+/// RFC 6763 §6.1: one TXT string (`key=value`) is length-prefixed by a single
+/// byte, so it can't exceed 255 bytes. mdns-sd 0.19 enforces this in
+/// `ServiceInfo::new` and rejects the WHOLE service if any property is over.
+const TXT_MAX_STRING_BYTES: usize = 255;
+
+/// The `iroh_addrs` value: comma-joined LAN addresses that fit one TXT string.
+///
+/// Before (audit 2026-11-28): every iroh address was joined in. A phone on
+/// Wi-Fi with mobile data up, or a PC on Wi-Fi + Ethernet, has 4–5 global
+/// IPv6 addresses; past ~244 bytes `ServiceInfo::new` failed, the announce
+/// was dropped (logged at warn/debug only), and the device vanished from LAN
+/// discovery and LAN reconnect. Now:
+///
+/// - only addresses `is_lan_addr` accepts — `parse_peer_props` on the far end
+///   drops everything else, so public addresses only burned the budget;
+/// - IPv4 private — 192.168/16 (home routers) before 10/8 before 172.16/12
+///   (where WSL / Hyper-V / Docker adapters usually sit), because iroh's
+///   sorted set would otherwise put those virtual adapters first and a host
+///   with a dozen of them could trim the real LAN address — then IPv4
+///   link-local, IPv6 unique-local, IPv6 link-local (scope ids are
+///   host-local, so least useful); stable within a group;
+/// - duplicates dropped; an address that doesn't fit is skipped (a shorter
+///   one later may still fit) and logged, so the value never exceeds the
+///   budget.
+fn txt_iroh_addrs(iroh_addrs: &[SocketAddr]) -> String {
+    let budget = TXT_MAX_STRING_BYTES - TXT_IROH_ADDRS_KEY.len() - 1; // "key="
+    let rank = |a: &SocketAddr| match a.ip() {
+        std::net::IpAddr::V4(v4) if v4.octets()[0] == 192 => 0u8,
+        std::net::IpAddr::V4(v4) if v4.octets()[0] == 10 => 1,
+        std::net::IpAddr::V4(v4) if !v4.is_link_local() => 2,
+        std::net::IpAddr::V4(_) => 3,
+        std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) != 0xfe80 => 4,
+        std::net::IpAddr::V6(_) => 5,
+    };
+    let mut candidates: Vec<&SocketAddr> =
+        iroh_addrs.iter().filter(|a| is_lan_addr(&a.ip())).collect();
+    candidates.sort_by_key(|a| rank(a));
+    let mut out = String::new();
+    let mut seen: Vec<&SocketAddr> = Vec::new();
+    for a in candidates {
+        if seen.contains(&a) {
+            continue;
+        }
+        seen.push(a);
+        let s = a.to_string();
+        let extra = if out.is_empty() { s.len() } else { s.len() + 1 };
+        if out.len() + extra > budget {
+            debug!(addr = %s, "mdns: LAN address left out of the announce (TXT size limit)");
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&s);
+    }
+    out
 }
 
 /// Pull a [`DiscoveredPeer`] out of a resolved mDNS record, or explain
@@ -816,6 +874,93 @@ mod tests {
         assert_eq!(peer.iroh_addrs, addrs);
     }
 
+    /// Audit 2026-11-28: a device with several global IPv6 addresses (phone on
+    /// Wi-Fi + mobile data, PC on Wi-Fi + Ethernet) pushed `iroh_addrs` past
+    /// the 255-byte TXT limit, so `ServiceInfo::new` rejected the whole announce
+    /// and the device vanished from LAN discovery. It must now announce, carry
+    /// its LAN addresses, and drop the public ones the receiver ignores anyway.
+    #[test]
+    fn announce_survives_many_global_ipv6_addresses() {
+        let our_id = DeviceId([0x11; 16]);
+        let peer_id = DeviceId([0x44; 16]);
+        let mut addrs: Vec<SocketAddr> = (1..=6)
+            .map(|n| format!("[2405:201:c027:81e{n}:c801:a539:dab8:b7df]:52012"))
+            .map(|s| s.parse().unwrap())
+            .collect();
+        addrs.push("49.36.181.77:52011".parse().unwrap()); // public v4
+        addrs.push("[fe80::5519:ce09:441:f800%13]:52012".parse().unwrap());
+        addrs.push("[fd00:1234::7]:52012".parse().unwrap()); // ULA
+        addrs.push("192.168.29.20:52011".parse().unwrap());
+        addrs.push("192.168.29.20:52011".parse().unwrap()); // duplicate
+
+        let untrimmed: String = addrs
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            TXT_IROH_ADDRS_KEY.len() + 1 + untrimmed.len() > TXT_MAX_STRING_BYTES,
+            "fixture must reproduce the overflow"
+        );
+
+        let txt = build_txt_properties(peer_id, "Phone", "MyBrain", 9000, &"b".repeat(64), &addrs);
+        for (k, v) in &txt {
+            assert!(k.len() + 1 + v.len() <= TXT_MAX_STRING_BYTES, "{k} is over");
+        }
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            "corvux-test-many-v6",
+            "corvux-test-many-v6.local.",
+            "",
+            9000,
+            Some(txt),
+        )
+        .expect("the announce must not be rejected");
+        let peer = parse_peer_props(info.get_properties(), our_id, "192.168.29.20".into(), 9000)
+            .unwrap()
+            .unwrap();
+        let want: Vec<SocketAddr> = vec![
+            "192.168.29.20:52011".parse().unwrap(),
+            "[fd00:1234::7]:52012".parse().unwrap(),
+            "[fe80::5519:ce09:441:f800%13]:52012".parse().unwrap(),
+        ];
+        assert_eq!(peer.iroh_addrs, want, "LAN only, IPv4 first, no duplicates");
+    }
+
+    /// Even an absurd number of LAN addresses must fit: whatever doesn't fit
+    /// is skipped, IPv4 first, and the announce is never rejected.
+    #[test]
+    fn iroh_addrs_value_never_exceeds_one_txt_string() {
+        let mut addrs: Vec<SocketAddr> = (1..=40)
+            .map(|n| {
+                format!("[fd00:aaaa:bbbb:cccc::{n:x}]:52012")
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        addrs.push("10.0.0.2:52011".parse().unwrap());
+        let value = txt_iroh_addrs(&addrs);
+        assert!(TXT_IROH_ADDRS_KEY.len() + 1 + value.len() <= TXT_MAX_STRING_BYTES);
+        assert!(value.starts_with("10.0.0.2:52011,"), "{value}");
+        assert!(txt_iroh_addrs(&[]).is_empty());
+    }
+
+    /// Audit F3: iroh's sorted set lists 10.x / 172.x virtual adapters (VPN,
+    /// WSL, Hyper-V, Docker) before the real 192.168.x LAN address. With
+    /// enough of them the budget fills up — the home-LAN address must still be
+    /// announced, and first.
+    #[test]
+    fn home_lan_address_survives_many_virtual_adapters() {
+        let mut addrs: Vec<SocketAddr> = (1..=14)
+            .map(|n| format!("172.{}.{n}.1:52011", 16 + n).parse().unwrap())
+            .collect();
+        addrs.extend((1..=4).map(|n| format!("10.{n}.0.1:52011").parse::<SocketAddr>().unwrap()));
+        addrs.push("192.168.29.20:52011".parse().unwrap());
+        let value = txt_iroh_addrs(&addrs);
+        assert!(TXT_IROH_ADDRS_KEY.len() + 1 + value.len() <= TXT_MAX_STRING_BYTES);
+        assert!(value.starts_with("192.168.29.20:52011,10."), "{value}");
+    }
+
     /// A peer that has not bound its iroh listener yet (or predates this
     /// change) omits `node_id`/`iroh_addrs` entirely. `parse_peer_props`
     /// must tolerate that -- no error, just empty iroh hints -- rather
@@ -882,7 +1027,19 @@ mod tests {
             "8.8.8.8:4001".parse().unwrap(),
         ];
         let node_id_str = "b".repeat(64);
-        let txt = build_txt_properties(peer_id, "Peer", "MyBrain", 9000, &node_id_str, &advertised);
+        // Build the TXT by hand: a rogue advertiser doesn't use our encoder
+        // (which now drops public addresses before sending), so the RECEIVER
+        // filter is what this test must exercise.
+        let mut txt = build_txt_properties(peer_id, "Peer", "MyBrain", 9000, &node_id_str, &[]);
+        txt.insert(
+            TXT_IROH_ADDRS_KEY.into(),
+            advertised
+                .iter()
+                .map(|a| a.to_string())
+                .chain(std::iter::once("[2001:db8::1]:4001".to_string()))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         let info = ServiceInfo::new(
             SERVICE_TYPE,
             "corvux-test-nonlan",
