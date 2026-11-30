@@ -33,6 +33,8 @@ mod removal_guard;
 mod scan;
 pub mod state;
 mod util;
+#[cfg(test)]
+mod version_gate_tests;
 pub mod watcher;
 
 pub use engine::SyncEngine;

@@ -518,4 +518,62 @@ mod tests {
             "advertised schemes must be exactly the provider's"
         );
     }
+
+    /// Version-gate proof, TCP/TLS twin of `engine/version_gate_tests.rs`
+    /// (iroh). Over a real pinned-TLS loopback, `recv()` rejects a frame whose
+    /// header version is not exactly `PROTOCOL_VERSION`, before decoding it.
+    /// It rejects older, newer and extreme values alike. The control frame
+    /// with our own version decodes normally.
+    #[tokio::test]
+    async fn recv_refuses_frames_from_any_other_protocol_version() {
+        let id = TlsIdentity::generate().unwrap();
+        let fp = id.fingerprint;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server_cfg = build_server_config(&id).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let versions = [
+            PROTOCOL_VERSION - 1,
+            PROTOCOL_VERSION + 1,
+            1,
+            u16::MAX,
+            PROTOCOL_VERSION,
+        ];
+
+        let server = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let mut seen = Vec::new();
+            for _ in 0..versions.len() {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (mut t, _) = TcpTlsTransport::accept(&acceptor, tcp, fp).await.unwrap();
+                seen.push(t.recv().await);
+            }
+            seen
+        });
+
+        let mut clients = Vec::new();
+        for v in versions {
+            let mut client = TcpTlsTransport::connect(addr, fp).await.unwrap();
+            let ping = protocol::encode(&Message::Ping).unwrap();
+            write_frame(&mut client.writer, v, &ping).await.unwrap();
+            clients.push(client); // keep open until the server has read it
+        }
+
+        let seen = server.await.unwrap();
+        for (v, got) in versions.into_iter().zip(seen) {
+            if v == PROTOCOL_VERSION {
+                assert!(matches!(got, Ok(Message::Ping)), "control: {got:?}");
+            } else {
+                assert!(
+                    matches!(
+                        got,
+                        Err(TransportError::UnsupportedProtocolVersion { expected, found })
+                            if expected == PROTOCOL_VERSION && found == v
+                    ),
+                    "v{v} must be refused, got {got:?}"
+                );
+            }
+        }
+        drop(clients);
+    }
 }
