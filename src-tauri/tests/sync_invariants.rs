@@ -294,6 +294,27 @@ fn syn_i4_no_new_untracked_spawns_in_sync() {
     );
 }
 
+/// SYN-I4 (OS threads): the ratchet above counts `tokio::spawn` only, so an
+/// OS thread on the sync surface would escape it. Pinned: exactly one, the
+/// iOS roost poller (FW-1). It is not an engine task — it is shared with the
+/// index watcher and exits when its LAST subscription drops; the engine's own
+/// subscription is dropped synchronously in `stop()`, so nothing is delivered
+/// to a stopped engine. A new OS thread needs the same answer to "who stops
+/// this, and what can it touch after stop()?".
+#[test]
+fn syn_i4_os_threads_on_sync_surface_are_pinned() {
+    let baseline: BTreeMap<&str, usize> = BTreeMap::from([("src/sync/engine/poll_watcher.rs", 1)]);
+    run_ratchet(
+        "SYN-I4 OS thread",
+        &["thread::spawn", "thread::Builder"],
+        &baseline,
+        "An OS thread on the sync surface is outside the engine's TaskTracker, so stop() \
+         doesn't drain it. Prefer `SyncEngine::spawn_tracked` (or `spawn_blocking` awaited in \
+         place). If a dedicated thread is truly needed, add a baseline entry WITH its \
+         stop/ownership story.",
+    );
+}
+
 /// SYN-I4: roost switching and sync init share one lock order. This is a
 /// source-level guard because the old AB/BA cycle required a rare interleaving
 /// and ordinary async tests could pass thousands of times without scheduling

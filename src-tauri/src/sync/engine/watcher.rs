@@ -1,9 +1,17 @@
 //! Roost file watcher.
 //!
-//! Wraps `notify-debouncer-full` to emit [`LocalChange`] events for markdown
-//! files inside the roost. The watcher runs on a blocking thread (notify's
-//! native handler); events are bridged to async code via a bounded Tokio
-//! channel; overflow requests a rescan without blocking the native callback.
+//! Emits [`LocalChange`] events for markdown files inside the roost. Two
+//! backends, chosen per target by [`WatchBackend::for_target`]:
+//!
+//! - **Native** (macOS FSEvents, Linux/Android inotify, Windows
+//!   ReadDirectoryChangesW): wraps `notify-debouncer-full`. The watcher runs
+//!   on notify's own thread.
+//! - **Poll** (iOS and the BSDs, where notify would be kqueue — one open
+//!   descriptor per file, plus leaks; the 2026-11-30 iOS EMFILE): see
+//!   [`super::poll_watcher`]. O(1) descriptors at any roost size.
+//!
+//! Both feed the same [`classify`] filter and the same bounded Tokio channel;
+//! overflow requests a rescan without blocking the producer.
 //!
 //! # Filtering
 //!
@@ -86,6 +94,38 @@ pub(crate) const LOCAL_CHANGE_CAPACITY: usize = 1024;
 struct Overflow {
     pending: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
+    /// Consecutive failed rescan passes. Spaces retries out exponentially
+    /// (see [`rescan_spacing`]) so a persistent failure (EMFILE, an
+    /// unreadable roost) is retried about once a minute, not once a second.
+    failures: std::sync::atomic::AtomicU32,
+}
+
+/// Minimum gap between two rescans: 1 s, doubling per consecutive failed
+/// pass, capped at 60 s.
+fn rescan_spacing(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.min(6)).min(Duration::from_secs(60))
+}
+
+impl Overflow {
+    fn request(&self) {
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    fn failed(&self) {
+        // Saturating: the spacing is capped long before this could wrap.
+        let _ = self.failures.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |n| Some(n.saturating_add(1)),
+        );
+        self.request();
+    }
+
+    fn succeeded(&self) {
+        self.failures.store(0, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -124,10 +164,7 @@ pub(crate) fn change_channel() -> (ChangeSender, ChangeReceiver) {
 
 impl ChangeSender {
     fn request_rescan(&self) {
-        self.overflow
-            .pending
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.overflow.notify.notify_one();
+        self.overflow.request();
     }
 
     fn send(&self, change: LocalChange) -> Result<(), ()> {
@@ -140,29 +177,60 @@ impl ChangeSender {
             }
         }
     }
+
+    /// Deliver already-classified changes, stopping early once a rescan is
+    /// pending (the rescan covers the rest — same rule as the native
+    /// handler). `Err` only when the receiver has shut down.
+    pub(super) fn deliver(&self, changes: impl IntoIterator<Item = LocalChange>) -> Result<(), ()> {
+        for change in changes {
+            if self
+                .overflow
+                .pending
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            self.send(change)?;
+        }
+        Ok(())
+    }
 }
 
-/// Owned, cloneable handle that lets a task OTHER than the intake loop ask for
-/// another rescan (the engine runs the overflow reconcile off the loop, so it
-/// can no longer call `ChangeReceiver::request_rescan` when a pass fails).
+/// Owned, cloneable handle that lets a task OTHER than the intake loop report
+/// the outcome of a rescan pass (the engine runs the overflow reconcile off
+/// the loop). A failure asks for another pass, spaced by [`rescan_spacing`].
 #[derive(Clone)]
 pub(crate) struct RescanRequester(std::sync::Arc<Overflow>);
 
 impl RescanRequester {
-    pub(crate) fn request(&self) {
-        self.0
-            .pending
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.0.notify.notify_one();
+    /// The pass failed: retry, backing off.
+    pub(crate) fn failed(&self) {
+        self.0.failed();
+    }
+
+    /// The pass completed: reset the backoff.
+    pub(crate) fn succeeded(&self) {
+        self.0.succeeded();
     }
 }
 
 impl ChangeReceiver {
+    /// Ask for a rescan as if the channel had overflowed. Production paths
+    /// report pass outcomes via [`Self::rescan_failed`] / [`Self::rescan_succeeded`].
+    #[cfg(test)]
     pub(crate) fn request_rescan(&self) {
-        self.overflow
-            .pending
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.overflow.notify.notify_one();
+        self.overflow.request();
+    }
+
+    /// The rescan pass this loop ran failed: retry, backing off.
+    pub(crate) fn rescan_failed(&self) {
+        self.overflow.failed();
+    }
+
+    /// The rescan pass this loop ran completed (or was not needed): reset the
+    /// backoff.
+    pub(crate) fn rescan_succeeded(&self) {
+        self.overflow.succeeded();
     }
 
     /// A handle for requesting a rescan from another task. See [`RescanRequester`].
@@ -178,7 +246,11 @@ impl ChangeReceiver {
                 .load(std::sync::atomic::Ordering::Acquire)
             {
                 if let Some(last) = self.last_rescan {
-                    tokio::time::sleep_until(last + Duration::from_secs(1)).await;
+                    let failures = self
+                        .overflow
+                        .failures
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    tokio::time::sleep_until(last + rescan_spacing(failures)).await;
                 }
                 self.overflow
                     .pending
@@ -224,16 +296,80 @@ pub(crate) async fn list_watchable_paths(
     Ok(paths.into_iter().map(|(rel, full)| (full, rel)).collect())
 }
 
+/// Which mechanism a [`RoostWatcher`] uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchBackend {
+    /// `notify` (FSEvents / inotify / ReadDirectoryChangesW).
+    Native,
+    /// [`super::poll_watcher`]: O(1) descriptors at any roost size.
+    Poll,
+}
+
+impl WatchBackend {
+    /// The backend for this build target. Where notify would be kqueue (one
+    /// descriptor per watched path, plus leaks — `fs_watch::PER_FILE_FD_WATCHER`)
+    /// this MUST be `Poll`.
+    pub(crate) const fn for_target() -> Self {
+        if crate::fs_watch::PER_FILE_FD_WATCHER {
+            Self::Poll
+        } else {
+            Self::Native
+        }
+    }
+}
+
 /// Handle on a running watcher. Drop to stop.
 pub struct RoostWatcher {
-    _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    _backend: Backend,
+}
+
+enum Backend {
+    Native {
+        _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    },
+    Poll {
+        _poller: super::poll_watcher::PollWatch,
+    },
 }
 
 impl RoostWatcher {
-    /// Start watching `roost` recursively. Change events are pushed onto
-    /// `out`. Returns a handle that must be kept alive for the watcher to
-    /// run — dropping it stops the watcher.
+    /// Start watching `roost` recursively with this target's backend
+    /// ([`WatchBackend::for_target`]). Change events are pushed onto `out`.
+    /// Returns a handle that must be kept alive for the watcher to run —
+    /// dropping it stops the watcher.
     pub fn start(roost: PathBuf, out: ChangeSender) -> Result<Self, StoreError> {
+        Self::start_with(WatchBackend::for_target(), roost, out)
+    }
+
+    /// [`Self::start`] with an explicit backend (tests drive `Poll` on
+    /// desktop hosts). Production code calls [`Self::start`].
+    pub(crate) fn start_with(
+        backend: WatchBackend,
+        roost: PathBuf,
+        out: ChangeSender,
+    ) -> Result<Self, StoreError> {
+        let backend = match backend {
+            WatchBackend::Native => Backend::Native {
+                _debouncer: Self::start_native(roost, out)?,
+            },
+            WatchBackend::Poll => Backend::Poll {
+                _poller: super::poll_watcher::subscribe(roost, out)?,
+            },
+        };
+        debug!("watcher started");
+        Ok(Self { _backend: backend })
+    }
+
+    fn start_native(
+        roost: PathBuf,
+        out: ChangeSender,
+    ) -> Result<Debouncer<notify::RecommendedWatcher, RecommendedCache>, StoreError> {
+        // Never on a per-file-descriptor (kqueue) target: see `for_target`.
+        if crate::fs_watch::PER_FILE_FD_WATCHER {
+            return Err(StoreError::Io(std::io::Error::other(
+                "the native watcher is kqueue on this target; use the poll backend",
+            )));
+        }
         let roost_for_handler = roost.clone();
         let mut debouncer =
             new_debouncer(DEBOUNCE, None, move |res: DebounceEventResult| match res {
@@ -277,11 +413,7 @@ impl RoostWatcher {
         debouncer
             .watch(&roost, RecursiveMode::Recursive)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
-        debug!(roost = %roost.display(), "watcher started");
-        Ok(Self {
-            _debouncer: debouncer,
-        })
+        Ok(debouncer)
     }
 }
 
@@ -290,7 +422,7 @@ impl RoostWatcher {
 /// Called on every raw event; fast-path must be cheap. Path filtering runs
 /// first (pure string work); only surviving events touch the `NotePath`
 /// normalizer which does a `canonicalize` syscall.
-fn classify(roost: &Path, path: &Path, kind: &notify::EventKind) -> Option<LocalChange> {
+pub(super) fn classify(roost: &Path, path: &Path, kind: &notify::EventKind) -> Option<LocalChange> {
     use notify::EventKind::*;
     match kind {
         Create(_) | Modify(_) => {
@@ -355,7 +487,7 @@ fn make_removed(roost: &Path, path: &Path) -> Option<LocalChange> {
     })
 }
 
-fn make_removed_prefix(roost: &Path, path: &Path) -> Option<LocalChange> {
+pub(super) fn make_removed_prefix(roost: &Path, path: &Path) -> Option<LocalChange> {
     Some(LocalChange::RemovedPrefix {
         prefix: NotePath(removed_rel(roost, path)?),
     })
@@ -389,7 +521,7 @@ pub(crate) fn is_corvux_carveout(rel_str: &str) -> bool {
 /// files. Split out from [`is_watchable`] so removal handling can reuse the
 /// location filter *without* the markdown-extension gate — a deleted folder
 /// has no `.md` extension but its removal still matters for sync.
-fn is_ignored_location(roost: &Path, path: &Path) -> bool {
+pub(super) fn is_ignored_location(roost: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(roost) else {
         return true; // outside the roost
     };
@@ -441,7 +573,7 @@ fn has_markdown_ext(path: &Path) -> bool {
 /// Cheap pre-filter for create/modify events: a syncable markdown file in a
 /// non-ignored location. Removals use [`is_ignored_location`] +
 /// [`has_markdown_ext`] directly so directory deletes still get through.
-fn is_watchable(roost: &Path, path: &Path) -> bool {
+pub(super) fn is_watchable(roost: &Path, path: &Path) -> bool {
     !is_ignored_location(roost, path) && has_markdown_ext(path)
 }
 
@@ -672,6 +804,83 @@ mod tests {
             }
             other => panic!("expected Modified, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rescan_spacing_backs_off_and_caps_at_a_minute() {
+        assert_eq!(rescan_spacing(0), Duration::from_secs(1));
+        assert_eq!(rescan_spacing(1), Duration::from_secs(2));
+        assert_eq!(rescan_spacing(5), Duration::from_secs(32));
+        assert_eq!(rescan_spacing(6), Duration::from_secs(60));
+        assert_eq!(rescan_spacing(u32::MAX), Duration::from_secs(60));
+    }
+
+    /// The 2026-11-30 report showed a failing reconcile retried every second
+    /// for minutes (EMFILE). Failures now back off; a success resets.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rescans_back_off_and_success_resets() {
+        let (_tx, mut rx) = change_channel();
+        rx.request_rescan();
+        assert!(matches!(rx.recv().await, Some(WatcherEvent::Rescan)));
+
+        let mut last = tokio::time::Instant::now();
+        for expected in [2, 4, 8] {
+            rx.rescan_failed();
+            assert!(matches!(rx.recv().await, Some(WatcherEvent::Rescan)));
+            let now = tokio::time::Instant::now();
+            assert_eq!(now - last, Duration::from_secs(expected));
+            last = now;
+        }
+        // The engine's off-loop requester shares the same counter.
+        let requester = rx.rescan_requester();
+        requester.succeeded();
+        rx.request_rescan();
+        assert!(matches!(rx.recv().await, Some(WatcherEvent::Rescan)));
+        assert_eq!(tokio::time::Instant::now() - last, Duration::from_secs(1));
+        last = tokio::time::Instant::now();
+        requester.failed();
+        assert!(matches!(rx.recv().await, Some(WatcherEvent::Rescan)));
+        assert_eq!(tokio::time::Instant::now() - last, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn backend_follows_the_per_descriptor_policy() {
+        let expected = if crate::fs_watch::PER_FILE_FD_WATCHER {
+            WatchBackend::Poll
+        } else {
+            WatchBackend::Native
+        };
+        assert_eq!(WatchBackend::for_target(), expected);
+    }
+
+    /// The poll backend behind the public `RoostWatcher` handle: same
+    /// classification as native (`.corvux/` internals ignored), and dropping
+    /// the handle stops it. Uses production timing (first poll ≈ 5 s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_backend_via_roost_watcher_reports_notes_and_ignores_internals() {
+        let tmp = tempdir().unwrap();
+        let roost = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(roost.join(".corvux/sync/docs")).unwrap();
+        let (tx, mut rx) = change_channel();
+        let watcher = RoostWatcher::start_with(WatchBackend::Poll, roost.clone(), tx).unwrap();
+        std::fs::write(roost.join(".corvux/sync/docs/a.automerge"), b"x").unwrap();
+        std::fs::write(roost.join("real.md"), "body").unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("poll backend should report within one interval")
+            .expect("channel open");
+        match got {
+            WatcherEvent::Change(LocalChange::Modified { path, .. }) => {
+                assert_eq!(path.0, "real.md")
+            }
+            other => panic!("expected Modified(real.md), got {other:?}"),
+        }
+        drop(watcher);
+        // Sender side dropped with the last subscription: the channel closes.
+        let closed = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("receiver resolves once the poller is gone");
+        assert!(closed.is_none(), "no events after drop: {closed:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

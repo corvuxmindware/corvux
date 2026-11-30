@@ -8,6 +8,8 @@ mod commands;
 // private where their `pub` decls already restrict reach.
 pub mod db;
 mod diagnostics;
+mod fd_limit;
+mod fs_watch;
 // `pub` so the (future) paid code paths — sync relay enqueue, hosted-AI
 // provider — and QA tooling can ask `entitlement::allows(..)`. Public-API
 // status also keeps the seam from tripping dead_code while no caller exists
@@ -196,6 +198,21 @@ pub fn run() {
             .with(tracing_subscriber::fmt::layer().with_target(true))
             .with(capture_layer.clone())
             .try_init();
+    }
+
+    // Descriptor headroom (iOS starts at a soft limit of 256). Defence in
+    // depth for bursts; see `fd_limit` and `fs_watch` for the structural fix.
+    match fd_limit::raise_soft_limit() {
+        Some((before, after)) => tracing::info!(
+            before = before.soft,
+            after = after.soft,
+            "raised the open-file limit"
+        ),
+        None => {
+            if let Some(limit) = fd_limit::current() {
+                tracing::info!(soft = limit.soft, "open-file limit unchanged");
+            }
+        }
     }
 
     // Panic handler — log crashes to a file so they're not silent in release.

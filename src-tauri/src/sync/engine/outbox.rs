@@ -19,11 +19,20 @@ use tracing::{debug, info, warn};
 
 use crate::sync::identity::DeviceId;
 use crate::sync::protocol::NotePath;
+use crate::sync::store::outbox_store::SettleOutcome;
 
 use super::engine::SyncEngine;
 use super::peer::PeerHandle;
 use super::state::SyncEvent;
 use super::util::{clone_handle, now_millis};
+
+/// Queue pushes in flight at once (see `attempt_outbox_delivery`). Small on
+/// purpose: each may hold a socket, and the queue is one host.
+pub(super) const QUEUE_PUSH_CONCURRENCY: usize = 4;
+
+/// After a failed push to a peer, its other pushes are skipped for this long
+/// (they stay durable in the outbox; the 60 s drainer retries when due).
+pub(super) const QUEUE_PEER_HOLDOFF: Duration = Duration::from_secs(30);
 
 /// How often the periodic drainer re-attempts due outbox entries. Shorter
 /// than the queue *pull* interval (5m): a push that failed on a transient
@@ -77,25 +86,125 @@ impl SyncEngine {
     /// Attempt to deliver one outbox entry through the queue. On success
     /// (`try_queue_push` returns `Ok(true)`) the entry is cleared; on any
     /// failure the attempt counter is bumped and the backoff advances.
+    ///
+    /// At most [`QUEUE_PUSH_CONCURRENCY`] run at once, whoever calls (the two
+    /// spawning fan-outs and the drainer): each push can hold its own socket.
+    /// Waiting callers are cancel-safe — the spawners `select!` on the engine
+    /// token, and the intent stays durable in the outbox either way.
+    ///
+    /// After the wait, the attempt is re-validated: skipped if the engine
+    /// stopped, if this peer's last push failed within
+    /// [`QUEUE_PEER_HOLDOFF`], or if the intent is no longer due (delivered,
+    /// or backed off by another attempt). Skipped intents stay in the outbox
+    /// and the drainer retries them when due.
     pub(super) async fn attempt_outbox_delivery(&self, device: DeviceId, note: NotePath) {
+        let Ok(_slot) = self.inner.queue_push_slots.acquire().await else {
+            return; // never closed; nothing to do if it were
+        };
+        if self.is_stopped() || self.queue_peer_held_off(device) {
+            return;
+        }
+        if !self
+            .inner
+            .outbox
+            .lock()
+            .await
+            .is_due(device, &note, now_millis())
+        {
+            return;
+        }
+        self.push_outbox_entry(device, note).await;
+    }
+
+    /// The push itself. Callers hold a `queue_push_slots` permit.
+    async fn push_outbox_entry(&self, device: DeviceId, note: NotePath) {
+        // Read the intent's generation BEFORE `try_queue_push` snapshots the
+        // doc. A local edit commits to the DocStore before it enqueues, so an
+        // enqueue seen here is covered by the snapshot; one that lands after
+        // this read bumps the generation, and settling below then keeps the
+        // intent instead of clearing an edit this push didn't carry.
+        let Some(generation) = self.inner.outbox.lock().await.generation(device, &note) else {
+            return; // delivered or cleared meanwhile
+        };
         match self.try_queue_push(device, note.clone()).await {
             Ok(true) => {
-                let removed = {
-                    let mut outbox = self.inner.outbox.lock().await;
-                    outbox.remove(device, &note).unwrap_or(false)
-                };
-                if removed {
-                    self.emit_outbox_status().await;
-                }
+                self.set_queue_peer_failed(device, false);
+                self.settle_successful_push(device, &note, generation).await;
             }
             // `Ok(false)` = push failed / peer not deliverable; `Err` =
             // encode/crypto failure. Either way back off and retry later;
             // a permanently-stuck entry is eventually TTL-reaped in drain.
             Ok(false) | Err(_) => {
+                self.set_queue_peer_failed(device, true);
                 let mut outbox = self.inner.outbox.lock().await;
                 let _ = outbox.record_failure(device, &note, now_millis());
             }
         }
+    }
+
+    /// Clear the intent a successful push covered, unless a newer edit was
+    /// enqueued after the push read `generation` (then it stays, due now).
+    pub(super) async fn settle_successful_push(
+        &self,
+        device: DeviceId,
+        note: &NotePath,
+        generation: u64,
+    ) {
+        let outcome = {
+            let mut outbox = self.inner.outbox.lock().await;
+            outbox
+                .remove_if_generation(device, note, generation, now_millis())
+                .unwrap_or(SettleOutcome::Absent)
+        };
+        match outcome {
+            SettleOutcome::Removed => self.emit_outbox_status().await,
+            SettleOutcome::Superseded => {
+                debug!("queue push superseded by a newer edit; intent kept for re-push");
+            }
+            SettleOutcome::Absent => {}
+        }
+    }
+
+    /// Did a push to `device` fail within [`QUEUE_PEER_HOLDOFF`]?
+    pub(super) fn queue_peer_held_off(&self, device: DeviceId) -> bool {
+        let failed_at = self
+            .inner
+            .queue_peer_failed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        failed_at
+            .get(&device)
+            .is_some_and(|at| at.elapsed() < QUEUE_PEER_HOLDOFF)
+    }
+
+    pub(super) fn set_queue_peer_failed(&self, device: DeviceId, failed: bool) {
+        let mut failed_at = self
+            .inner
+            .queue_peer_failed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if failed {
+            failed_at.insert(device, std::time::Instant::now());
+        } else {
+            failed_at.remove(&device);
+        }
+    }
+
+    /// The user's "Retry pending now": one [`Self::drain_outbox`] pass run as a
+    /// TRACKED engine task and awaited. Called without holding `state.engine`
+    /// (pushes queue behind the push slots, which would block sync_stop /
+    /// unpair), so it must be one of the tasks `stop()` cancels and waits for:
+    /// otherwise an in-flight push could finish after a stop and flush the old
+    /// engine's outbox over a restarted engine's file.
+    pub async fn drain_outbox_now(&self) {
+        let engine = self.clone();
+        let pass = self.spawn_tracked(move |token| async move {
+            tokio::select! {
+                _ = token.cancelled() => {}
+                _ = engine.drain_outbox() => {}
+            }
+        });
+        let _ = pass.await;
     }
 
     /// Reap expired entries, then re-attempt every entry whose backoff has
@@ -126,6 +235,11 @@ impl SyncEngine {
         }
         debug!(count = due.len(), "drain_outbox: attempting delivery");
         for (device, note) in due {
+            // Belt and braces: every drain runs as a tracked task and is
+            // cancelled by stop(); don't even start another push once stopped.
+            if self.is_stopped() {
+                break;
+            }
             self.attempt_outbox_delivery(device, note).await;
         }
         self.emit_outbox_status().await;

@@ -267,6 +267,16 @@ pub(super) struct SyncEngineInner {
     pub(super) watcher: Mutex<Option<RoostWatcher>>,
     /// Cap delayed deletion verifications before spawning, not inside a task.
     tombstone_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent queue pushes (`attempt_outbox_delivery`, every caller).
+    /// Each in-flight push can hold its own HTTPS socket, and a bulk change
+    /// spawns one push per (offline peer, note) — uncapped, a 2,000-note
+    /// burst could open thousands of sockets and exhaust descriptors.
+    pub(super) queue_push_slots: tokio::sync::Semaphore,
+    /// When each peer's last queue push failed. One failure holds off that
+    /// peer's other pushes for `outbox::QUEUE_PEER_HOLDOFF` — a 2,000-note
+    /// burst to an unreachable queue costs one timeout, not 2,000 serialised
+    /// ones. Held-off intents stay durable in the outbox; the drainer retries.
+    pub(super) queue_peer_failed_at: std::sync::Mutex<HashMap<DeviceId, std::time::Instant>>,
 
     /// SY-2: the notes whose file this engine has actually seen on disk. A
     /// rescan may turn a missing note into a tombstone only if it is in here;
@@ -650,6 +660,10 @@ impl SyncEngine {
                 outbox_drain_task: Mutex::new(None),
                 watcher: Mutex::new(None),
                 tombstone_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+                queue_push_slots: tokio::sync::Semaphore::new(
+                    super::outbox::QUEUE_PUSH_CONCURRENCY,
+                ),
+                queue_peer_failed_at: std::sync::Mutex::new(HashMap::new()),
                 disk_seen: super::disk_seen::DiskSeen::default(),
                 overflow_gate: OverflowGate::default(),
                 removal_guard: super::removal_guard::RemovalGuard::default(),
@@ -1584,10 +1598,13 @@ impl SyncEngine {
                 tokio::select! {
                     // Engine stopping: the guard reopens the gate on the way out.
                     _ = token.cancelled() => break,
-                    result = engine.reconcile_watcher_overflow() => {
-                        if let Err(error) = result {
+                    result = engine.reconcile_watcher_overflow() => match result {
+                        Ok(()) => retry.succeeded(),
+                        Err(error) => {
+                            // Backs off (1 s doubling to 60 s) so a persistent
+                            // failure such as EMFILE isn't retried every second.
                             warn!(%error, "watcher overflow reconciliation failed; retrying");
-                            retry.request();
+                            retry.failed();
                         }
                     }
                 }
@@ -1699,13 +1716,20 @@ impl SyncEngine {
         // "Rescan" to push the current state to peers, and remote edits
         // still flow in via Automerge. Log a warning and continue with no
         // live watcher instead of refusing to start the engine.
-        match RoostWatcher::start(self.inner.roost.clone(), tx) {
-            Ok(watcher) => {
+        // Arming can walk the whole roost (the poll backend's baseline on
+        // iOS), so it runs on the blocking pool, not this async worker. It is
+        // awaited right here — not a detached task (SYN-I4).
+        let roost = self.inner.roost.clone();
+        match tokio::task::spawn_blocking(move || RoostWatcher::start(roost, tx)).await {
+            Ok(Ok(watcher)) => {
                 *guard = Some(watcher);
                 info!(roost = %self.inner.roost.display(), "watcher: started");
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!(roost = %self.inner.roost.display(), error = %e, "watcher: unavailable on this roost (likely SAF/content URI) — falling back to manual Rescan only");
+            }
+            Err(e) => {
+                warn!(error = %e, "watcher: start task failed — falling back to manual Rescan only");
             }
         }
         drop(guard);
@@ -2551,6 +2575,139 @@ mod tests {
             0,
             "reset_docstore must clear stale outbox intents"
         );
+        a.stop().await.unwrap();
+    }
+
+    /// FW-1 / audit M2: queue pushes wait for one of `QUEUE_PUSH_CONCURRENCY`
+    /// slots, so a burst queues up. Each must re-validate after the wait: a
+    /// peer whose push just failed is held off, and an intent another attempt
+    /// backed off is not pushed again — otherwise a 2,000-note burst to an
+    /// unreachable queue serialises 2,000 timeouts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_push_rechecks_due_and_peer_holdoff_after_waiting() {
+        let (a, _v, b_device) = engine_with_one_stuck_intent().await;
+        let note = NotePath("o.md".into());
+        for _ in 0..500 {
+            if a.queue_peer_held_off(b_device) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            a.queue_peer_held_off(b_device),
+            "a failed push holds the peer off"
+        );
+        let now = super::super::util::now_millis();
+        assert!(
+            !a.inner.outbox.lock().await.is_due(b_device, &note, now),
+            "the failure backed the intent off"
+        );
+        // Held off → skipped. Then not held off but not due → skipped too.
+        a.attempt_outbox_delivery(b_device, note.clone()).await;
+        a.set_queue_peer_failed(b_device, false);
+        a.attempt_outbox_delivery(b_device, note.clone()).await;
+        // One recorded failure retries at +30 s; a second would push it to
+        // +60 s, so "due at +31 s" proves neither call attempted a push.
+        assert!(
+            a.inner
+                .outbox
+                .lock()
+                .await
+                .is_due(b_device, &note, now + 31_000),
+            "no further push was attempted"
+        );
+        a.stop().await.unwrap();
+    }
+
+    /// Wait until the fixture's own failed push has settled (it records the
+    /// failure and holds the peer off), so it can't race a test's assertions.
+    async fn wait_for_fixture_push_to_fail(a: &SyncEngine, b_device: DeviceId) {
+        for _ in 0..500 {
+            if a.queue_peer_held_off(b_device) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the fixture's push never failed");
+    }
+
+    /// Audit D1: "Retry pending now" runs outside `state.engine`, so it must be
+    /// a tracked task that `stop()` cancels. Here the drain is parked waiting
+    /// for a push slot (all held by the test); `stop()` must return AND
+    /// unblock the caller. An untracked drain would stay parked on the slot
+    /// forever, so the caller's handle would never finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_drain_is_a_tracked_task_that_stop_cancels() {
+        let (a, _v, b_device) = engine_with_one_stuck_intent().await;
+        wait_for_fixture_push_to_fail(&a, b_device).await;
+        let note = NotePath("o.md".into());
+        // Make the intent due again and the peer pushable, so the drain
+        // really tries to push it.
+        a.set_queue_peer_failed(b_device, false);
+        a.inner
+            .outbox
+            .lock()
+            .await
+            .make_due(b_device, &note, super::super::util::now_millis());
+        let slots = a
+            .inner
+            .queue_push_slots
+            .acquire_many(super::super::outbox::QUEUE_PUSH_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let drain = {
+            let a = a.clone();
+            tokio::spawn(async move { a.drain_outbox_now().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!drain.is_finished(), "the drain is parked on a push slot");
+        tokio::time::timeout(std::time::Duration::from_secs(5), a.stop())
+            .await
+            .expect("stop() returns while the drain waits for a slot")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), drain)
+            .await
+            .expect("stop() cancelled the parked drain")
+            .unwrap();
+        drop(slots);
+        assert!(
+            !a.queue_peer_held_off(b_device),
+            "the cancelled drain attempted no push"
+        );
+    }
+
+    /// Audit (final pass) MEDIUM: a push that snapshotted the doc before a
+    /// newer local edit was enqueued must not clear that edit's intent when it
+    /// succeeds. Otherwise the newer edit has no durable delivery record and
+    /// reaches an offline peer only after yet another edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_push_keeps_an_intent_superseded_by_a_newer_edit() {
+        use super::super::util::now_millis;
+        let (a, _v, b_device) = engine_with_one_stuck_intent().await;
+        wait_for_fixture_push_to_fail(&a, b_device).await;
+        let note = NotePath("o.md".into());
+        let pushed = a.inner.outbox.lock().await.generation(b_device, &note);
+        let pushed = pushed.expect("the fixture left an intent");
+        // A newer edit is enqueued while that push is in flight.
+        a.inner
+            .outbox
+            .lock()
+            .await
+            .enqueue(b_device, &note, now_millis())
+            .unwrap();
+        a.settle_successful_push(b_device, &note, pushed).await;
+        let newer = {
+            let outbox = a.inner.outbox.lock().await;
+            assert!(
+                outbox.is_due(b_device, &note, now_millis()),
+                "the newer edit stays pending and is due now"
+            );
+            outbox.generation(b_device, &note).unwrap()
+        };
+        assert_ne!(newer, pushed);
+        // The push that carries the newer edit settles it.
+        a.settle_successful_push(b_device, &note, newer).await;
+        assert_eq!(a.outbox_pending_total().await, 0);
         a.stop().await.unwrap();
     }
 

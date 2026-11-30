@@ -316,6 +316,9 @@ fn build_header() -> String {
         std::env::consts::FAMILY
     );
     let _ = writeln!(out, "Generated: {}", format_now());
+    // Descriptor usage vs. limit: an exhaustion (EMFILE) shows up here
+    // directly instead of being inferred from error spam.
+    let _ = writeln!(out, "{}", crate::fd_limit::diagnostic_line());
     out
 }
 

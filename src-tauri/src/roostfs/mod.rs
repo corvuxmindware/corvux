@@ -19,6 +19,7 @@ use thiserror::Error;
 
 pub(crate) mod atomic;
 pub mod native;
+pub(crate) mod observe;
 pub mod trash;
 pub mod validated;
 pub mod walk;

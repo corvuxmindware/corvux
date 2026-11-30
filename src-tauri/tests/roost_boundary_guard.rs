@@ -399,6 +399,7 @@ fn scan_flat(dirs: &[&str], needles: &[&str]) -> BTreeMap<String, usize> {
 /// "any cfg mentioning test" rule hid its 9 sites.
 const RAW_FS_BASELINE_TOP: &[(&str, usize, &str)] = &[
     ("diagnostics.rs", 9, "APP-PRIVATE: session marker + crash.log tail under app-data (read, stat, rotate); never a roost path"),
+    ("fd_limit.rs", 1, "PROCESS-INTROSPECTION: lists /dev/fd (/proc/self/fd) to count this process's open descriptors for the diagnostic report (FW-1); never a roost path"),
     ("ios_backup.rs", 1, "APP-PRIVATE: creates app-data/secrets and app-data/sync so the iCloud-backup-exclusion flag can be set"),
     ("lib.rs", 7, "APP-PRIVATE: crash.log rotation next to the panic hook, and settings.json read at startup, both in app-data"),
     ("paths.rs", 21, "APP-PRIVATE: app-data index dirs (roost_db_dir, marker, legacy migration, orphan GC) and the legacy model/crash-log/secret migrations; a roost folder is touched only through sync/vault_id.rs (read-only lookup for GC, RF-6)"),

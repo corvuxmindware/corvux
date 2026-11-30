@@ -26,14 +26,23 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Kept alive in Tauri's managed state so the watcher lives for the
 /// lifetime of the open roost.
 pub struct SkillWatcher {
-    _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    _inner: WatchHandle,
+}
+
+enum WatchHandle {
+    Native {
+        _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    },
+    /// `fs_watch::PER_FILE_FD_WATCHER` targets (iOS): notify would be kqueue
+    /// (one descriptor per file, leaking on every atomic save).
+    Poll { _poller: crate::fs_watch::DirPoller },
 }
 
 /// Spawn a watcher that refreshes `registry` whenever a SKILL.md
 /// changes under either provided directory. Refresh is run on the
-/// caller's thread (the debouncer's callback), not async — refresh is
-/// fast (single fs read pass), and avoiding `tokio::spawn` keeps the
-/// watcher useful from sync test contexts.
+/// watcher's own thread (the debouncer's callback, or the poller's), not
+/// async — refresh is fast (single fs read pass), and avoiding
+/// `tokio::spawn` keeps the watcher useful from sync test contexts.
 pub fn spawn_watcher(
     registry: Arc<SkillRegistry>,
     roost_skills_dir: Option<PathBuf>,
@@ -42,44 +51,56 @@ pub fn spawn_watcher(
     let reg_for_cb = registry.clone();
     let roost_for_cb = roost_skills_dir.clone();
     let global_for_cb = global_skills_dir.clone();
+    // We don't filter event kinds; any change under the watched dirs
+    // warrants a full rescan. Refresh is cheap.
+    let refresh = move || {
+        let outcome = reg_for_cb.refresh(roost_for_cb.as_deref(), global_for_cb.as_deref());
+        for (path, err) in &outcome.failed {
+            warn!(skill_path = %path.display(), error = %err, "skill: parse failure during hot-reload");
+        }
+    };
 
-    let mut debouncer = new_debouncer(DEBOUNCE, None, move |res: DebounceEventResult| match res {
-        Ok(_events) => {
-            // We don't filter event kinds; any change under the watched
-            // dirs warrants a full rescan. Refresh is cheap.
-            let outcome = reg_for_cb.refresh(
-                roost_for_cb.as_deref(),
-                global_for_cb.as_deref(),
-            );
-            if !outcome.failed.is_empty() {
-                for (path, err) in &outcome.failed {
-                    warn!(skill_path = %path.display(), error = %err, "skill: parse failure during hot-reload");
+    // AT-5: only attach to a roost folder that stays inside the roost.
+    let roost_dir = roost_skills_dir
+        .as_deref()
+        .filter(|dir| roost_scan::definitions_dir_exists(dir, "skills"));
+    let global_dir = global_skills_dir.as_deref().filter(|dir| dir.exists());
+
+    let inner = if crate::fs_watch::PER_FILE_FD_WATCHER {
+        let dirs = roost_dir
+            .into_iter()
+            .chain(global_dir)
+            .map(PathBuf::from)
+            .collect();
+        WatchHandle::Poll {
+            _poller: crate::fs_watch::spawn_dir_poller("skills", dirs, refresh)
+                .map_err(|e| format!("skill poller failed: {e}"))?,
+        }
+    } else {
+        let mut debouncer =
+            new_debouncer(DEBOUNCE, None, move |res: DebounceEventResult| match res {
+                Ok(_events) => refresh(),
+                Err(errors) => {
+                    for e in errors {
+                        warn!(error = %e, "skill: watcher error");
+                    }
                 }
-            }
-        }
-        Err(errors) => {
-            for e in errors {
-                warn!(error = %e, "skill: watcher error");
-            }
-        }
-    })
-    .map_err(|e| format!("notify debouncer failed: {e}"))?;
-
-    if let Some(dir) = roost_skills_dir.as_deref() {
-        // AT-5: only attach to a folder that stays inside the roost.
-        if roost_scan::definitions_dir_exists(dir, "skills") {
+            })
+            .map_err(|e| format!("notify debouncer failed: {e}"))?;
+        if let Some(dir) = roost_dir {
             debouncer
                 .watch(dir, RecursiveMode::Recursive)
                 .map_err(|e| format!("watch roost skills: {e}"))?;
         }
-    }
-    if let Some(dir) = global_skills_dir.as_deref() {
-        if dir.exists() {
+        if let Some(dir) = global_dir {
             debouncer
                 .watch(dir, RecursiveMode::Recursive)
                 .map_err(|e| format!("watch global skills: {e}"))?;
         }
-    }
+        WatchHandle::Native {
+            _debouncer: debouncer,
+        }
+    };
 
     // One initial refresh so callers don't need to call refresh()
     // separately at startup.
@@ -90,9 +111,7 @@ pub fn spawn_watcher(
         }
     }
 
-    Ok(SkillWatcher {
-        _debouncer: debouncer,
-    })
+    Ok(SkillWatcher { _inner: inner })
 }
 
 /// Convenience wrapper: derive the standard dirs (`<roost>/.corvux/skills`,

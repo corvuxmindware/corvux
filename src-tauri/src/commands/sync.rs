@@ -3688,9 +3688,16 @@ pub async fn sync_outbox_status(state: State<'_, SyncEngineState>) -> Result<Out
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_drain_outbox_now(state: State<'_, SyncEngineState>) -> Result<u32, String> {
-    let guard = state.engine.lock().await;
-    let engine = guard.as_ref().ok_or("sync engine not initialized")?;
-    engine.drain_outbox().await;
+    // Clone the engine handle out instead of holding `state.engine` across the
+    // drain: pushes queue behind `QUEUE_PUSH_CONCURRENCY` slots, and holding
+    // the state lock that long would block sync_stop / unpair / settings.
+    // `drain_outbox_now` runs the pass as a tracked engine task, so a stop
+    // cancels it and waits for it (it can't outlive the engine it drains).
+    let engine = {
+        let guard = state.engine.lock().await;
+        guard.as_ref().ok_or("sync engine not initialized")?.clone()
+    };
+    engine.drain_outbox_now().await;
     Ok(engine.outbox_pending_total().await)
 }
 

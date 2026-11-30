@@ -25,10 +25,12 @@
 //! without sync). That matches existing offline behavior; a note deleted while
 //! sync is off can resurrect from a peer when sync is later enabled.
 //!
-//! Desktop-only in practice: on Android SAF (`content://`) `notify` can't
-//! install a recursive watch, so [`RoostWatcher::start`] soft-fails and we run
-//! without a live watcher — the window-focus refresh in the frontend covers
-//! that platform, exactly as it does for sync.
+//! On Android SAF (`content://`) `notify` can't install a recursive watch, so
+//! [`RoostWatcher::start`] soft-fails and we run without a live watcher — the
+//! window-focus refresh in the frontend covers that platform, exactly as it
+//! does for sync. On iOS `RoostWatcher` polls (see
+//! `sync::engine::poll_watcher`): no per-file descriptors, and this watcher
+//! and the sync engine's share one poller for the roost.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -182,11 +184,20 @@ pub fn rebind_index_watcher(app: &AppHandle, roost_dir: &Path) {
             let change = match received {
                 crate::sync::engine::watcher::WatcherEvent::Change(change) => change,
                 crate::sync::engine::watcher::WatcherEvent::Rescan => {
-                    if let Err(error) =
-                        reconcile_index_overflow(&app_for_task, &watched_root, &mut emit_tick).await
+                    // Runs even while sync is active: the dropped events may
+                    // predate sync starting (its startup scan doesn't emit
+                    // `NoteWritten`), and a contended engine lock can mean a
+                    // stop in progress whose own reconcile was cancelled.
+                    match reconcile_index_overflow(&app_for_task, &watched_root, &mut emit_tick)
+                        .await
                     {
-                        warn!(%error, "index watcher reconciliation failed; retrying");
-                        rx.request_rescan();
+                        Ok(()) => rx.rescan_succeeded(),
+                        Err(error) => {
+                            // Backs off (1 s doubling to 60 s): the 2026-11-30
+                            // EMFILE report showed this retrying every second.
+                            warn!(%error, "index watcher reconciliation failed; retrying");
+                            rx.rescan_failed();
+                        }
                     }
                     continue;
                 }

@@ -84,6 +84,26 @@ struct OutboxEntry {
     attempt_count: u32,
     /// Earliest time the next attempt should run. Unix millis.
     next_retry_at_millis: u64,
+    /// Which enqueue this entry last recorded: a store-wide counter, bumped
+    /// on every enqueue, so a push can tell whether a newer local edit
+    /// arrived after it snapshotted the doc (see
+    /// [`OutboxStore::remove_if_generation`]). In memory only: skipped by
+    /// serde, so the on-disk layout is unchanged and older files still load.
+    /// Entries loaded from disk get fresh generations.
+    #[serde(skip)]
+    generation: u64,
+}
+
+/// What [`OutboxStore::remove_if_generation`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// The pushed snapshot covered the latest enqueue; the intent is gone.
+    Removed,
+    /// A newer enqueue arrived after the push snapshotted the doc. The intent
+    /// stays and is due now, so the newer edit is pushed too.
+    Superseded,
+    /// Nothing to settle (already delivered, cleared or reaped).
+    Absent,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +119,9 @@ type Key = ([u8; 16], String);
 pub struct OutboxStore {
     path: PathBuf,
     entries: BTreeMap<Key, OutboxEntry>,
+    /// Source of [`OutboxEntry::generation`]. Never reused within a process,
+    /// so an intent removed and re-enqueued can't be mistaken for the old one.
+    next_generation: u64,
 }
 
 impl OutboxStore {
@@ -114,6 +137,7 @@ impl OutboxStore {
             return Ok(Self {
                 path,
                 entries: BTreeMap::new(),
+                next_generation: 1,
             });
         }
         let bytes = fs::read(&path)?;
@@ -125,12 +149,27 @@ impl OutboxStore {
                 env.version
             )));
         }
+        let mut next_generation = 1;
         let entries = env
             .entries
             .into_iter()
-            .map(|e| ((e.device_id, e.note_path.clone()), e))
+            .map(|mut e| {
+                e.generation = next_generation;
+                next_generation += 1;
+                ((e.device_id, e.note_path.clone()), e)
+            })
             .collect();
-        Ok(Self { path, entries })
+        Ok(Self {
+            path,
+            entries,
+            next_generation,
+        })
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
+        generation
     }
 
     /// Write-ahead enqueue: record that `note` must reach `device`. Called
@@ -157,11 +196,14 @@ impl OutboxStore {
     ) -> Result<bool, StoreError> {
         use std::collections::btree_map::Entry;
         let key = Self::key(device, note);
+        let generation = self.bump_generation();
         let attempt_now = match self.entries.entry(key) {
             Entry::Occupied(mut slot) => {
                 let entry = slot.get_mut();
-                // Refresh the TTL anchor; preserve backoff state.
+                // Refresh the TTL anchor and the generation (a push already
+                // in flight must not clear this newer edit); preserve backoff.
                 entry.last_enqueued_at_millis = now_millis;
+                entry.generation = generation;
                 entry.next_retry_at_millis <= now_millis
             }
             Entry::Vacant(slot) => {
@@ -171,6 +213,7 @@ impl OutboxStore {
                     last_enqueued_at_millis: now_millis,
                     attempt_count: 0,
                     next_retry_at_millis: now_millis, // due immediately
+                    generation,
                 });
                 true
             }
@@ -224,14 +267,73 @@ impl OutboxStore {
         Ok(())
     }
 
-    /// Clear an entry after successful delivery. Returns whether anything
-    /// was removed (idempotent).
+    /// Test helper: make an existing intent due at `now_millis`.
+    #[cfg(test)]
+    pub fn make_due(&mut self, device: DeviceId, note: &NotePath, now_millis: u64) {
+        if let Some(entry) = self.entries.get_mut(&Self::key(device, note)) {
+            entry.next_retry_at_millis = now_millis;
+        }
+    }
+
+    /// The intent's current generation, or `None` if there is no intent.
+    /// A push reads this BEFORE it snapshots the doc, then settles with
+    /// [`Self::remove_if_generation`].
+    pub fn generation(&self, device: DeviceId, note: &NotePath) -> Option<u64> {
+        self.entries
+            .get(&Self::key(device, note))
+            .map(|e| e.generation)
+    }
+
+    /// Settle a successful push that covered the doc as of `generation`.
+    ///
+    /// Removes the intent only if no enqueue happened since: otherwise the
+    /// pushed snapshot may predate a newer local edit, and removing the
+    /// intent would leave that edit with no durable delivery record (it
+    /// would reach an offline peer only after yet another edit). In that
+    /// case the intent is kept and made due now with its backoff reset (the
+    /// queue just accepted a push), so the next attempt pushes the newer doc.
+    pub fn remove_if_generation(
+        &mut self,
+        device: DeviceId,
+        note: &NotePath,
+        generation: u64,
+        now_millis: u64,
+    ) -> Result<SettleOutcome, StoreError> {
+        let key = Self::key(device, note);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Ok(SettleOutcome::Absent);
+        };
+        if entry.generation == generation {
+            self.entries.remove(&key);
+            self.flush()?;
+            return Ok(SettleOutcome::Removed);
+        }
+        entry.attempt_count = 0;
+        entry.next_retry_at_millis = now_millis;
+        self.flush()?;
+        Ok(SettleOutcome::Superseded)
+    }
+
+    /// Clear an entry unconditionally. Test-only on purpose: delivery must
+    /// settle with [`Self::remove_if_generation`], so a push can't clear an
+    /// edit it didn't carry, and the compiler now rejects any other settle.
+    #[cfg(test)]
     pub fn remove(&mut self, device: DeviceId, note: &NotePath) -> Result<bool, StoreError> {
         let removed = self.entries.remove(&Self::key(device, note)).is_some();
         if removed {
             self.flush()?;
         }
         Ok(removed)
+    }
+
+    /// Is (peer, note) still pending AND due at `now_millis`? False once it
+    /// was delivered (removed) or backed off by a failure. Re-checked by a
+    /// delivery attempt after it waits for a push slot, so a queued burst
+    /// doesn't re-push intents another attempt already settled.
+    pub fn is_due(&self, device: DeviceId, note: &NotePath, now_millis: u64) -> bool {
+        self.entries
+            .get(&Self::key(device, note))
+            .is_some_and(|e| e.next_retry_at_millis <= now_millis)
     }
 
     /// Every (peer, note) whose `next_retry_at` has arrived. The drainer
@@ -423,6 +525,20 @@ mod tests {
     }
 
     #[test]
+    fn is_due_tracks_removal_and_backoff() {
+        let dir = tempdir().unwrap();
+        let mut store = load(dir.path());
+        assert!(!store.is_due(dev(1), &note("a.md"), 0), "absent = not due");
+        store.enqueue(dev(1), &note("a.md"), 0).unwrap();
+        assert!(store.is_due(dev(1), &note("a.md"), 0));
+        store.record_failure(dev(1), &note("a.md"), 0).unwrap(); // +30s
+        assert!(!store.is_due(dev(1), &note("a.md"), 29_999), "backed off");
+        assert!(store.is_due(dev(1), &note("a.md"), 30_000));
+        store.remove(dev(1), &note("a.md")).unwrap();
+        assert!(!store.is_due(dev(1), &note("a.md"), 60_000), "delivered");
+    }
+
+    #[test]
     fn remove_clears_entry() {
         let dir = tempdir().unwrap();
         let mut store = load(dir.path());
@@ -497,6 +613,110 @@ mod tests {
         };
         std::fs::write(&path, postcard::to_allocvec(&bogus).unwrap()).unwrap();
         assert!(OutboxStore::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn every_enqueue_takes_a_fresh_generation() {
+        let dir = tempdir().unwrap();
+        let mut store = load(dir.path());
+        store.enqueue(dev(1), &note("a.md"), 100).unwrap();
+        let g1 = store.generation(dev(1), &note("a.md")).unwrap();
+        store.enqueue(dev(1), &note("a.md"), 200).unwrap();
+        let g2 = store.generation(dev(1), &note("a.md")).unwrap();
+        assert_ne!(g1, g2, "a re-enqueue of the same intent bumps it");
+        assert_eq!(store.generation(dev(1), &note("missing.md")), None);
+    }
+
+    /// Final-audit MEDIUM: a successful push settles only the generation it
+    /// snapshotted. A newer enqueue keeps the intent, due now, backoff reset.
+    #[test]
+    fn settle_keeps_an_intent_a_newer_enqueue_superseded() {
+        let dir = tempdir().unwrap();
+        let mut store = load(dir.path());
+        store.enqueue(dev(1), &note("a.md"), 100).unwrap();
+        store.record_failure(dev(1), &note("a.md"), 100).unwrap();
+        let pushed = store.generation(dev(1), &note("a.md")).unwrap();
+        store.enqueue(dev(1), &note("a.md"), 150).unwrap(); // newer edit
+
+        let outcome = store
+            .remove_if_generation(dev(1), &note("a.md"), pushed, 200)
+            .unwrap();
+        assert_eq!(outcome, SettleOutcome::Superseded);
+        assert!(store.is_due(dev(1), &note("a.md"), 200), "due now");
+        assert_eq!(store.entries.values().next().unwrap().attempt_count, 0);
+
+        let newer = store.generation(dev(1), &note("a.md")).unwrap();
+        let outcome = store
+            .remove_if_generation(dev(1), &note("a.md"), newer, 300)
+            .unwrap();
+        assert_eq!(outcome, SettleOutcome::Removed);
+        assert!(store.is_empty());
+        let outcome = store
+            .remove_if_generation(dev(1), &note("a.md"), newer, 400)
+            .unwrap();
+        assert_eq!(outcome, SettleOutcome::Absent);
+        // The settled state is what was persisted.
+        assert!(load(dir.path()).is_empty());
+    }
+
+    /// Generations are store-wide, never per entry: an intent removed and
+    /// re-enqueued can't be cleared by a stale push of the old one.
+    #[test]
+    fn settle_is_not_fooled_by_remove_then_reenqueue() {
+        let dir = tempdir().unwrap();
+        let mut store = load(dir.path());
+        store.enqueue(dev(1), &note("a.md"), 100).unwrap();
+        let old = store.generation(dev(1), &note("a.md")).unwrap();
+        assert!(store.remove(dev(1), &note("a.md")).unwrap());
+        store.enqueue(dev(1), &note("a.md"), 200).unwrap();
+        let outcome = store
+            .remove_if_generation(dev(1), &note("a.md"), old, 300)
+            .unwrap();
+        assert_eq!(outcome, SettleOutcome::Superseded);
+        assert_eq!(store.len(), 1);
+    }
+
+    /// The generation is in memory only, so the on-disk layout is unchanged:
+    /// a file written by builds before it loads (with fresh generations), and
+    /// a file written now still decodes with the old layout (downgrade-safe).
+    #[test]
+    fn generation_does_not_change_the_file_format() {
+        #[derive(Serialize, Deserialize)]
+        struct OldEntry {
+            device_id: [u8; 16],
+            note_path: String,
+            last_enqueued_at_millis: u64,
+            attempt_count: u32,
+            next_retry_at_millis: u64,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct OldEnvelope {
+            version: u16,
+            entries: Vec<OldEntry>,
+        }
+        let dir = tempdir().unwrap();
+        let path = outbox_file(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = OldEnvelope {
+            version: OUTBOX_FILE_VERSION,
+            entries: vec![OldEntry {
+                device_id: [3; 16],
+                note_path: "old.md".into(),
+                last_enqueued_at_millis: 10,
+                attempt_count: 2,
+                next_retry_at_millis: 20,
+            }],
+        };
+        std::fs::write(&path, postcard::to_allocvec(&old).unwrap()).unwrap();
+
+        let mut store = load(dir.path());
+        assert_eq!(store.due(20), vec![(dev(3), note("old.md"))]);
+        assert!(store.generation(dev(3), &note("old.md")).is_some());
+
+        store.enqueue(dev(4), &note("new.md"), 30).unwrap(); // rewrites the file
+        let back: OldEnvelope = postcard::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.entries.len(), 2);
+        assert_eq!(back.entries[0].attempt_count, 2);
     }
 
     #[test]

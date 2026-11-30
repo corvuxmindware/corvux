@@ -27,6 +27,7 @@ mod note_locks;
 mod outbox;
 pub mod peer;
 mod policy;
+mod poll_watcher;
 mod queue_ops;
 mod removal_guard;
 mod scan;
