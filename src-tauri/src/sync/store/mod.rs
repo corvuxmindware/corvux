@@ -210,7 +210,18 @@ mod tests {
             let path = root.path().join(std::ffi::OsString::from_vec(vec![
                 b'n', byte, b'.', b'm', b'd',
             ]));
-            std::fs::write(&path, b"note").unwrap();
+            if let Err(e) = std::fs::write(&path, b"note") {
+                // APFS (macOS, iOS) refuses names that aren't valid UTF-8
+                // with EILSEQ, so such a note can't exist there and there is
+                // nothing to test. Any other error is a real failure.
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::EILSEQ),
+                    "creating the test file failed: {e}"
+                );
+                eprintln!("skipped: this filesystem refuses non-UTF-8 file names");
+                return;
+            }
             assert!(matches!(
                 to_note_path(root.path(), &path),
                 Err(StoreError::InvalidPath(_))
