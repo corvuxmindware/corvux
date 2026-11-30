@@ -100,6 +100,14 @@ if (!args.has("--skip-audit")) {
       "RUSTSEC-2024-0429",
       "--ignore",
       "RUSTSEC-2026-0186",
+      // curve25519-dalek AVX-512 scalar-multiplication bug. Only the AVX-512
+      // backend is affected: 4.0–4.1.3 needs a nightly compiler, and
+      // 4.2–5.0.0-rc.1 needs `--cfg curve25519_dalek_backend="unstable_avx512"`
+      // on nightly. Corvux builds on stable with no backend override, and the
+      // iOS/Android ARM builds have no AVX-512 at all. The fix is 5.1, a major
+      // bump pulled in through iroh/ed25519-dalek; revisit when they move.
+      "--ignore",
+      "RUSTSEC-2026-0620",
     ],
     rustRoot,
   );
