@@ -19,30 +19,36 @@ import { reportActionError } from "../../../lib/action-error";
 import { settingsStore } from "../../../stores/settings";
 import { reportProviderSaveFailure } from "./saveOutcome";
 
+/** Matches `default_model()` in `commands/ai/types.rs` and the store's
+ *  `DEFAULT_SETTINGS.model` (Q-04). */
+const DEFAULT_MODEL = "gemini-3.8-flash";
+
 /** Curated Gemini models. The picker is for discoverability, not
  *  enforcement — the Rust backend forwards whatever model id string
  *  we send, so this list never has to be in lockstep with Google's
- *  release cadence. */
+ *  release cadence. Checked against Google's model + deprecation pages
+ *  (2026-12): `gemini-2.5-flash` / `gemini-2.5-pro` shut down 2026-12-01
+ *  and `gemini-3.1-flash` was never a model id, so none of those are here. */
 const CHAT_MODELS: { id: string; label: string; hint: string }[] = [
+  {
+    id: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
+    hint: "Latest stable Flash — balanced default",
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 Flash Lite",
+    hint: "Cheapest, fastest",
+  },
   {
     id: "gemini-3.1-flash-lite",
     label: "Gemini 3.1 Flash Lite",
-    hint: "Cheapest, fastest — agentic-workflow tuned",
+    hint: "Previous-gen Flash Lite",
   },
   {
-    id: "gemini-3.1-flash",
-    label: "Gemini 3.1 Flash",
-    hint: "Fast, balanced cost",
-  },
-  {
-    id: "gemini-2.5-pro",
-    label: "Gemini 2.5 Pro",
-    hint: "Highest quality — slower, more expensive",
-  },
-  {
-    id: "gemini-2.5-flash",
-    label: "Gemini 2.5 Flash",
-    hint: "Previous-gen default",
+    id: "gemini-3.1-pro-preview",
+    label: "Gemini 3.1 Pro (preview)",
+    hint: "Highest quality — preview, slower, more expensive",
   },
 ];
 
@@ -125,7 +131,7 @@ export default function GeminiProvider() {
   }
 
   async function handleSaveChatModel() {
-    const model = geminiModelInput().trim() || "gemini-3.1-flash-lite";
+    const model = geminiModelInput().trim() || DEFAULT_MODEL;
     try {
       await settingsStore.save({ model });
       setChatModelSaved(true);
@@ -140,7 +146,7 @@ export default function GeminiProvider() {
 
   onMount(() => {
     const s = settingsStore.settings();
-    setGeminiModelInput(s.model || "gemini-3.1-flash-lite");
+    setGeminiModelInput(s.model || DEFAULT_MODEL);
   });
 
   return (
@@ -291,7 +297,7 @@ export default function GeminiProvider() {
         <div class="flex gap-2">
           <input
             type="text"
-            placeholder="gemini-3.1-flash-lite"
+            placeholder={DEFAULT_MODEL}
             value={geminiModelInput()}
             onInput={(e) => setGeminiModelInput(e.currentTarget.value)}
             onKeyDown={(e) => {

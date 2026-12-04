@@ -165,7 +165,7 @@ export interface AgentProfileInfo {
  *  store's initial state and a wire-fill use the same defaults. */
 const DEFAULT_SETTINGS: Settings = {
   gemini_api_key: null,
-  model: "gemini-2.5-flash",
+  model: "gemini-3.8-flash",
   llm_backend: "auto",
   agent_profile: "default",
   llm_provider: "gemini",

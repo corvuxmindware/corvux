@@ -13,8 +13,9 @@
 //! the Messages SSE envelope (`content_block_delta` etc.) differs from the
 //! OpenAI `choices[].delta` shape the shared drain handles.
 //!
-//! Thinking is disabled on the request — see the translator module docs
-//! for why (no thinking-block replay yet; keeps tool loops robust).
+//! Thinking is kept off where the model allows it, and otherwise configured
+//! the way that model requires, with the returned thinking blocks replayed
+//! across a tool loop — see the translator module docs.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -34,18 +35,13 @@ use super::streaming::{
 };
 use super::tool_protocol::{StopReason, StreamEvent, ToolCall as ProtoToolCall, ToolDef};
 use super::tool_translator::anthropic::{
-    build_anthropic_messages, build_anthropic_tools, AnthropicMessage, AnthropicRequest,
-    PartialToolUse, ReqContentBlock, StreamEventWire, ThinkingConfig, ANTHROPIC_VERSION,
+    build_anthropic_messages, build_anthropic_tools, thinking_fields, thinking_mode_for,
+    AnthropicMessage, AnthropicRequest, PartialToolUse, ReqContentBlock, StreamEventWire,
+    ThinkingCapture, ANTHROPIC_VERSION,
 };
 
 /// Anthropic API base. `/messages` and `/models` are appended.
 pub const ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
-
-/// Output-token cap. Higher than the OpenAI path's 4096 because Claude
-/// packs full note bodies into `tool_use.input` JSON on `roost_write`, and
-/// 4096 truncates mid-write. 8192 is a cost-vs-truncation compromise;
-/// `agent_loop_v2`'s MAX_TOKENS recovery still catches a hard cap.
-const MAX_TOKENS: u32 = 8192;
 
 pub struct AnthropicChat {
     api_key: crate::sensitive::SecretString,
@@ -224,14 +220,17 @@ async fn stream_chat_impl<R: tauri::Runtime>(
         })
         .collect();
 
+    let mode = thinking_mode_for(model);
+    let (thinking, output_config) = thinking_fields(mode);
     let body = AnthropicRequest {
         model,
-        max_tokens: MAX_TOKENS,
+        max_tokens: mode.max_tokens(),
         stream: true,
         system: system_context.filter(|s| !s.is_empty()),
         messages: msgs,
         tools: Vec::new(),
-        thinking: ThinkingConfig::disabled(),
+        thinking,
+        output_config,
     };
 
     let response = auth_headers(client.post(&url), api_key)?
@@ -318,14 +317,22 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         "anthropic: dispatching chat_with_tools"
     );
 
+    // Models that think return thinking blocks that must ride back with the
+    // tool-loop follow-up; models with thinking disabled return none.
+    let mode = thinking_mode_for(&model);
+    let (thinking, output_config) = thinking_fields(mode);
     let body = AnthropicRequest {
         model: &model,
-        max_tokens: MAX_TOKENS,
+        // Claude packs full note bodies into `tool_use.input` JSON on
+        // `roost_write`; 8192 (more with thinking) is a cost-vs-truncation
+        // compromise and `agent_loop_v2`'s MAX_TOKENS recovery catches a cap.
+        max_tokens: mode.max_tokens(),
         stream: true,
         system: system_context.filter(|s| !s.is_empty()),
-        messages: build_anthropic_messages(&messages),
+        messages: build_anthropic_messages(&messages, mode.returns_thinking_blocks()),
         tools: build_anthropic_tools(&tools),
-        thinking: ThinkingConfig::disabled(),
+        thinking,
+        output_config,
     };
 
     let response = auth_headers(client.post(&url), &api_key)?
@@ -359,6 +366,9 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         // only forwarded, so it is counted here and nowhere else.
         let mut tool_bytes = ByteCounter::default();
         let mut text_bytes = ByteCounter::default();
+        // Thinking blocks of this response, replayed with the tool-loop
+        // follow-up (bounded like the other accumulators).
+        let mut thinking = ThinkingCapture::default();
 
         'outer: loop {
             let event = match events.next_event().await {
@@ -395,6 +405,10 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
                         index,
                         content_block,
                     } => {
+                        if let Err(msg) = thinking.start(index, &content_block) {
+                            let _ = tx.send(StreamEvent::Stop(StopReason::Other(msg))).await;
+                            return;
+                        }
                         if content_block.block_type == "tool_use" {
                             if let Err(msg) = start_tool_use(
                                 &mut partials,
@@ -409,6 +423,10 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
                         }
                     }
                     StreamEventWire::ContentBlockDelta { index, delta } => {
+                        if let Err(msg) = thinking.delta(index, &delta) {
+                            let _ = tx.send(StreamEvent::Stop(StopReason::Other(msg))).await;
+                            return;
+                        }
                         match delta.delta_type.as_str() {
                             "text_delta" => {
                                 if let Some(t) = delta.text {
@@ -440,7 +458,7 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
                                     }
                                 }
                             }
-                            _ => {} // thinking_delta / signature_delta — ignored
+                            _ => {} // thinking_delta / signature_delta — captured above
                         }
                     }
                     StreamEventWire::MessageDelta { delta } => {
@@ -457,6 +475,10 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         // Flush accumulated tool_use blocks. Parse args only now — the
         // full JSON is assembled from all `input_json_delta` fragments.
         let emitted_tool_call = !partials.is_empty();
+        // The turn's thinking blocks ride on its FIRST tool call (partials is
+        // ordered by block index); the translator puts them back in front of
+        // the whole assistant turn.
+        let mut thinking_blocks = thinking.into_metadata();
         for (idx, partial) in partials.into_iter() {
             let args_str = if partial.json.is_empty() {
                 "{}".to_string()
@@ -478,9 +500,9 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
                 id,
                 name: partial.name,
                 args,
-                // Anthropic tool_use has no per-call round-trip blob — the
-                // `id` carries everything the tool_result needs.
-                provider_metadata: None,
+                // The `id` carries what the tool_result needs; the only
+                // round-trip blob is the turn's thinking blocks (first call).
+                provider_metadata: thinking_blocks.take(),
             };
             if tx.send(StreamEvent::ToolCall(call)).await.is_err() {
                 return;

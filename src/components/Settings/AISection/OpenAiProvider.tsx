@@ -16,11 +16,12 @@ import { reportProviderSaveFailure } from "./saveOutcome";
 
 const DEFAULT_MODEL = "gpt-5.5";
 
-/** Curated suggestions (current as of 2026-07); users can type any model
- *  id their key can reach. */
+/** Curated suggestions (current as of 2026-12); users can type any model
+ *  id their key can reach. `*-pro` models are not listed: OpenAI serves them
+ *  only on the Responses API ("Chat Completions: Not supported" on the
+ *  gpt-5.5-pro model page), and Corvux talks Chat Completions. */
 const OPENAI_MODELS: { id: string; label: string }[] = [
   { id: "gpt-5.5", label: "GPT-5.5 — current flagship" },
-  { id: "gpt-5.5-pro", label: "GPT-5.5 Pro — highest accuracy, priciest" },
   { id: "gpt-5.4-nano", label: "GPT-5.4 nano — cheapest, high-volume" },
 ];
 

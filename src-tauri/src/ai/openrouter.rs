@@ -387,6 +387,7 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
 
     let chat = build_openai_messages(system_context, &messages);
     let body = ChatToolsRequest {
+        reasoning_effort: None,
         model: &model,
         messages: chat,
         stream: true,

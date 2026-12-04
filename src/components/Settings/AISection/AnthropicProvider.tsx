@@ -21,8 +21,11 @@ const DEFAULT_MODEL = "claude-sonnet-5";
 /** Curated suggestions; users can type any model id their key can reach. */
 const ANTHROPIC_MODELS: { id: string; label: string }[] = [
   { id: "claude-sonnet-5", label: "Claude Sonnet 5 — balanced default" },
-  { id: "claude-opus-4-8", label: "Claude Opus 4.8 — deepest reasoning" },
-  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 — fastest, cheapest" },
+  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 — newest Sonnet" },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5 — deepest reasoning (newest)" },
+  { id: "claude-opus-4-8", label: "Claude Opus 4.8 — previous Opus" },
+  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 — fastest, cheapest (newest)" },
+  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 — previous Haiku" },
 ];
 
 export default function AnthropicProvider() {

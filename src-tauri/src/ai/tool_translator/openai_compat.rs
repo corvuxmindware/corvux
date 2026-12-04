@@ -43,6 +43,11 @@ pub struct ChatToolsRequest<'a> {
     /// both accept it); other providers leave it None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
+    /// `reasoning_effort`. Only OpenAI direct sets it (`"none"` for GPT-5.4+
+    /// when tools are attached, see `openai::tool_reasoning_effort`); every
+    /// other backend leaves it `None` and the field stays off the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<&'static str>,
     /// Tool definitions in OpenAI's wrapped shape. Empty array
     /// disables tool use for the turn (sending an empty `tools` field
     /// is allowed and equivalent to omitting it).
@@ -354,6 +359,7 @@ mod tests {
     fn request_serialization_omits_optional_fields_when_unset() {
         // Ollama-style request: no max_tokens, no tools.
         let req = ChatToolsRequest {
+            reasoning_effort: None,
             model: "llama3",
             messages: build_openai_messages(None, &[]),
             stream: true,
@@ -381,6 +387,7 @@ mod tests {
     fn request_serialization_includes_max_tokens_when_set() {
         // OpenRouter-style request: max_tokens required.
         let req = ChatToolsRequest {
+            reasoning_effort: None,
             model: "claude-sonnet-4.6",
             messages: build_openai_messages(None, &[]),
             stream: true,
@@ -399,6 +406,7 @@ mod tests {
         // the request must carry `max_completion_tokens` and neither of the
         // other two. Pins that wire shape.
         let req = ChatToolsRequest {
+            reasoning_effort: None,
             model: "gpt-5.5",
             messages: build_openai_messages(None, &[]),
             stream: true,

@@ -38,9 +38,11 @@ const OPENROUTER_MODELS: { id: string; label: string; hint: string }[] = [
     hint: "OpenAI — current flagship",
   },
   {
-    id: "google/gemini-2.5-flash",
-    label: "Gemini 2.5 Flash (via OpenRouter)",
-    hint: "Same model, routed through OpenRouter",
+    // `google/gemini-2.5-flash` is no longer in OpenRouter's catalogue
+    // (checked against GET /api/v1/models, 2026-12).
+    id: "google/gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
+    hint: "Google — latest stable Flash",
   },
 ];
 

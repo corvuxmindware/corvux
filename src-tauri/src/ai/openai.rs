@@ -124,6 +124,50 @@ impl<R: tauri::Runtime + 'static> LLMProvider<R> for OpenAiChat {
     }
 }
 
+/// The `reasoning_effort` to send with a tool-calling request, if any.
+///
+/// OpenAI: "Starting with GPT-5.4, Chat Completions does not support tool
+/// calling with `reasoning_effort` values other than `none`" (Migrate to
+/// Responses API guide). GPT-5.5's default effort is `medium`, so without this
+/// every agent turn on the default model was a request OpenAI doesn't support.
+/// `none` costs the model's deliberation, which is the price of staying on
+/// Chat Completions; the Responses API would lift it but is a separate wire
+/// format.
+///
+/// Sent ONLY for models documented to take it — GPT-5.4 and later 5.x, and
+/// GPT-6 — because older models (gpt-4o, gpt-4.1, o-series, gpt-5/5.1-5.3)
+/// reject the parameter or don't need it. `-pro`, `chat` and `codex` variants
+/// are excluded: Pro models take only `medium`/`high`/`xhigh` and are
+/// Responses-only, and the others are not tool-calling reasoning models.
+pub(crate) fn tool_reasoning_effort(model: &str) -> Option<&'static str> {
+    let id = model.trim().to_ascii_lowercase();
+    if id.contains("-pro") || id.contains("chat") || id.contains("codex") {
+        return None;
+    }
+    let rest = id.strip_prefix("gpt-")?;
+    let mut parts = rest.splitn(2, '.');
+    let major: u32 = digits_prefix(parts.next()?)?;
+    let minor: u32 = parts.next().and_then(digits_prefix).unwrap_or(0);
+    let supported = major >= 6 || (major == 5 && minor >= 4);
+    supported.then_some("none")
+}
+
+/// `reasoning_effort` for a request carrying `tool_count` tool definitions: a
+/// tool-less request (the final answer pass) keeps the model's default effort.
+fn request_reasoning_effort(model: &str, tool_count: usize) -> Option<&'static str> {
+    if tool_count == 0 {
+        None
+    } else {
+        tool_reasoning_effort(model)
+    }
+}
+
+/// Leading ASCII digits of `s` as a number (`"5-nano"` → 5, `"nano"` → None).
+fn digits_prefix(s: &str) -> Option<u32> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
 // ── Legacy (text-only) request/response types ───────────────────────
 // Mirror openrouter.rs. Used only on the `use_native_tools = false`
 // escape-hatch path.
@@ -324,6 +368,7 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         temperature: None,
         max_tokens: None,
         max_completion_tokens: Some(MAX_COMPLETION_TOKENS),
+        reasoning_effort: request_reasoning_effort(&model, tools.len()),
         tools: build_openai_tools(&tools),
     };
 
@@ -416,5 +461,85 @@ mod tests {
     #[test]
     fn base_url_is_openai() {
         assert_eq!(OPENAI_BASE, "https://api.openai.com/v1");
+    }
+
+    // Regression (2026-12 provider audit): the default model `gpt-5.5` has a
+    // default reasoning effort of `medium`, and OpenAI documents that "Starting
+    // with GPT-5.4, Chat Completions does not support tool calling with
+    // `reasoning_effort` values other than `none`". Corvux sent tools with no
+    // `reasoning_effort`, i.e. a request OpenAI doesn't support, on every agent
+    // turn with the default OpenAI model.
+
+    #[test]
+    fn gpt_5_4_and_later_get_effort_none_with_tools() {
+        for m in [
+            "gpt-5.4",
+            "gpt-5.4-nano",
+            "gpt-5.4-mini",
+            "gpt-5.5",
+            "gpt-5.5-2026-04-23",
+            "gpt-5.10",
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "GPT-5.5",
+            " gpt-5.5 ",
+        ] {
+            assert_eq!(tool_reasoning_effort(m), Some("none"), "{m:?}");
+            assert_eq!(request_reasoning_effort(m, 3), Some("none"), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn older_or_non_reasoning_models_never_get_a_reasoning_effort() {
+        // gpt-4o / 4.1 / o-series reject the parameter outright.
+        for m in [
+            "gpt-4o",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-3.5-turbo",
+            "o3",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.1",
+            "gpt-5.2",
+            "gpt-5.3-codex",
+            // Pro models are Responses-only and take medium/high/xhigh only.
+            "gpt-5.5-pro",
+            "gpt-6.2-astra-pro",
+            // Non-reasoning chat variant.
+            "gpt-5.2-chat-latest",
+            "",
+            "gpt-",
+            "gpt-x",
+            "claude-sonnet-5",
+        ] {
+            assert_eq!(tool_reasoning_effort(m), None, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_tool_less_request_keeps_the_models_default_effort() {
+        assert_eq!(request_reasoning_effort("gpt-5.5", 0), None);
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_the_wire_only_when_set() {
+        use crate::ai::tool_translator::openai_compat::ChatToolsRequest;
+        let make = |effort| {
+            serde_json::to_value(ChatToolsRequest {
+                reasoning_effort: effort,
+                model: "gpt-5.5",
+                messages: Vec::new(),
+                stream: true,
+                temperature: None,
+                max_tokens: None,
+                max_completion_tokens: Some(8192),
+                tools: Vec::new(),
+            })
+            .unwrap()
+        };
+        assert_eq!(make(Some("none"))["reasoning_effort"], "none");
+        assert!(make(None).get("reasoning_effort").is_none());
     }
 }

@@ -210,12 +210,17 @@ impl Default for AgentAutonomy {
 
 fn default_model() -> String {
     // Q-04: aligned with frontend `DEFAULT_SETTINGS.model` in
-    // `src/stores/settings.ts`. Current production model is
-    // gemini-2.5-flash (see CLAUDE.md tech stack). The previous default
-    // `gemini-3.1-flash-lite` drifted from the frontend, so a user
-    // hitting a settings-load failure would see a different model
-    // selected in the UI than the backend actually used.
-    "gemini-2.5-flash".to_string()
+    // `src/stores/settings.ts` (and the Gemini panel's fallback), so a user
+    // hitting a settings-load failure sees the model the backend uses.
+    //
+    // `gemini-2.5-flash` was shut down on 2026-12-01 (Google's deprecation
+    // page; the API now silently routes it to `gemini-3.5-flash-lite`), so a
+    // fresh install must not start on it. `gemini-3.8-flash` is the latest
+    // stable Flash with no announced shutdown. This only affects installs
+    // with no saved `model`: an existing `settings.json` keeps whatever it
+    // holds (migration-safe, locked principle) and Google's routing keeps a
+    // saved `gemini-2.5-flash` answering.
+    "gemini-3.8-flash".to_string()
 }
 
 fn default_agent_profile() -> String {
@@ -313,7 +318,7 @@ mod default_settings_tests {
     fn defaults_match_frontend_canonical_values() {
         let s = Settings::default();
         assert_eq!(
-            s.model, "gemini-2.5-flash",
+            s.model, "gemini-3.8-flash",
             "default Gemini model must match frontend DEFAULT_SETTINGS.model"
         );
         assert_eq!(

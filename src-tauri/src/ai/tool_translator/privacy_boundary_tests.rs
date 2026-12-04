@@ -105,7 +105,7 @@ fn openai_payload_does_not_leak_absolute_roost_paths() {
 #[test]
 fn anthropic_payload_does_not_leak_absolute_roost_paths() {
     let msgs = sanitized_tool_history();
-    let chat = super::anthropic::build_anthropic_messages(&msgs);
+    let chat = super::anthropic::build_anthropic_messages(&msgs, false);
     let payload = serde_json::to_string(&chat).expect("serialize anthropic messages");
     assert_no_canary(&payload, "anthropic");
     assert!(

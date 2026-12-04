@@ -762,7 +762,7 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
         // and Rust `Settings::default()` in
         // `src-tauri/src/commands/ai/types.rs` — see `default_settings_tests`.
         gemini_api_key: null,
-        model: "gemini-2.5-flash",
+        model: "gemini-3.8-flash",
         embedding_backend: "auto",
         llm_backend: "auto",
         agent_profile: "default",
@@ -846,7 +846,7 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       }
 
       // Real Gemini API — fires in browser dev mode when the user has set an API key.
-      const model = (settings.model as string | undefined) ?? "gemini-2.5-flash";
+      const model = (settings.model as string | undefined) ?? "gemini-3.8-flash";
       const contents = messages.map((m) => ({
         role: m.role === "model" ? "model" : "user",
         parts: [{ text: m.content }],
