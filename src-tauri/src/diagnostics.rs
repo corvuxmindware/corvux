@@ -860,15 +860,15 @@ pub struct PreviousSessionState(pub PreviousCrashInfo);
 #[derive(Debug, Clone, Default)]
 pub struct PreviousSessionDetail {
     /// A marker file existed at startup — the raw signal, before the
-    /// concurrent-instance guard and the debug/mobile suppression.
+    /// concurrent-instance guard and the no-panic suppression.
     pub marker_present: bool,
     /// What that marker said about the session that wrote it.
     pub marker: Option<SessionMarker>,
     /// The marker's pid is a different, still-running process: another
     /// Corvux instance owns it, so this is not a crash.
     pub concurrent_instance: bool,
-    /// A marker was left behind but this build declined to flag it (debug /
-    /// mobile build with no crash.log written during that session).
+    /// A marker was left behind but Corvux declined to flag it (no panic was
+    /// recorded in crash.log during that session; any build).
     pub suppressed: bool,
     /// `crash.log` last-written time, RFC3339 UTC, whether or not it belongs
     /// to the flagged session. `PreviousCrashInfo::crash_log_mtime` is only
@@ -990,14 +990,20 @@ fn snapshot_previous_session(
     // false-positiving on every cold start — the mobile crash story
     // needs a proper signal handler / OS report integration anyway.
     //
-    // Desktop release builds keep the original behaviour — there a
-    // marker without a crash.log usually means a hard abort the panic
-    // hook couldn't capture (OOM, SEH exception, std::process::abort),
-    // which is exactly the kind of thing we want users to surface to us.
-    #[cfg(any(debug_assertions, target_os = "ios", target_os = "android"))]
+    // Desktop release builds used to be the exception (a marker without a
+    // crash.log can also mean a hard abort the panic hook couldn't capture:
+    // OOM, SEH exception, std::process::abort). 2026-12-05: that exception is
+    // gone. In practice the same signal is far more often a harmless
+    // force-close (Task Manager End task, an installer/updater kill, a
+    // sign-out) — a 2026-12-04 report flagged a session with no panic, no
+    // reboot and no dev build, and nothing could tell the cases apart. A modal
+    // "didn't shut down cleanly" prompt for something that may not be a crash
+    // trains users to ignore it. So a leftover marker with no crash.log entry
+    // from that session never prompts, in any build. It is NOT silent: the
+    // Diagnostics report still records it ("marker left behind, prompt
+    // suppressed" — see `describe_previous_session`), and a real panic still
+    // writes crash.log during the session, which still prompts.
     let suppressed = crashed && crash_excerpt.is_none();
-    #[cfg(not(any(debug_assertions, target_os = "ios", target_os = "android")))]
-    let suppressed = false;
     if suppressed {
         crashed = false;
     }
@@ -1122,11 +1128,12 @@ fn describe_previous_session(
     } else if detail.suppressed {
         let _ = writeln!(
             out,
-            "- Result: marker left behind, prompt suppressed — this build treats a marker with no crash.log entry from that session as a dev-rebuild kill or an OS-terminated suspended app, not a crash."
+            "- Result: marker left behind, prompt suppressed — the previous session ended without removing its marker, but no Rust panic was recorded during it, so Corvux does not treat it as a crash."
         );
         if let Some(s) = &session {
             let _ = writeln!(out, "- Previous session: {s}");
         }
+        let _ = writeln!(out, "- Reading: {NO_PANIC_READING}");
     } else {
         let _ = writeln!(
             out,
@@ -1142,7 +1149,7 @@ fn describe_previous_session(
 
 /// Shared "what this usually means" line for a flagged session with no panic.
 /// Lists causes, not a verdict — the report can't tell them apart.
-const NO_PANIC_READING: &str = "the process ended without Rust's panic hook running. Typical causes: an external kill (Task Manager, a dev-rebuild swap), a forced OS shutdown or power loss, a native abort that bypasses the panic hook (WebView2, out-of-memory), or a kill during the 2 s sync teardown.";
+const NO_PANIC_READING: &str = "the process ended without Rust's panic hook running. Typical causes: an external kill (Task Manager End task, an installer/updater kill, a dev-rebuild swap), a sign-out or forced OS shutdown or power loss, a native abort that bypasses the panic hook (WebView2, out-of-memory), or a kill during the 2 s sync teardown.";
 
 fn describe_marker(m: &SessionMarker) -> String {
     let mut parts = Vec::new();
@@ -1948,10 +1955,34 @@ mod tests {
             info.crash_excerpt.is_none(),
             "stale excerpt must not attach"
         );
-        // Debug/test builds suppress a marker with no fresh crash.log; a
-        // release build flags it. Either way the detail says which.
-        assert_eq!(info.crashed, !cfg!(debug_assertions));
-        assert_eq!(detail.suppressed, cfg!(debug_assertions));
+        // A marker with no fresh crash.log never prompts, in any build (the
+        // 2026-12-05 change); the detail records that it was suppressed.
+        assert!(!info.crashed);
+        assert!(detail.suppressed);
+    }
+
+    #[test]
+    fn snapshot_marker_with_no_crash_log_at_all_is_suppressed_in_every_build() {
+        // The 2026-12-04 shape: marker left behind, nothing in crash.log,
+        // the writer's process gone. Used to prompt "didn't shut down
+        // cleanly" in release builds only.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        let log = tmp.path().join("crash.log"); // never created
+        write_session_marker(&marker).unwrap();
+
+        let (info, detail) = snapshot_previous_session(Some(&marker), Some(&log), 1, |_| false);
+        assert!(!info.crashed, "no panic recorded => no prompt");
+        assert!(info.crash_excerpt.is_none());
+        assert!(detail.marker_present, "the raw signal is still recorded");
+        assert!(detail.suppressed);
+        assert!(!detail.concurrent_instance);
+
+        // ...and the report says so instead of hiding it.
+        let text = describe_previous_session(&info, &detail, None);
+        assert!(text.contains("prompt suppressed"), "{text}");
+        assert!(text.contains("Reading:"), "{text}");
+        assert!(!text.contains("UNCLEAN"), "{text}");
     }
 
     #[test]
