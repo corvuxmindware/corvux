@@ -334,7 +334,7 @@ fn build_header() -> String {
 ///
 /// Pure so the write/read path contract is unit-testable without an
 /// `AppHandle`. Both the diagnostics reader (`read_crash_log_tail`) and
-/// the previous-crash snapshot (`capture_previous_session_state`) resolve
+/// the previous-crash snapshot (`capture_previous_session`) resolve
 /// through here — they drifted before (the snapshot kept looking only
 /// under the stale `corvux/` subdir, so the crash popup never found an
 /// excerpt and every real panic read as an "unclean shutdown").
@@ -435,6 +435,14 @@ pub async fn get_diagnostic_report(
     };
     let cutoff = format_now_minus(REPORT_LOG_WINDOW_SECONDS);
     let logs = log_state.0.snapshot_since(&cutoff, REPORT_LOG_MAX_ENTRIES);
+    // Cached at startup, before this session overwrote the marker. Absent
+    // only if setup hasn't run (never in a shipped build) — then the report
+    // says so instead of implying the previous session was clean.
+    let prev_info = app.try_state::<PreviousSessionState>().map(|s| s.0.clone());
+    let prev_detail = app
+        .try_state::<PreviousSessionDetail>()
+        .map(|s| s.inner().clone());
+    let current_marker = session_marker_path(&app).and_then(|p| read_marker(&p));
 
     let mut text = String::new();
     let _ = writeln!(text, "## Corvux Diagnostic Report");
@@ -445,6 +453,28 @@ pub async fn get_diagnostic_report(
     let _ = writeln!(text, "```");
     text.push_str(&header);
     let _ = writeln!(text, "```");
+    let _ = writeln!(text);
+
+    // Which session was flagged, how it was classified, and whether
+    // crash.log was written during it — so the crash tail below is never the
+    // only thing a reader has to go on. No paths in here, nothing to redact.
+    let _ = writeln!(text, "### Previous session");
+    let _ = writeln!(text);
+    match (&prev_info, &prev_detail) {
+        (Some(info), Some(detail)) => {
+            text.push_str(&describe_previous_session(
+                info,
+                detail,
+                current_marker.as_ref(),
+            ));
+        }
+        _ => {
+            let _ = writeln!(
+                text,
+                "- Previous-session state was not captured (startup had not finished)."
+            );
+        }
+    }
     let _ = writeln!(text);
 
     // Index health (IP-A8): indexed counts, dangling links, the last warm-
@@ -491,6 +521,12 @@ pub async fn get_diagnostic_report(
     let _ = writeln!(text);
     let _ = writeln!(text, "### Crash log tail");
     let _ = writeln!(text);
+    if let (Some(info), Some(detail)) = (&prev_info, &prev_detail) {
+        if let Some(note) = crash_tail_note(info, detail) {
+            let _ = writeln!(text, "{note}");
+            let _ = writeln!(text);
+        }
+    }
     let _ = writeln!(text, "```");
     text.push_str(&crash_tail);
     if !crash_tail.ends_with('\n') {
@@ -706,14 +742,30 @@ fn write_session_marker(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(path, payload)
 }
 
-/// Extract the `pid` field from a session-marker file. Best-effort: the marker
-/// is tiny JSON we wrote ourselves; any read/parse failure or a missing field
-/// returns None (the caller then can't prove a concurrent instance and treats
-/// the marker as a normal crash signal — i.e. fails safe toward surfacing).
-fn read_marker_pid(path: &std::path::Path) -> Option<u32> {
+/// What a session marker says about the session that wrote it. Every field
+/// is best-effort: the marker is tiny JSON we wrote ourselves, but an older
+/// build may have written fewer fields and a torn write may have left none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMarker {
+    pub version: Option<String>,
+    pub started_at: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// Parse a session-marker file. `None` when it is missing, unreadable, or not
+/// JSON — callers then know nothing about that session and must say so
+/// rather than guess. A missing `pid` leaves the multi-instance guard unable
+/// to prove a concurrent instance, so the marker is treated as a normal crash
+/// signal — i.e. it fails safe toward surfacing.
+fn read_marker(path: &std::path::Path) -> Option<SessionMarker> {
     let content = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&content).ok()?;
-    v.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32)
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    Some(SessionMarker {
+        version: text("version"),
+        started_at: text("started_at"),
+        pid: v.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32),
+    })
 }
 
 /// Best-effort liveness check for `pid`. Used to tell a still-running
@@ -797,17 +849,71 @@ pub struct PreviousCrashInfo {
 /// Tauri-managed state so the frontend's `check_previous_crash` IPC
 /// returns the cached truth instead of re-reading the marker (which by
 /// the time the IPC fires has already been overwritten by setup, making
-/// every launch look like a crash). See `capture_previous_session_state`.
+/// every launch look like a crash). See `capture_previous_session`.
 pub struct PreviousSessionState(pub PreviousCrashInfo);
+
+/// Facts about the previous session that the diagnostic report needs but the
+/// IPC-facing [`PreviousCrashInfo`] deliberately doesn't carry. Captured in
+/// the same pass, before the marker is overwritten — afterwards the previous
+/// session's version / start time / pid are gone for good. Managed as its own
+/// state; never crosses IPC, so no specta type and no bindings change.
+#[derive(Debug, Clone, Default)]
+pub struct PreviousSessionDetail {
+    /// A marker file existed at startup — the raw signal, before the
+    /// concurrent-instance guard and the debug/mobile suppression.
+    pub marker_present: bool,
+    /// What that marker said about the session that wrote it.
+    pub marker: Option<SessionMarker>,
+    /// The marker's pid is a different, still-running process: another
+    /// Corvux instance owns it, so this is not a crash.
+    pub concurrent_instance: bool,
+    /// A marker was left behind but this build declined to flag it (debug /
+    /// mobile build with no crash.log written during that session).
+    pub suppressed: bool,
+    /// `crash.log` last-written time, RFC3339 UTC, whether or not it belongs
+    /// to the flagged session. `PreviousCrashInfo::crash_log_mtime` is only
+    /// set when the log is fresh; this one is what lets the report DATE a
+    /// stale log instead of pasting it undated.
+    pub crash_log_mtime: Option<String>,
+    /// `Some(true)` — crash.log was written at/after the flagged session
+    /// started; `Some(false)` — it predates that session (nothing was
+    /// recorded during it); `None` — can't tell (no marker, no crash.log, or
+    /// an mtime the OS wouldn't give us).
+    pub crash_log_fresh: Option<bool>,
+}
 
 /// Read the session-active marker BEFORE we touch it for the current
 /// run. Snapshots `crashed` + `crash.log` excerpt while they still
 /// reflect the previous session, then returns the result for caching.
 /// Caller must follow this with `mark_session_started` to write the
 /// marker for the *current* session.
-pub fn capture_previous_session_state(app: &AppHandle) -> PreviousCrashInfo {
+pub fn capture_previous_session(app: &AppHandle) -> (PreviousCrashInfo, PreviousSessionDetail) {
     let marker = session_marker_path(app);
-    let mut crashed = marker.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let crash_log = crash_log_path(app);
+    snapshot_previous_session(
+        marker.as_deref(),
+        crash_log.as_deref(),
+        std::process::id(),
+        pid_alive,
+    )
+}
+
+/// The `AppHandle`-free core of [`capture_previous_session`], so the whole
+/// decision (crashed? why not? whose crash.log?) is testable against a temp
+/// dir with a fake liveness probe.
+fn snapshot_previous_session(
+    marker: Option<&std::path::Path>,
+    crash_log: Option<&std::path::Path>,
+    own_pid: u32,
+    is_alive: impl Fn(u32) -> bool,
+) -> (PreviousCrashInfo, PreviousSessionDetail) {
+    let marker_present = marker.map(|p| p.exists()).unwrap_or(false);
+    let mut crashed = marker_present;
+    let marker_info = if marker_present {
+        marker.and_then(read_marker)
+    } else {
+        None
+    };
 
     // Multi-instance guard: a leftover marker is only a crash signal if the
     // process that wrote it is GONE. If that PID is still alive, this is a
@@ -815,50 +921,56 @@ pub fn capture_previous_session_state(app: &AppHandle) -> PreviousCrashInfo {
     // app_data_dir) — not a crash. A crashed process is dead, so a live
     // marker-PID can never hide a real crash (rare PID reuse aside). Fixes the
     // "two instances → false crash prompt" case.
+    let mut concurrent_instance = false;
     if crashed {
-        if let Some(p) = marker.as_ref().and_then(|m| read_marker_pid(m)) {
-            if p != std::process::id() && pid_alive(p) {
+        if let Some(p) = marker_info.as_ref().and_then(|m| m.pid) {
+            if p != own_pid && is_alive(p) {
                 crashed = false;
+                concurrent_instance = true;
             }
         }
     }
 
+    // Staleness gate: only attach the crash.log excerpt when it was written
+    // DURING the flagged session (log mtime >= marker mtime — the marker is
+    // written once at session start and this runs before the current session
+    // rewrites it). crash.log is append-only across sessions, so without this
+    // gate any hard kill (dev-rebuild swap, task-manager kill, OS shutdown)
+    // resurfaces the tail of a panic from weeks ago: the stale excerpt defeats
+    // the dev-rebuild suppression below and pairs a scary old trace with a
+    // benign event ("crash dialog on most dev launches").
+    //
+    // The log's mtime and freshness are recorded for the report whenever a
+    // marker exists — even when the session isn't flagged — so the report can
+    // say "crash.log was last written <t>, before that session started".
+    let log_meta = crash_log.and_then(|p| std::fs::metadata(p).ok());
+    let log_mtime = log_meta.as_ref().and_then(|m| m.modified().ok());
+    let marker_mtime = marker
+        .filter(|_| marker_present)
+        .and_then(|m| std::fs::metadata(m).ok())
+        .and_then(|md| md.modified().ok());
+    let crash_log_fresh = if marker_present {
+        crash_log_freshness(marker_mtime, log_mtime)
+    } else {
+        None
+    };
+    let detail_log_mtime = log_mtime
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format_unix(d.as_secs(), d.subsec_millis()));
+
     let mut crash_log_mtime: Option<String> = None;
     let mut crash_excerpt: Option<String> = None;
-    if crashed {
+    if crashed && crash_log_is_fresh(marker_mtime, log_mtime) {
         // Resolve crash.log through the SAME candidate list the panic hook
         // writes to (`crash_log_path`). Using `corvux_data_dir` here was
         // the bug: it appended a `corvux/` segment the AUDIT-043b writer no
         // longer uses, so the excerpt was always None — real panics read as
         // "unclean shutdown" and debug/mobile builds suppressed the popup.
-        //
-        // Staleness gate: only attach the excerpt when crash.log was written
-        // DURING the flagged session (log mtime >= marker mtime — the marker
-        // is written once at session start and this runs before the current
-        // session rewrites it). crash.log is append-only across sessions, so
-        // without this gate any hard kill (dev-rebuild swap, task-manager
-        // kill, OS shutdown) resurfaces the tail of a panic from weeks ago:
-        // the stale excerpt defeats the dev-rebuild suppression below and
-        // pairs a scary old trace with a benign event ("crash dialog on
-        // most dev launches").
-        let marker_mtime = marker
-            .as_ref()
-            .and_then(|m| std::fs::metadata(m).ok())
-            .and_then(|md| md.modified().ok());
-        if let Some(log_path) = crash_log_path(app) {
-            if let Ok(meta) = std::fs::metadata(&log_path) {
-                let log_mtime = meta.modified().ok();
-                if crash_log_is_fresh(marker_mtime, log_mtime) {
-                    if let Some(mtime) = log_mtime {
-                        if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                            crash_log_mtime = Some(format_unix(d.as_secs(), d.subsec_millis()));
-                        }
-                    }
-                    let excerpt = read_tail(&log_path, meta.len(), 4 * 1024);
-                    if !excerpt.is_empty() {
-                        crash_excerpt = Some(excerpt);
-                    }
-                }
+        if let (Some(log_path), Some(meta)) = (crash_log, log_meta.as_ref()) {
+            crash_log_mtime = detail_log_mtime.clone();
+            let excerpt = read_tail(log_path, meta.len(), 4 * 1024);
+            if !excerpt.is_empty() {
+                crash_excerpt = Some(excerpt);
             }
         }
     }
@@ -883,37 +995,192 @@ pub fn capture_previous_session_state(app: &AppHandle) -> PreviousCrashInfo {
     // hook couldn't capture (OOM, SEH exception, std::process::abort),
     // which is exactly the kind of thing we want users to surface to us.
     #[cfg(any(debug_assertions, target_os = "ios", target_os = "android"))]
-    if crashed && crash_excerpt.is_none() {
+    let suppressed = crashed && crash_excerpt.is_none();
+    #[cfg(not(any(debug_assertions, target_os = "ios", target_os = "android")))]
+    let suppressed = false;
+    if suppressed {
         crashed = false;
     }
 
-    PreviousCrashInfo {
-        crashed,
-        crash_log_mtime,
-        crash_excerpt,
-    }
+    (
+        PreviousCrashInfo {
+            crashed,
+            crash_log_mtime,
+            crash_excerpt,
+        },
+        PreviousSessionDetail {
+            marker_present,
+            marker: marker_info,
+            concurrent_instance,
+            suppressed,
+            crash_log_mtime: detail_log_mtime,
+            crash_log_fresh,
+        },
+    )
 }
 
 /// Decide whether crash.log belongs to the flagged session. Fresh means
 /// "modified at or after the session marker was written" — the marker is
 /// created once at session start, so anything older is a leftover from an
 /// earlier session and must not be surfaced as this session's crash.
-/// When either mtime is unavailable we can't prove staleness, so we fail
-/// toward surfacing (`true`) — same fail-safe direction as the PID check.
+/// `None` when either mtime is unavailable: we can't prove anything either
+/// way. See [`crash_log_is_fresh`] for how the crash popup resolves that.
+fn crash_log_freshness(
+    marker_mtime: Option<std::time::SystemTime>,
+    log_mtime: Option<std::time::SystemTime>,
+) -> Option<bool> {
+    match (marker_mtime, log_mtime) {
+        (Some(marker), Some(log)) => Some(log >= marker),
+        _ => None,
+    }
+}
+
+/// Fail-safe form of [`crash_log_freshness`] for the crash popup: when we
+/// can't prove the log is stale we fail toward surfacing it (`true`) — same
+/// fail-safe direction as the PID check. The diagnostic report does NOT use
+/// this: it reports the unknown as unknown.
 fn crash_log_is_fresh(
     marker_mtime: Option<std::time::SystemTime>,
     log_mtime: Option<std::time::SystemTime>,
 ) -> bool {
-    match (marker_mtime, log_mtime) {
-        (Some(marker), Some(log)) => log >= marker,
-        _ => true,
+    crash_log_freshness(marker_mtime, log_mtime).unwrap_or(true)
+}
+
+/// The "### Previous session" block of the diagnostic report: which session
+/// was flagged (version / start time / pid from its own marker), how it was
+/// classified, and whether `crash.log` was written during it. Pure so the
+/// wording each case promises is pinned by tests.
+///
+/// The point of the block is to keep the report from implying a cause it
+/// can't prove: an unclean-exit report whose only crash evidence is an old
+/// panic from a different build reads as "that panic did it". With the
+/// session's own start time next to `crash.log`'s last-write time the
+/// reader can see that it didn't.
+fn describe_previous_session(
+    info: &PreviousCrashInfo,
+    detail: &PreviousSessionDetail,
+    current: Option<&SessionMarker>,
+) -> String {
+    let mut out = String::new();
+    let session = detail.marker.as_ref().map(describe_marker).or_else(|| {
+        detail
+            .marker_present
+            .then(|| "marker file present but unreadable".to_string())
+    });
+    let log_when = detail.crash_log_mtime.as_deref();
+
+    if info.crashed {
+        let _ = writeln!(
+            out,
+            "- Result: UNCLEAN — the session marker was left behind and the process that wrote it is gone."
+        );
+        if let Some(s) = &session {
+            let _ = writeln!(out, "- Flagged session: {s}");
+        }
+        match (detail.crash_log_fresh, log_when) {
+            (Some(true), Some(t)) => {
+                let _ = writeln!(
+                    out,
+                    "- crash.log: written during that session (last write {t}) — a panic is the likely cause; see the crash tail below."
+                );
+            }
+            (Some(false), Some(t)) => {
+                let _ = writeln!(
+                    out,
+                    "- crash.log: last written {t}, before that session started — no Rust panic was recorded during it."
+                );
+                let _ = writeln!(out, "- Reading: {NO_PANIC_READING}");
+            }
+            (_, None) => {
+                let _ = writeln!(
+                    out,
+                    "- crash.log: no crash.log on disk — no Rust panic was recorded during that session."
+                );
+                let _ = writeln!(out, "- Reading: {NO_PANIC_READING}");
+            }
+            (None, Some(t)) => {
+                let _ = writeln!(
+                    out,
+                    "- crash.log: last written {t}; could not compare it with the session start, so it is unknown whether it belongs to that session."
+                );
+            }
+        }
+    } else if detail.concurrent_instance {
+        let pid = detail
+            .marker
+            .as_ref()
+            .and_then(|m| m.pid)
+            .map(|p| format!(" (pid {p})"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "- Result: not a crash — another Corvux process{pid} is still running and owns the session marker."
+        );
+        if let Some(s) = &session {
+            let _ = writeln!(out, "- Other session: {s}");
+        }
+    } else if detail.suppressed {
+        let _ = writeln!(
+            out,
+            "- Result: marker left behind, prompt suppressed — this build treats a marker with no crash.log entry from that session as a dev-rebuild kill or an OS-terminated suspended app, not a crash."
+        );
+        if let Some(s) = &session {
+            let _ = writeln!(out, "- Previous session: {s}");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "- Result: the previous session ended cleanly (it removed its marker) — or this is the first launch."
+        );
     }
+
+    if let Some(c) = current {
+        let _ = writeln!(out, "- This session: {}", describe_marker(c));
+    }
+    out
+}
+
+/// Shared "what this usually means" line for a flagged session with no panic.
+/// Lists causes, not a verdict — the report can't tell them apart.
+const NO_PANIC_READING: &str = "the process ended without Rust's panic hook running. Typical causes: an external kill (Task Manager, a dev-rebuild swap), a forced OS shutdown or power loss, a native abort that bypasses the panic hook (WebView2, out-of-memory), or a kill during the 2 s sync teardown.";
+
+fn describe_marker(m: &SessionMarker) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = &m.version {
+        parts.push(format!("Corvux v{v}"));
+    }
+    if let Some(t) = &m.started_at {
+        parts.push(format!("started {t}"));
+    }
+    if let Some(p) = m.pid {
+        parts.push(format!("pid {p}"));
+    }
+    if parts.is_empty() {
+        "marker unreadable".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// One-line note placed above the "Crash log tail" block saying whose
+/// entries those are. `None` when there is no crash.log to describe.
+fn crash_tail_note(info: &PreviousCrashInfo, detail: &PreviousSessionDetail) -> Option<String> {
+    let t = detail.crash_log_mtime.as_deref()?;
+    Some(match (info.crashed, detail.crash_log_fresh) {
+        (true, Some(false)) => format!(
+            "_These entries predate the flagged session (crash.log last written {t}); they did not end it._"
+        ),
+        (true, Some(true)) => format!(
+            "_crash.log was written during the flagged session (last write {t})._"
+        ),
+        _ => format!("_crash.log last written {t}._"),
+    })
 }
 
 /// Return the cached previous-session state captured at setup.
 ///
 /// Reads from `PreviousSessionState` (managed in `lib.rs::run` setup
-/// closure, populated by `capture_previous_session_state` BEFORE the
+/// closure, populated by `capture_previous_session` BEFORE the
 /// marker for the current session is written). Re-reading the marker
 /// from disk here would be wrong — by the time this IPC fires, the
 /// marker has already been overwritten and would always look like a
@@ -1360,7 +1627,7 @@ mod tests {
         let path = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
         write_session_marker(&path).expect("write marker");
         assert_eq!(
-            read_marker_pid(&path),
+            read_marker(&path).and_then(|m| m.pid),
             Some(std::process::id()),
             "marker should record our own PID"
         );
@@ -1382,8 +1649,345 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("m.json");
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(read_marker_pid(&path), None, "garbage → None");
+        assert_eq!(read_marker(&path), None, "garbage → None");
         std::fs::write(&path, r#"{"version":"0.1.3"}"#).unwrap();
-        assert_eq!(read_marker_pid(&path), None, "no pid field → None");
+        assert_eq!(
+            read_marker(&path).and_then(|m| m.pid),
+            None,
+            "no pid field → None"
+        );
+    }
+
+    // ── Previous-session block in the diagnostic report ───────────────────
+    //
+    // Regression for the 2026-12-04 "Corvux didn't shut down cleanly" report
+    // (v0.2.8, Windows): the report pasted the raw append-only crash.log
+    // tail — ~55 tao "cannot move state from Destroyed" panics, the newest
+    // from 2026-11-28 and ALL from tao-0.35.2 builds — under a flagged
+    // session that had recorded no panic at all. Nothing in the report said
+    // which session was flagged, when it started, or that crash.log predated
+    // it, so the stale panics read as the cause and the real question (what
+    // killed the session?) was unanswerable from the report.
+
+    fn marker_fixture() -> SessionMarker {
+        SessionMarker {
+            version: Some("0.2.8".into()),
+            started_at: Some("2026-12-04T09:01:02.123Z".into()),
+            pid: Some(4321),
+        }
+    }
+
+    fn flagged_info() -> PreviousCrashInfo {
+        PreviousCrashInfo {
+            crashed: true,
+            crash_log_mtime: None,
+            crash_excerpt: None,
+        }
+    }
+
+    fn stale_flagged_detail() -> PreviousSessionDetail {
+        PreviousSessionDetail {
+            marker_present: true,
+            marker: Some(marker_fixture()),
+            crash_log_mtime: Some("2026-11-28T01:30:46.000Z".into()),
+            crash_log_fresh: Some(false),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn report_flagged_session_with_stale_crash_log_says_no_panic_was_recorded() {
+        let text = describe_previous_session(&flagged_info(), &stale_flagged_detail(), None);
+        // Identifies WHICH session was flagged.
+        assert!(text.contains("0.2.8"), "marker version missing: {text}");
+        assert!(
+            text.contains("2026-12-04T09:01:02.123Z"),
+            "marker started_at missing: {text}"
+        );
+        assert!(text.contains("4321"), "marker pid missing: {text}");
+        // Says crash.log predates it, with the timestamp that proves it.
+        assert!(
+            text.contains("2026-11-28T01:30:46.000Z"),
+            "crash.log mtime missing: {text}"
+        );
+        assert!(
+            text.contains("no Rust panic"),
+            "must state that no panic was recorded: {text}"
+        );
+        // And must NOT blame a panic.
+        assert!(
+            !text.contains("a panic is the likely cause"),
+            "stale crash.log must not be blamed: {text}"
+        );
+    }
+
+    #[test]
+    fn report_flagged_session_with_fresh_crash_log_points_at_the_panic() {
+        let detail = PreviousSessionDetail {
+            crash_log_mtime: Some("2026-12-04T10:00:00.000Z".into()),
+            crash_log_fresh: Some(true),
+            ..stale_flagged_detail()
+        };
+        let text = describe_previous_session(&flagged_info(), &detail, None);
+        assert!(
+            text.contains("a panic is the likely cause"),
+            "fresh crash.log should point at the panic: {text}"
+        );
+        assert!(
+            !text.contains("no Rust panic"),
+            "fresh crash.log must not claim 'no panic': {text}"
+        );
+    }
+
+    #[test]
+    fn report_flagged_session_without_crash_log_is_not_blamed_on_a_panic() {
+        let detail = PreviousSessionDetail {
+            crash_log_mtime: None,
+            crash_log_fresh: None,
+            ..stale_flagged_detail()
+        };
+        let text = describe_previous_session(&flagged_info(), &detail, None);
+        assert!(text.contains("no crash.log"), "{text}");
+        assert!(text.contains("no Rust panic"), "{text}");
+    }
+
+    #[test]
+    fn report_flagged_session_with_unreadable_marker_says_so() {
+        let detail = PreviousSessionDetail {
+            marker_present: true,
+            marker: None,
+            crash_log_mtime: None,
+            crash_log_fresh: None,
+            ..Default::default()
+        };
+        let text = describe_previous_session(&flagged_info(), &detail, None);
+        assert!(text.contains("UNCLEAN"), "{text}");
+        assert!(text.contains("present but unreadable"), "{text}");
+    }
+
+    #[test]
+    fn report_clean_previous_session_is_stated_plainly() {
+        let info = PreviousCrashInfo {
+            crashed: false,
+            crash_log_mtime: None,
+            crash_excerpt: None,
+        };
+        let text = describe_previous_session(&info, &PreviousSessionDetail::default(), None);
+        assert!(text.contains("ended cleanly"), "{text}");
+        assert!(!text.contains("UNCLEAN"), "{text}");
+    }
+
+    #[test]
+    fn report_concurrent_instance_is_not_called_a_crash() {
+        let info = PreviousCrashInfo {
+            crashed: false,
+            crash_log_mtime: None,
+            crash_excerpt: None,
+        };
+        let detail = PreviousSessionDetail {
+            marker_present: true,
+            marker: Some(marker_fixture()),
+            concurrent_instance: true,
+            ..Default::default()
+        };
+        let text = describe_previous_session(&info, &detail, None);
+        assert!(text.contains("another Corvux process"), "{text}");
+        assert!(text.contains("4321"), "{text}");
+        assert!(!text.contains("UNCLEAN"), "{text}");
+    }
+
+    #[test]
+    fn report_suppressed_marker_explains_why_no_prompt_was_shown() {
+        let info = PreviousCrashInfo {
+            crashed: false,
+            crash_log_mtime: None,
+            crash_excerpt: None,
+        };
+        let detail = PreviousSessionDetail {
+            marker_present: true,
+            marker: Some(marker_fixture()),
+            suppressed: true,
+            crash_log_fresh: Some(false),
+            ..Default::default()
+        };
+        let text = describe_previous_session(&info, &detail, None);
+        assert!(text.contains("suppressed"), "{text}");
+        assert!(!text.contains("UNCLEAN"), "{text}");
+    }
+
+    #[test]
+    fn report_names_the_current_session_for_log_correlation() {
+        let current = SessionMarker {
+            version: Some("0.2.8".into()),
+            started_at: Some("2026-12-04T17:26:20.000Z".into()),
+            pid: Some(9999),
+        };
+        let text =
+            describe_previous_session(&flagged_info(), &stale_flagged_detail(), Some(&current));
+        assert!(text.contains("This session"), "{text}");
+        assert!(text.contains("2026-12-04T17:26:20.000Z"), "{text}");
+    }
+
+    #[test]
+    fn crash_tail_note_marks_a_stale_tail_as_not_the_cause() {
+        let note = crash_tail_note(&flagged_info(), &stale_flagged_detail())
+            .expect("a flagged session with a crash.log needs a note");
+        assert!(note.contains("predate"), "{note}");
+        assert!(note.contains("2026-11-28T01:30:46.000Z"), "{note}");
+    }
+
+    #[test]
+    fn crash_tail_note_for_fresh_log_says_it_was_written_during_the_session() {
+        let detail = PreviousSessionDetail {
+            crash_log_fresh: Some(true),
+            ..stale_flagged_detail()
+        };
+        let note = crash_tail_note(&flagged_info(), &detail).expect("note");
+        assert!(note.contains("during the flagged session"), "{note}");
+        assert!(!note.contains("predate"), "{note}");
+    }
+
+    #[test]
+    fn crash_tail_note_absent_when_there_is_no_crash_log() {
+        let detail = PreviousSessionDetail {
+            crash_log_mtime: None,
+            crash_log_fresh: None,
+            ..stale_flagged_detail()
+        };
+        assert_eq!(crash_tail_note(&flagged_info(), &detail), None);
+    }
+
+    #[test]
+    fn crash_tail_note_for_clean_session_only_dates_the_log() {
+        let info = PreviousCrashInfo {
+            crashed: false,
+            crash_log_mtime: None,
+            crash_excerpt: None,
+        };
+        let detail = PreviousSessionDetail {
+            crash_log_mtime: Some("2026-11-28T01:30:46.000Z".into()),
+            ..Default::default()
+        };
+        let note = crash_tail_note(&info, &detail).expect("note");
+        assert!(note.contains("2026-11-28T01:30:46.000Z"), "{note}");
+        assert!(!note.contains("flagged"), "{note}");
+    }
+
+    #[test]
+    fn read_marker_returns_version_started_at_and_pid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        write_session_marker(&path).expect("write marker");
+        let m = read_marker(&path).expect("marker parses");
+        assert_eq!(m.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(m.pid, Some(std::process::id()));
+        assert!(
+            m.started_at.as_deref().is_some_and(|s| s.ends_with('Z')),
+            "started_at should be an RFC3339 UTC stamp: {m:?}"
+        );
+        // Garbage / missing → None, never a panic.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_marker(&path).is_none());
+        assert!(read_marker(&tmp.path().join("missing")).is_none());
+    }
+
+    // `snapshot_previous_session` is the AppHandle-free core of
+    // `capture_previous_session`. Fixtures: a marker written "now" and a
+    // crash.log whose mtime we pin relative to it.
+
+    fn pin_mtime(path: &std::path::Path, t: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_without_marker_is_clean() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        let (info, detail) = snapshot_previous_session(Some(&marker), None, 1, |_| false);
+        assert!(!info.crashed);
+        assert!(!detail.marker_present);
+        assert!(detail.marker.is_none());
+        assert_eq!(detail.crash_log_fresh, None);
+    }
+
+    #[test]
+    fn snapshot_with_stale_crash_log_records_stale_and_never_attaches_the_excerpt() {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        let log = tmp.path().join("crash.log");
+        write_session_marker(&marker).unwrap();
+        std::fs::write(&log, "[PANIC] old, from a previous build\n").unwrap();
+        pin_mtime(
+            &log,
+            SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 6),
+        );
+
+        let (info, detail) = snapshot_previous_session(Some(&marker), Some(&log), 1, |_| false);
+        assert!(detail.marker_present);
+        assert_eq!(
+            detail.marker.as_ref().and_then(|m| m.version.as_deref()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            detail.crash_log_fresh,
+            Some(false),
+            "log predates the session"
+        );
+        assert!(
+            detail.crash_log_mtime.is_some(),
+            "the stale log's mtime is still reported so the report can date it"
+        );
+        assert!(!detail.concurrent_instance);
+        assert!(
+            info.crash_excerpt.is_none(),
+            "stale excerpt must not attach"
+        );
+        // Debug/test builds suppress a marker with no fresh crash.log; a
+        // release build flags it. Either way the detail says which.
+        assert_eq!(info.crashed, !cfg!(debug_assertions));
+        assert_eq!(detail.suppressed, cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn snapshot_with_fresh_crash_log_flags_the_session_and_attaches_the_excerpt() {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        let log = tmp.path().join("crash.log");
+        write_session_marker(&marker).unwrap();
+        std::fs::write(&log, "[PANIC] during the flagged session\n").unwrap();
+        pin_mtime(&log, SystemTime::now() + Duration::from_secs(60));
+
+        let (info, detail) = snapshot_previous_session(Some(&marker), Some(&log), 1, |_| false);
+        assert!(
+            info.crashed,
+            "marker + fresh crash.log is a crash in every build"
+        );
+        assert!(info.crash_excerpt.is_some());
+        assert_eq!(detail.crash_log_fresh, Some(true));
+        assert!(!detail.suppressed);
+    }
+
+    #[test]
+    fn snapshot_with_live_marker_pid_is_a_concurrent_instance_not_a_crash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("corvux").join(SESSION_MARKER_FILENAME);
+        write_session_marker(&marker).unwrap(); // pid = this test process
+                                                // We pretend to be a different process (own_pid = 1) and report the
+                                                // marker's pid as alive.
+        let (info, detail) = snapshot_previous_session(Some(&marker), None, 1, |_| true);
+        assert!(!info.crashed);
+        assert!(detail.concurrent_instance);
+        assert!(
+            !detail.suppressed,
+            "concurrency, not suppression, explains it"
+        );
+        assert!(detail.marker_present);
     }
 }

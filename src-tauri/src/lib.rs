@@ -624,8 +624,9 @@ pub fn run() {
             // true` on every launch (false positive — was the actual
             // bug behind the recurring "Corvux closed unexpectedly"
             // dialog after a clean exit).
-            let prev_session = diagnostics::capture_previous_session_state(app.handle());
+            let (prev_session, prev_detail) = diagnostics::capture_previous_session(app.handle());
             app.manage(diagnostics::PreviousSessionState(prev_session));
+            app.manage(prev_detail);
             diagnostics::mark_session_started(app.handle());
 
             // Loud-warn if the updater is wired but unconfigured. A

@@ -531,7 +531,7 @@ export const commands = {
 	 *  Return the cached previous-session state captured at setup.
 	 * 
 	 *  Reads from `PreviousSessionState` (managed in `lib.rs::run` setup
-	 *  closure, populated by `capture_previous_session_state` BEFORE the
+	 *  closure, populated by `capture_previous_session` BEFORE the
 	 *  marker for the current session is written). Re-reading the marker
 	 *  from disk here would be wrong — by the time this IPC fires, the
 	 *  marker has already been overwritten and would always look like a
