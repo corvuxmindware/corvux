@@ -85,17 +85,13 @@ jobs:
         run: cargo test --lib
 
       # Standalone integration targets are not executed by `cargo test --lib`.
-      # Keep platform bundle metadata, graph indexing, and sync invariants in
-      # the release gate instead of merely compiling them under clippy.
+      # Run EVERY one (bundle metadata, graph indexing, sync invariants and the
+      # text-only guards); the glob picks up new files by itself. Until
+      # 2026-12-11 this was a hand-kept list, so most guard files never ran
+      # here and guarded nothing.
       - name: cargo test (integration suites)
         working-directory: src-tauri
-        run: >-
-          cargo test
-          --test graph_indexing
-          --test ios_bundle_config
-          --test macos_bundle_config
-          --test sync_invariants
-          --test windows_bundle_config
+        run: cargo test --test '*'
 
       # corvux-mcp is a standalone crate (its own Cargo.lock, not a workspace
       # member of src-tauri), so the steps above never lint or test it — they

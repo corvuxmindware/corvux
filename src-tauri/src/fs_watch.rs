@@ -173,7 +173,17 @@ mod tests {
         let base = fingerprint(&dirs);
         assert_eq!(base, fingerprint(&dirs), "unchanged tree is stable");
 
+        // Same size, same inode: only the mtime shows this edit. A rewrite in
+        // the same coarse clock tick (a few ms on Linux) keeps the old mtime,
+        // which made this test fail on most Linux runs, so set a distinct one
+        // the way a real later edit would.
         std::fs::write(root.join("s/SKILL.md"), "b").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("s/SKILL.md"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
         let edited = fingerprint(&dirs);
         assert_ne!(base, edited, "edit");
 
