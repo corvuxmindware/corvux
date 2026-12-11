@@ -2,6 +2,12 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import jsQR from "jsqr";
 import { log } from "../../../lib/log";
 import { reportActionError } from "../../../lib/action-error";
+import {
+  centerSquare,
+  createNativeQrDetector,
+  detectWithTimeout,
+  type QrDetector,
+} from "./qrScan";
 
 /**
  * Camera-based QR scanner for the pairing flow. Opens a back-facing camera via
@@ -39,6 +45,15 @@ import { reportActionError } from "../../../lib/action-error";
  * in a `createElement` / `importNode` <video> → live picture. So the element is
  * created imperatively and inserted as a node. Do not move it back into JSX.
  *
+ * ## Decoding (dense codes — field report 2026-11-28)
+ * A pairing code from a PC on an IPv6 network was too dense for jsQR on a
+ * 1280×720 full frame. Now: ask for 1920×1080; decode only the centered
+ * square the preview shows (full resolution where the user aims, and never a
+ * code the user can't see); and use the platform's own reader
+ * (`BarcodeDetector`, Android WebView + Play services) when present,
+ * alternating with jsQR because a present-but-broken platform reader can
+ * silently find nothing, and bounded by a timeout because it could hang.
+ *
  * The PIN is intentionally NOT in the QR — it stays manual as the out-of-band
  * MitM check. Scanning only fills the ticket.
  */
@@ -67,6 +82,8 @@ export default function QrScanner(props: {
   let stream: MediaStream | null = null;
   let raf: number | null = null;
   let done = false;
+  // The platform QR reader, when the WebView has one (see qrScan.ts).
+  let detector: QrDetector | null = null;
 
   function stopStream() {
     if (stream) {
@@ -88,12 +105,14 @@ export default function QrScanner(props: {
   /** (Re)open a camera by deviceId, or the default back camera if omitted. */
   async function openCamera(deviceId?: string): Promise<void> {
     stopStream();
-    // Request a high capture resolution: the pairing ticket is ~287 chars, so
-    // the QR is dense (many small modules). At default webcam resolution jsQR
-    // can't resolve the modules; 1280×720+ gives it enough pixels to decode.
+    // Request a high capture resolution: the pairing ticket is ~290–380
+    // chars, so the QR is dense (many small modules). At default webcam
+    // resolution jsQR can't resolve the modules; 1080p gives it room to read
+    // the code from a distance the lens can still focus at. `ideal`, so a
+    // camera that can't do it falls back to its best mode instead of failing.
     const resolution = {
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
     };
     const videoConstraints: MediaTrackConstraints = deviceId
       ? { deviceId: { exact: deviceId }, ...resolution }
@@ -158,29 +177,57 @@ export default function QrScanner(props: {
     return bestIdx;
   }
 
+  /** Copy the centered square the preview shows (what the user aims at) onto
+   *  the canvas. Both readers decode ONLY this — never a code outside the
+   *  visible box. Returns its side in pixels (0 = no frame yet). */
+  function grabCenter(ctx: CanvasRenderingContext2D): number {
+    const { sx, sy, side } = centerSquare(video.videoWidth, video.videoHeight);
+    if (side === 0) return 0;
+    if (canvas.width !== side) {
+      canvas.width = side;
+      canvas.height = side;
+    }
+    ctx.drawImage(video, sx, sy, side, side, 0, 0, side, side);
+    return side;
+  }
+
+  function scanWithJsQr(ctx: CanvasRenderingContext2D, side: number): string | null {
+    const frame = ctx.getImageData(0, 0, side, side);
+    const code = jsQR(frame.data, side, side, { inversionAttempts: "dontInvert" });
+    return code?.data ? code.data : null;
+  }
+
   function startLoop() {
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const tick = () => {
+    // With a platform reader, alternate it with jsQR frame by frame: the
+    // platform reader is far better at dense codes, but on a phone without
+    // Play services it can exist and still find nothing, forever.
+    let nativeTurn = true;
+    const tick = async () => {
       if (done) return;
       if (ctx && video.readyState >= video.HAVE_CURRENT_DATA) {
-        const w = video.videoWidth;
-        const h = video.videoHeight;
-        if (w > 0 && h > 0) {
-          canvas.width = w;
-          canvas.height = h;
-          ctx.drawImage(video, 0, 0, w, h);
-          const frame = ctx.getImageData(0, 0, w, h);
-          const code = jsQR(frame.data, w, h, { inversionAttempts: "dontInvert" });
-          if (code && code.data) {
-            cleanup();
-            props.onResult(code.data.trim());
-            return;
-          }
+        const side = grabCenter(ctx);
+        let text: string | null = null;
+        if (side > 0 && detector && nativeTurn) {
+          // The canvas isn't redrawn until this settles (bounded by the
+          // timeout), so the reader sees a stable frame.
+          const out = await detectWithTimeout(detector, canvas);
+          if (out.ok) text = out.text;
+          else detector = null; // reader threw or hung — jsQR only from here
+        } else if (side > 0) {
+          text = scanWithJsQr(ctx, side);
+        }
+        nativeTurn = !nativeTurn;
+        if (done) return; // cancelled while a platform detect was pending
+        if (text) {
+          cleanup();
+          props.onResult(text.trim());
+          return;
         }
       }
-      raf = requestAnimationFrame(tick);
+      raf = requestAnimationFrame(() => void tick());
     };
-    raf = requestAnimationFrame(tick);
+    raf = requestAnimationFrame(() => void tick());
   }
 
   onMount(async () => {
@@ -212,6 +259,7 @@ export default function QrScanner(props: {
       log.warn("qr-scanner", "camera enumerate/select failed", e);
       /* keep the default stream — still scannable */
     }
+    detector = await createNativeQrDetector();
     if (done) return; // cancelled mid-setup
     setStatus("scanning");
     startLoop();
@@ -254,7 +302,7 @@ export default function QrScanner(props: {
       <div class="text-text-muted text-[11px] text-center">
         {status() === "starting"
           ? "Starting camera…"
-          : "Point at the QR code on the other device"}
+          : "Point at the QR code on the other device. Hold the phone about 15–25 cm away — the code doesn't need to fill the box."}
       </div>
       <button
         class="w-full text-text-muted text-xs hover:text-text-secondary"

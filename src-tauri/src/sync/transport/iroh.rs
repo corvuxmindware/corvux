@@ -333,7 +333,8 @@ struct TicketWire {
     nid: String,
     /// Direct LAN/WAN addresses the host advertised, formatted as
     /// `ip:port`. Lets the joining device skip discovery on the same
-    /// network.
+    /// network. Trimmed by [`ticket_addrs`] to what another device can use,
+    /// so the QR stays small enough to scan.
     #[serde(default)]
     a: Vec<String>,
     /// Relay URL (e.g. `https://...`) the host is currently homed on.
@@ -350,6 +351,88 @@ struct TicketWire {
     s: Option<crate::sensitive::SecretString>,
 }
 
+/// Most IPv6 networks (/64s) a ticket carries. IPv4 is never capped: in the
+/// default strict-P2P mode the ticket's address list is the ONLY way the
+/// joiner finds the host on a first pair (relay off; the N0 pkarr publisher
+/// only publishes relay URLs; mDNS feeds only already-paired peers), and on a
+/// PC with WSL / Hyper-V / Docker / VPN adapters the real LAN address can
+/// sort after a dozen virtual ones — dropping it would make pairing time out
+/// with no fallback ("Copy code" carries the same list). A denser QR is
+/// recoverable ("Make QR bigger", paste); a missing address is not.
+const TICKET_MAX_V6_NETS: usize = 4;
+
+/// Choose which of the host's direct addresses go into a pairing ticket.
+///
+/// The ticket is shown as a QR code, so its size matters: on a Windows PC on
+/// an IPv6 network (e.g. Jio) the raw list held two global IPv6 addresses
+/// from the same /64 (plus the relay URL when relay is on), which grew the
+/// ticket from ~290 to ~450 chars and made the QR too dense for a phone to
+/// scan (field report 2026-11-28). This drops only what the other device
+/// cannot use or does not need, and never empties a non-empty list:
+///
+/// - unspecified / multicast — never dialable;
+/// - loopback — only reachable from the host itself;
+/// - IPv6 link-local (`fe80::/10`) — needs an interface scope that is only
+///   valid on the host (`%13` means nothing on the phone);
+/// - IPv4 link-local (`169.254/16`) — but ONLY when a routable IPv4 is also
+///   present: on a cable or router without DHCP it is the one address that
+///   works;
+/// - exact duplicates;
+/// - a second IPv6 address in the same /64 on the same port — on one
+///   interface the stable and the temporary (privacy) address reach the same
+///   socket — and IPv6 beyond [`TICKET_MAX_V6_NETS`] networks.
+///
+/// If filtering would leave nothing (e.g. a host with only loopback), the
+/// deduplicated input is returned unchanged. A decoder accepts any list, so
+/// old apps read trimmed tickets fine.
+fn ticket_addrs<'a>(
+    addrs: impl IntoIterator<Item = &'a std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    use std::net::SocketAddr;
+    let mut all: Vec<SocketAddr> = Vec::new();
+    let mut v4: Vec<SocketAddr> = Vec::new();
+    let mut v4_link_local: Vec<SocketAddr> = Vec::new();
+    let mut v6: Vec<SocketAddr> = Vec::new();
+    let mut v6_nets: Vec<(u64, u16)> = Vec::new();
+    for sa in addrs {
+        if all.contains(sa) {
+            continue;
+        }
+        all.push(*sa);
+        let ip = sa.ip();
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        match sa {
+            SocketAddr::V4(a) if a.ip().is_link_local() => v4_link_local.push(*sa),
+            SocketAddr::V4(_) => v4.push(*sa),
+            SocketAddr::V6(a) => {
+                if a.ip().is_unicast_link_local() {
+                    continue;
+                }
+                // Upper 64 bits = the network prefix (/64).
+                let net = ((u128::from(*a.ip()) >> 64) as u64, a.port());
+                if v6_nets.contains(&net) || v6_nets.len() >= TICKET_MAX_V6_NETS {
+                    continue;
+                }
+                v6_nets.push(net);
+                v6.push(*sa);
+            }
+        }
+    }
+    if v4.is_empty() {
+        v4 = v4_link_local;
+    }
+    let picked: Vec<SocketAddr> = v4.into_iter().chain(v6).collect();
+    if !picked.is_empty() {
+        return picked;
+    }
+    // Nothing routable (e.g. a test runner with only loopback): keep what we
+    // have rather than ship a ticket with no address at all.
+    all.retain(|sa| !sa.ip().is_unspecified() && !sa.ip().is_multicast());
+    all
+}
+
 /// Encode a `NodeAddr` to the pairing-ticket string format, optionally carrying
 /// the session's one-time [`PairingSecret`] (SRX layer 3).
 pub fn encode_ticket(
@@ -359,13 +442,17 @@ pub fn encode_ticket(
     use base64::Engine;
     // iroh 1.x EndpointAddr fields/methods used here:
     //   .id          — EndpointId (field)
-    //   .ip_addrs()  — iterator of direct SocketAddrs
+    //   .ip_addrs()  — iterator of direct SocketAddrs (trimmed by
+    //     `ticket_addrs` so the QR stays scannable)
     //   .relay_urls() — iterator of relay URLs (multi-relay support).
     //     We persist only the first relay in the ticket — adequate for
     //     pairing; the receiver re-discovers others via N0 lookup.
     let wire = TicketWire {
         nid: addr.id.to_string(),
-        a: addr.ip_addrs().map(|sa| sa.to_string()).collect(),
+        a: ticket_addrs(addr.ip_addrs())
+            .iter()
+            .map(|sa| sa.to_string())
+            .collect(),
         r: addr.relay_urls().next().map(|u| u.to_string()),
         s: secret.map(|sec| sec.to_b64()),
     };
@@ -508,6 +595,178 @@ mod tests {
         assert!(decode_ticket_secret(&ticket).is_none());
         // A bare 64-hex NodeId paste has no envelope, so no secret.
         assert!(decode_ticket_secret(&node_id.to_string()).is_none());
+    }
+
+    fn sa(s: &str) -> std::net::SocketAddr {
+        s.parse().expect("test socket addr")
+    }
+
+    /// The address set of the Windows PC from the 2026-11-28 report (Jio
+    /// Wi-Fi): LAN IPv4, two global IPv6 in one /64 (stable + temporary), a
+    /// link-local IPv6, and the loopback pair iroh can also see.
+    fn jio_windows_addrs() -> Vec<std::net::SocketAddr> {
+        vec![
+            sa("192.168.29.20:52011"),
+            sa("[2405:201:c027:81e9:c801:a539:dab8:b7df]:52012"),
+            sa("[2405:201:c027:81e9:c7f2:4b2b:4fb5:4fa7]:52012"),
+            sa("[fe80::5519:ce09:441:f800%13]:52012"),
+            sa("127.0.0.1:52011"),
+            sa("[::1]:52012"),
+        ]
+    }
+
+    #[test]
+    fn ticket_addrs_drops_unreachable_and_redundant_addresses() {
+        let got = ticket_addrs(&jio_windows_addrs());
+        assert_eq!(
+            got,
+            vec![
+                sa("192.168.29.20:52011"),
+                sa("[2405:201:c027:81e9:c801:a539:dab8:b7df]:52012"),
+            ],
+            "keep the LAN IPv4 and ONE global IPv6 per /64; drop link-local and loopback"
+        );
+    }
+
+    #[test]
+    fn ticket_addrs_keeps_ipv6_from_different_networks_and_ports() {
+        let got = ticket_addrs(&[
+            sa("[2405:201:c027:81e9::1]:5000"),
+            sa("[2405:201:c027:81e9::2]:5000"), // same /64, same port → redundant
+            sa("[2405:201:c027:81e9::2]:6000"), // same /64, other socket → kept
+            sa("[2001:db8:aaaa:1::1]:5000"),    // other /64 → kept
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                sa("[2405:201:c027:81e9::1]:5000"),
+                sa("[2405:201:c027:81e9::2]:6000"),
+                sa("[2001:db8:aaaa:1::1]:5000"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ticket_addrs_drops_ipv4_link_local_unspecified_and_duplicates() {
+        let got = ticket_addrs(&[
+            sa("169.254.10.20:5000"),
+            sa("0.0.0.0:5000"),
+            sa("192.168.1.5:5000"),
+            sa("192.168.1.5:5000"),
+            sa("49.36.181.77:5000"),
+        ]);
+        assert_eq!(got, vec![sa("192.168.1.5:5000"), sa("49.36.181.77:5000")]);
+    }
+
+    /// Security review F1: in strict-P2P mode the ticket is the joiner's ONLY
+    /// address source on a first pair. A PC with WSL / Hyper-V / Docker /
+    /// VirtualBox / Tailscale / VPN adapters lists many IPv4 addresses that
+    /// sort before the real 192.168.x LAN one — none may be dropped.
+    #[test]
+    fn ticket_addrs_never_drops_ipv4_and_caps_only_ipv6_networks() {
+        let v4 = [
+            "10.8.0.6:5000",        // VPN
+            "100.101.102.103:5000", // Tailscale (CGNAT range)
+            "172.17.0.1:5000",      // Docker
+            "172.20.64.1:5000",     // WSL
+            "172.24.16.1:5000",     // Hyper-V Default Switch
+            "192.168.56.1:5000",    // VirtualBox host-only
+            "192.168.137.1:5000",   // hotspot
+            "192.168.200.1:5000",   // VMware
+            "192.168.201.1:5000",   // VMware
+            "192.168.29.20:5000",   // the real LAN
+        ];
+        let mut input: Vec<std::net::SocketAddr> = v4.iter().map(|s| sa(s)).collect();
+        input.extend((1..=6).map(|n| sa(&format!("[2001:db8:{n:x}::1]:5000"))));
+        let got = ticket_addrs(&input);
+        for s in v4 {
+            assert!(got.contains(&sa(s)), "{s} dropped from {got:?}");
+        }
+        let v6: Vec<_> = got.iter().filter(|a| a.is_ipv6()).collect();
+        assert_eq!(
+            v6.len(),
+            TICKET_MAX_V6_NETS,
+            "IPv6 networks capped, not dropped"
+        );
+        assert!(
+            got.iter().position(|a| a.is_ipv6()) >= Some(v4.len()),
+            "IPv4 first"
+        );
+    }
+
+    /// Security review F2: on a cable / router without DHCP the IPv4
+    /// link-local address is the only one that works — keep it then.
+    #[test]
+    fn ticket_addrs_keeps_ipv4_link_local_when_it_is_the_only_ipv4() {
+        let got = ticket_addrs(&[sa("169.254.10.20:5000"), sa("[fe80::1%3]:5000")]);
+        assert_eq!(got, vec![sa("169.254.10.20:5000")]);
+    }
+
+    /// A host with nothing routable (e.g. a CI runner with only loopback) must
+    /// still produce a ticket with an address, not an empty list.
+    #[test]
+    fn ticket_addrs_never_empties_a_non_empty_list() {
+        let got = ticket_addrs(&[sa("127.0.0.1:5000"), sa("[::1]:5000"), sa("0.0.0.0:5000")]);
+        assert_eq!(got, vec![sa("127.0.0.1:5000"), sa("[::1]:5000")]);
+        assert!(ticket_addrs(&[]).is_empty());
+    }
+
+    /// Relay on: the ticket also carries the relay URL and the public IPv4
+    /// iroh learned via QAD. Trimmed, it must stay well under the untrimmed
+    /// ~450 (the frontend test proves a 380-char code still decodes).
+    #[test]
+    fn relay_on_ticket_stays_within_the_tested_qr_size() {
+        use crate::sync::crypto::pairing::PairingSecret;
+        let node_id = node_id_for(10);
+        let relay: iroh::RelayUrl = "https://aps1-1.relay.n0.iroh-canary.iroh.link./"
+            .parse()
+            .unwrap();
+        let mut addr = NodeAddr::new(node_id).with_relay_url(relay);
+        for a in jio_windows_addrs() {
+            addr = addr.with_ip_addr(a);
+        }
+        addr = addr.with_ip_addr(sa("49.36.181.77:52011"));
+        let ticket = encode_ticket(&addr, Some(&PairingSecret::from_bytes([0x42; 32]))).unwrap();
+        assert!(
+            ticket.len() <= 380,
+            "relay-on ticket is {} chars",
+            ticket.len()
+        );
+        assert_eq!(decode_ticket(&ticket).unwrap().id, node_id);
+    }
+
+    /// The field report: on that PC the ticket (strict P2P, so no relay URL)
+    /// was ~400 chars → QR version 13. Trimmed, it must be back to the size
+    /// the QR was designed for, and still decode to the same NodeId + addrs.
+    #[test]
+    fn jio_windows_ticket_stays_small_enough_for_a_phone_to_scan() {
+        use crate::sync::crypto::pairing::PairingSecret;
+        let node_id = node_id_for(9);
+        let mut addr = NodeAddr::new(node_id);
+        for a in jio_windows_addrs() {
+            addr = addr.with_ip_addr(a);
+        }
+        let secret = PairingSecret::from_bytes([0x42; 32]);
+        let ticket = encode_ticket(&addr, Some(&secret)).unwrap();
+        assert!(
+            ticket.len() <= 300,
+            "ticket is {} chars; the pairing QR is sized for ~290",
+            ticket.len()
+        );
+        let back = decode_ticket(&ticket).unwrap();
+        assert_eq!(back.id, node_id);
+        let got: Vec<std::net::SocketAddr> = back.ip_addrs().copied().collect();
+        // iroh may hold the addrs in any order, so which of the two same-/64
+        // IPv6 survives is not fixed — exactly one of them must.
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.contains(&sa("192.168.29.20:52011")), "{got:?}");
+        let v6: Vec<_> = got.iter().filter(|a| a.is_ipv6()).collect();
+        assert_eq!(v6.len(), 1, "{got:?}");
+        assert!(
+            v6[0].to_string().starts_with("[2405:201:c027:81e9:"),
+            "{got:?}"
+        );
+        assert!(decode_ticket_secret(&ticket).is_some());
     }
 
     /// SRX layer 3: a NEW decoder must still read an OLD ticket that predates the

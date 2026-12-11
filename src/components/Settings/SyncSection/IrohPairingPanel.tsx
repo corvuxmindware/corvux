@@ -7,13 +7,26 @@ import {
   Match,
   Switch,
 } from "solid-js";
-import qrcode from "qrcode-generator";
+import { Portal } from "solid-js/web";
 import { commands, unwrap } from "../../../lib/invoke";
 import { isSecurityCancel } from "../../../lib/error";
+import { reportActionError } from "../../../lib/action-error";
+import { isMobile } from "../../../lib/platform";
 import { syncStatusStore } from "../../../stores/sync";
 import { roostStore } from "../../../stores/roost";
 import QrScanner from "./QrScanner";
 import { mergeConfirmationFor, roostFolderName } from "./pairingRoost";
+import { buildPairingQr, qrDisplaySize } from "./pairingQr";
+
+/** Largest inline QR (CSS px). Sized so a ~290–380-char code is 3–5 device
+ *  pixels per dot on a laptop screen; see `pairingQr.ts`. */
+const INLINE_QR_MAX_PX = 300;
+/** Upper bound for the enlarged view, whatever the window size. */
+const ENLARGED_QR_MAX_PX = 720;
+
+function devicePixelRatio(): number {
+  return typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+}
 
 /// Cross-network sync pairing panel (iroh transport).
 ///
@@ -67,6 +80,10 @@ export default function IrohPairingPanel() {
   // scan fills `peerTicket` and flips back. Paste stays available as a
   // fallback for devices/users where the camera isn't an option.
   const [scanning, setScanning] = createSignal(false);
+  // Host side: full-window QR view (for a phone that can't read the inline
+  // one), and a short "Copied" confirmation for the Copy code button.
+  const [enlarged, setEnlarged] = createSignal(false);
+  const [copied, setCopied] = createSignal(false);
 
   // Subscribe to engine events so the host's "showing" panel auto-flips
   // to "connected" when the other device finishes pairing. Without
@@ -165,6 +182,8 @@ export default function IrohPairingPanel() {
     setPeerTicket("");
     setPeerPin("");
     setScanning(false);
+    setEnlarged(false);
+    setCopied(false);
     setMode({ kind: "choose" });
   };
 
@@ -172,18 +191,64 @@ export default function IrohPairingPanel() {
   // so we don't recompute it whenever the user types in another field.
   // `qrcode-generator` allocates per call; gating with a memo keeps the
   // SVG stable across unrelated re-renders.
-  const qrSvg = createMemo(() => {
+  const showing = createMemo(() => {
     const m = mode();
-    if (m.kind !== "showing") return null;
-    // "L" error correction (vs "M"): the ticket is long (~287 chars), so the
-    // QR is already dense. Lower EC = fewer modules = larger, easier for the
-    // other device's camera to resolve. The link is shown on-screen at close
-    // range, so the extra error-correction redundancy buys little here.
-    const qr = qrcode(0, "L");
-    qr.addData(m.ticket);
-    qr.make();
-    return qr.createSvgTag({ scalable: true, margin: 2 });
+    return m.kind === "showing" ? m : null;
   });
+  const qr = createMemo(() => {
+    const m = showing();
+    return m ? buildPairingQr(m.ticket) : null;
+  });
+  const inlineQrPx = () => {
+    const q = qr();
+    return q ? qrDisplaySize(q.size, INLINE_QR_MAX_PX, devicePixelRatio()) : 0;
+  };
+  const enlargedQrPx = () => {
+    const q = qr();
+    if (!q) return 0;
+    const fit =
+      typeof window !== "undefined"
+        ? Math.min(window.innerWidth, window.innerHeight - 140) * 0.9
+        : ENLARGED_QR_MAX_PX;
+    return qrDisplaySize(
+      q.size,
+      Math.min(Math.max(fit, INLINE_QR_MAX_PX), ENLARGED_QR_MAX_PX),
+      devicePixelRatio(),
+    );
+  };
+
+  // Leaving the "showing" state always closes the enlarged view.
+  createEffect(() => {
+    if (!showing()) setEnlarged(false);
+  });
+  // Esc closes the enlarged view — in the capture phase, and stopped there,
+  // so the same key press doesn't also close the Settings panel behind it.
+  createEffect(() => {
+    if (!enlarged()) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setEnlarged(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => window.removeEventListener("keydown", onKey, true));
+  });
+
+  const copyCode = (ticket: string) => {
+    navigator.clipboard
+      .writeText(ticket)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      })
+      .catch((e: unknown) =>
+        reportActionError("Couldn't copy the pairing code", e, {
+          code: "PAIRING_COPY_FAIL",
+          module: "sync-pairing",
+        }),
+      );
+  };
 
   return (
     <div class="border border-border rounded p-3 space-y-3">
@@ -204,7 +269,9 @@ export default function IrohPairingPanel() {
             >
               Show pairing code
               <div class="text-[10px] font-normal text-text-muted mt-0.5">
-                On THIS device — the other one will scan
+                {isMobile()
+                  ? "On THIS device — the other one will scan"
+                  : "Recommended on a computer — scan it with your phone"}
               </div>
             </button>
             <button
@@ -213,9 +280,19 @@ export default function IrohPairingPanel() {
             >
               Enter pairing code
               <div class="text-[10px] font-normal text-text-muted mt-0.5">
-                Paste a code another device just showed
+                {isMobile()
+                  ? "Scan or paste the code shown on your computer"
+                  : "Paste a code another device just showed"}
               </div>
             </button>
+            <div
+              class="text-text-muted text-[11px]"
+              data-testid="pairing-direction-tip"
+            >
+              Pairing a phone with a computer? Show the code on the computer
+              and scan it with the phone — a laptop webcam usually can't focus
+              on a phone screen.
+            </div>
             <Show when={error()}>
               <div class="text-red-400 text-xs">{error()}</div>
             </Show>
@@ -231,30 +308,45 @@ export default function IrohPairingPanel() {
         >
           {(host) => (
             <div class="space-y-2">
-              <div class="flex gap-3 items-center">
+              <div class="flex flex-col items-center gap-2">
                 <div
-                  class="bg-white p-2 rounded shrink-0"
-                  style={{ width: "200px", height: "200px" }}
-                  innerHTML={qrSvg() ?? ""}
+                  class="bg-white rounded overflow-hidden"
+                  style={{
+                    width: `${inlineQrPx()}px`,
+                    "max-width": "100%",
+                    "aspect-ratio": "1 / 1",
+                  }}
+                  innerHTML={qr()?.svg ?? ""}
+                  data-testid="pairing-qr"
                 />
-                <div class="flex-1 space-y-2 min-w-0">
-                  <div>
-                    <div class="text-text-muted text-[10px] uppercase tracking-wide">
-                      PIN
-                    </div>
-                    <div class="text-text-primary font-mono text-2xl tracking-widest">
-                      {host().pin}
-                    </div>
-                  </div>
+                <div class="flex items-center gap-4 text-xs">
                   <button
-                    class="text-accent text-xs hover:underline"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(host().ticket);
-                    }}
+                    class="text-accent hover:underline"
+                    onClick={() => setEnlarged(true)}
                   >
-                    Copy code
+                    Make QR bigger
+                  </button>
+                  <button
+                    class="text-accent hover:underline"
+                    onClick={() => copyCode(host().ticket)}
+                  >
+                    {copied() ? "Copied" : "Copy code"}
                   </button>
                 </div>
+              </div>
+              <div class="text-center">
+                <div class="text-text-muted text-[10px] uppercase tracking-wide">
+                  PIN
+                </div>
+                <div class="text-text-primary font-mono text-2xl tracking-widest">
+                  {host().pin}
+                </div>
+              </div>
+              <div class="text-text-muted text-[11px]">
+                Scan it with the phone from about 15–25 cm away. If it won't
+                scan, use "Make QR bigger" — or "Copy code", send it privately
+                to yourself only, and paste it on the phone. Never send the PIN
+                the same way.
               </div>
               <div class="flex items-center gap-2 text-text-muted text-[11px]">
                 <span class="w-2 h-2 rounded-full bg-blue-400 animate-pulse" />
@@ -416,6 +508,40 @@ export default function IrohPairingPanel() {
           )}
         </Match>
       </Switch>
+
+      {/* ── Enlarged QR (host) ─────────────────────────────────────── */}
+      {/* Portal: a transformed ancestor (the Settings sheet) would otherwise
+          trap `position: fixed` inside it. */}
+      <Show when={enlarged() && showing()}>
+        {(host) => (
+          <Portal>
+            <div
+              class="fixed inset-0 z-[1000] bg-black/85 flex flex-col items-center justify-center gap-4 p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Pairing QR code, enlarged"
+              data-testid="pairing-qr-enlarged"
+              onClick={() => setEnlarged(false)}
+            >
+              <div
+                class="bg-white rounded overflow-hidden"
+                style={{
+                  width: `${enlargedQrPx()}px`,
+                  "max-width": "100%",
+                  "aspect-ratio": "1 / 1",
+                }}
+                innerHTML={qr()?.svg ?? ""}
+              />
+              <div class="text-white font-mono text-3xl tracking-widest">
+                PIN {host().pin}
+              </div>
+              <div class="text-white/70 text-xs">
+                Click anywhere or press Esc to close
+              </div>
+            </div>
+          </Portal>
+        )}
+      </Show>
     </div>
   );
 }
