@@ -1089,27 +1089,90 @@ fn line_around(content: &str, pos: usize) -> String {
     cap_snippet(content[start..end].trim())
 }
 
-/// Pull `[[target]]` link targets out of body text. Keeps the raw target
-/// (alias/anchor stripping happens at resolution time).
+/// Pull `[[target]]` link targets out of note text, exactly as the app's
+/// `parser::links::parse_links` sees them (LR-5). Keeps the raw inner text
+/// (`Target|alias`, `Note#Heading`); alias/anchor stripping happens at
+/// resolution time.
+///
+/// TWIN of `src-tauri/src/parser/links.rs`. The MCP is a standalone binary
+/// that must not link the app, so the scanner is duplicated;
+/// `shared_wikilink_fixture_matches` asserts BOTH against the same
+/// `tests/fixtures/wikilinks.json`. Change one, change the other.
+///
+/// * A link never spans lines.
+/// * `[[…]]` inside a fenced block (any line starting with ```` ``` ```` or
+///   `~~~` toggles it) or an inline `code` span is documentation, not a link.
+/// * A link whose target (the text before the first `|`) is blank is dropped.
 fn extract_link_targets(content: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let bytes = content.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            if let Some(end) = content[i + 2..].find("]]") {
-                let inner = &content[i + 2..i + 2 + end];
-                let trimmed = inner.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-                i = i + 2 + end + 2;
-                continue;
-            }
+    let mut in_code_block = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            continue;
         }
-        i += 1;
+        if in_code_block {
+            continue;
+        }
+        collect_link_targets_in_line(line, &mut out);
     }
     out
+}
+
+/// One line's `[[links]]`, skipping inline `code` spans. Mirrors the app's
+/// `collect_wikilinks_in_line` step for step, including its edge cases: a
+/// single `]` may sit inside a target, and a backtick inside an open `[[`
+/// aborts that link and is then counted as opening a code span.
+fn collect_link_targets_in_line(line: &str, out: &mut Vec<String>) {
+    let mut iter = line.char_indices().peekable();
+    let mut in_inline_code = false;
+    while let Some(&(i, c)) = iter.peek() {
+        if c == '`' {
+            in_inline_code = !in_inline_code;
+            iter.next();
+            continue;
+        }
+        if in_inline_code || c != '[' {
+            iter.next();
+            continue;
+        }
+        let mut look = iter.clone();
+        look.next();
+        if look.peek().map(|&(_, n)| n) != Some('[') {
+            iter.next();
+            continue;
+        }
+        iter.next();
+        iter.next();
+        // `[` is one byte, so `i + 2` is the char boundary after `[[`.
+        let inner_start = i + 2;
+        let mut inner_end = None;
+        while let Some(&(j, c)) = iter.peek() {
+            if c == ']' {
+                let mut look = iter.clone();
+                look.next();
+                if look.peek().map(|&(_, n)| n) == Some(']') {
+                    iter.next();
+                    iter.next();
+                    inner_end = Some(j);
+                    break;
+                }
+            } else if c == '`' {
+                // A code span opens mid-`[[`: the link is malformed. Leave the
+                // backtick for the outer loop so it toggles inline code.
+                break;
+            }
+            iter.next();
+        }
+        if let Some(end) = inner_end {
+            let inner = line[inner_start..end].trim();
+            let target = inner.split('|').next().unwrap_or_default().trim();
+            if !target.is_empty() {
+                out.push(inner.to_string());
+            }
+        }
+    }
 }
 
 /// A note rel's folder portion, lowercased (no filename). `""` for root.
@@ -1735,5 +1798,80 @@ mod tests {
             nb.len()
         );
         assert!(truncated);
+    }
+
+    // ── LR-5: wiki-link parsing parity with the app ──────────────────────
+
+    /// Shared contract — the SAME fixture is asserted against the app parser
+    /// (`src-tauri/src/parser/links.rs`). If either side drifts, one fails.
+    #[test]
+    fn shared_wikilink_fixture_matches() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("wikilinks.json");
+        let raw = fs::read_to_string(&path).expect("read wikilinks.json");
+        let fixture: serde_json::Value = serde_json::from_str(&raw).expect("parse fixture");
+
+        let cases = fixture["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 20, "fixture looks truncated");
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let content = case["content"].as_str().unwrap();
+            let want: Vec<(String, Option<String>)> = case["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    (
+                        l["target"].as_str().unwrap().to_string(),
+                        l["display"].as_str().map(str::to_string),
+                    )
+                })
+                .collect();
+            // The MCP keeps the raw inner text; split it the way the app does.
+            let got: Vec<(String, Option<String>)> = extract_link_targets(content)
+                .iter()
+                .map(|raw| match raw.split_once('|') {
+                    Some((t, d)) => (t.trim().to_string(), Some(d.trim().to_string())),
+                    None => (raw.trim().to_string(), None),
+                })
+                .collect();
+            assert_eq!(got, want, "case {name:?}");
+        }
+    }
+
+    #[test]
+    fn links_inside_code_are_not_edges_or_broken_links() {
+        // A `[[link]]` in a code span or a fenced block is documentation. It
+        // must not become a backlink, and neither the broken-link audit nor
+        // the write-time check may report it.
+        let (_d, _v, idx) = fresh(&[
+            ("Target.md", "# Target\n"),
+            (
+                "Doc.md",
+                "# Doc\n\nWrite links like `[[Target]]` or `[[Ghost]]`.\n\n```md\nsee [[Target]] and [[Phantom]]\n```\n",
+            ),
+            ("Real.md", "# Real\n\nsee [[Target]]\n"),
+        ]);
+        assert_eq!(idx.backlinks("Target.md"), vec!["Real.md".to_string()]);
+        assert!(idx.forward_links("Doc.md").is_empty());
+        let broken: Vec<String> = idx
+            .broken_links()
+            .iter()
+            .map(|b| format!("{} -> {}", b.source, b.target))
+            .collect();
+        assert!(broken.is_empty(), "got: {broken:?}");
+
+        let (dangling, ambiguous) =
+            idx.check_content_links("use `[[Nowhere]]`\n~~~\n[[Gone]]\n~~~\n", "");
+        assert!(dangling.is_empty(), "got: {dangling:?}");
+        assert!(ambiguous.is_empty());
+    }
+
+    #[test]
+    fn a_link_split_across_lines_is_not_a_link() {
+        let (_d, _v, idx) = fresh(&[("A.md", "[[Split\nacross]] lines\n")]);
+        assert!(idx.broken_links().is_empty());
     }
 }

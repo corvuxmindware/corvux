@@ -295,45 +295,27 @@ pub(crate) fn checkbox_task_text(line: &str) -> Option<String> {
     Some(strip_emoji_metadata(rest).0)
 }
 
+/// A task line's inline `#tags`. LR-7: the tag rule (Unicode characters,
+/// whitespace boundary, the non-numeric rule, inline `code` skipped) lives in
+/// ONE line scanner, `parser::tags::scan_line_tags`, shared with the note
+/// parser, so a task and its note never disagree about what a tag is.
 fn extract_inline_tags(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // LR-7: the tag rule (Unicode characters, whitespace boundary, the
-    // non-numeric rule) lives in ONE place — `parser::tags::scan_inline_tag` —
-    // shared with the note-level scanner so a task line and its note never
-    // disagree about what a tag is. `#` is ASCII, so a byte hit is a char
-    // boundary.
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'#' {
-            if let Some(end) = super::tags::scan_inline_tag(text, i) {
-                out.push(text[i + 1..end].to_string());
-            }
-        }
-    }
-    out
+    super::tags::scan_line_tags(text)
+        .into_iter()
+        .map(|(hash, end)| text[hash + 1..end].to_string())
+        .collect()
 }
 
+/// A task line's `[[wiki-link]]` targets (display aliases dropped). LR-5: the
+/// rule lives in ONE line scanner, `parser::links::collect_wikilinks_in_line`,
+/// shared with the note parser. A `[[link]]` inside an inline `code` span is
+/// documentation, not the task's linked person. The line scanner, not
+/// `parse_links`: a task's text is part of a list line, so it is never a fence
+/// line even when it opens with backticks.
 fn extract_wikilinks(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((idx, c)) = chars.next() {
-        if c == '[' {
-            if let Some(&(_, next)) = chars.peek() {
-                if next == '[' {
-                    chars.next();
-                    let rest = &text[idx + 2..];
-                    if let Some(end_rel) = rest.find("]]") {
-                        let inner = &rest[..end_rel];
-                        // Display alias: `[[Target|Display]]` — keep target only.
-                        let target = inner.split('|').next().unwrap_or(inner).trim();
-                        if !target.is_empty() {
-                            out.push(target.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
+    let mut links = Vec::new();
+    super::links::collect_wikilinks_in_line(text, 0, &mut links);
+    links.into_iter().map(|link| link.target).collect()
 }
 
 /// Frontmatter `tasks:` block list. Recognized form:
@@ -823,6 +805,77 @@ mod tests {
         let tasks = t_dated("- [ ] Talk to [[Ravi|the API guy]] today", "2026-06-11");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].wikilinks, vec!["Ravi".to_string()]);
+    }
+
+    /// LR-5: the task-line link scan goes through the note-level parser, so a
+    /// `[[link]]` in an inline code span is documentation, not the task's
+    /// linked person, and the task agrees with its note's link set.
+    #[test]
+    fn wikilinks_in_inline_code_are_not_task_links() {
+        let tasks = t("- [ ] document `[[Spec]]` syntax with [[Owner]] 📅 2026-12-12");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].wikilinks, vec!["Owner".to_string()]);
+        assert_eq!(tasks[0].linked_person, "Owner");
+    }
+
+    /// The tag twin of the case above: a `#tag` in an inline code span is
+    /// documentation. It must not tag the task or set its project. (A `#` right
+    /// after the opening backtick was never a tag, since a tag must follow
+    /// whitespace; the leak was a `#` after a space INSIDE the span.)
+    #[test]
+    fn tags_in_inline_code_are_not_task_tags() {
+        let tasks = t("- [ ] fix the `grep #todo` command for #real 📅 2026-12-12");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].tags, vec!["real".to_string()]);
+
+        let tasks = t("- [ ] document `tags: #project/atlas` for #project/birch 📅 2026-12-12");
+        assert_eq!(tasks[0].linked_project, "project/birch");
+
+        let tasks = t("- [ ] explain `the #project/atlas tag` 📅 2026-12-12");
+        assert_eq!(tasks[0].linked_project, "", "a code span sets no project");
+    }
+
+    /// A task's text is part of a list line, so it is never a fence line, even
+    /// when it opens with backticks: ``` toggles inline code three times.
+    #[test]
+    fn task_text_opening_with_backticks_is_not_a_fence() {
+        let tasks = t("- [ ] ```[[Spec]] #wip``` then ask [[Owner]] about #real 📅 2026-12-12");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].wikilinks, vec!["Owner".to_string()]);
+        assert_eq!(tasks[0].tags, vec!["real".to_string()]);
+    }
+
+    /// The contract: a task's tags and links are exactly what the note-level
+    /// parsers find on that line, so the Tasks pane and the graph agree.
+    #[test]
+    fn task_line_tags_and_links_match_the_note_parsers() {
+        let lines = [
+            "- [ ] Reply to [[Ravi]] about #project/atlas 📅 2026-05-02",
+            "- [ ] fix the `#todo` parser for #real 📅 2026-12-12",
+            "- [ ] fix the `grep #todo` command for #real 📅 2026-12-12",
+            "- [ ] explain `the #project/atlas tag` 📅 2026-12-12",
+            "- [ ] document `[[Spec]]` with [[Owner]] 📅 2026-12-12",
+            "- [ ] ```[[Spec]] #wip``` then [[Owner]] #real 📅 2026-12-12",
+            "- [ ] ~~~ #tilde [[Tilde]] 📅 2026-12-12",
+            "- [ ] `[[a` then [[b]] #c 📅 2026-12-12",
+            "- [ ] ``double [[x]] #y`` [[z]] #w 📅 2026-12-12",
+            "- [ ] #café #日本語 #go🚀 #2024 a#b [[Ravi|the API guy]] 📅 2026-12-12",
+            "- [x] # not a heading #tag [[Done]] 📅 2026-12-12 ✅ 2026-12-12",
+        ];
+        for line in lines {
+            let tasks = t(line);
+            assert_eq!(tasks.len(), 1, "{line}");
+            let note_tags: Vec<String> = super::super::tags::parse_tags(line.to_string())
+                .into_iter()
+                .map(|tag| tag.tag)
+                .collect();
+            let note_links: Vec<String> = super::super::links::parse_links(line.to_string())
+                .into_iter()
+                .map(|link| link.target)
+                .collect();
+            assert_eq!(tasks[0].tags, note_tags, "tags: {line}");
+            assert_eq!(tasks[0].wikilinks, note_links, "links: {line}");
+        }
     }
 
     #[test]

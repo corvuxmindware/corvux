@@ -79,9 +79,9 @@ pub fn tags_not_in<'a>(
 /// The `#` must open the line or follow whitespace (any Unicode whitespace —
 /// the editor's highlighter already agrees, and CJK text uses U+3000), and the
 /// scanned text must pass [`is_valid_tag_text`]. `hash` must index a `#` byte
-/// (so it is a char boundary). This is the single scanner behind both
-/// [`parse_tags`] and the task-line extractor in `parser::checkboxes`.
-pub(crate) fn scan_inline_tag(line: &str, hash: usize) -> Option<usize> {
+/// (so it is a char boundary). Private on purpose: it knows nothing about
+/// code spans, so every caller goes through [`scan_line_tags`].
+fn scan_inline_tag(line: &str, hash: usize) -> Option<usize> {
     let preceded_ok = hash == 0
         || line[..hash]
             .chars()
@@ -97,6 +97,42 @@ pub(crate) fn scan_inline_tag(line: &str, hash: usize) -> Option<usize> {
             .find(|&(_, c)| !is_tag_char(c))
             .map_or(line.len() - start, |(i, _)| i);
     is_valid_tag_text(&line[start..end]).then_some(end)
+}
+
+/// The inline `#tags` on ONE line (no newline), as `(hash, end)` byte offsets
+/// into `line`: the tag text is `line[hash + 1..end]`. Inline `code` spans are
+/// skipped (each backtick toggles). Line-level rules (fences, headings,
+/// frontmatter) belong to the caller. This is the single scanner behind
+/// [`parse_tags`] and the task-line extractor in `parser::checkboxes`, so a
+/// task and its note always agree on what a tag is.
+pub(crate) fn scan_line_tags(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_inline_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if in_inline_code || bytes[i] != b'#' {
+            i += 1;
+            continue;
+        }
+        // `scan_inline_tag` owns the tag rule: the `#` must open the line or
+        // follow whitespace, tag characters are Unicode-aware (LR-7), and the
+        // Obsidian "at least one non-numeric char" rule keeps `#1`, `#5`,
+        // `#2024` (list markers / issue refs) out of the graph.
+        match scan_inline_tag(line, i) {
+            Some(end) => {
+                out.push((i, end));
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
 }
 
 /// Groups verbatim tag spellings under their [`fold_tag`] identity and picks
@@ -181,44 +217,12 @@ pub fn parse_tags(content: String) -> Vec<InlineTag> {
             continue;
         }
 
-        let line_bytes = line.as_bytes();
-        let offset = this_line_start;
-
-        let mut i = 0;
-        let mut in_inline_code = false;
-
-        while i < line_bytes.len() {
-            // Track inline code spans
-            if line_bytes[i] == b'`' {
-                in_inline_code = !in_inline_code;
-                i += 1;
-                continue;
-            }
-            if in_inline_code {
-                i += 1;
-                continue;
-            }
-
-            if line_bytes[i] == b'#' {
-                // `scan_inline_tag` owns the whole rule: the `#` must open the
-                // line or follow whitespace, tag characters are Unicode-aware
-                // (LR-7), and the Obsidian "at least one non-numeric char" rule
-                // keeps `#1`, `#5`, `#2024` (list markers / issue refs) out of
-                // the graph.
-                match scan_inline_tag(line, i) {
-                    Some(end) => {
-                        tags.push(InlineTag {
-                            tag: line[i + 1..end].to_string(),
-                            start: offset + i,
-                            end: offset + end,
-                        });
-                        i = end;
-                    }
-                    None => i += 1,
-                }
-            } else {
-                i += 1;
-            }
+        for (hash, end) in scan_line_tags(line) {
+            tags.push(InlineTag {
+                tag: line[hash + 1..end].to_string(),
+                start: this_line_start + hash,
+                end: this_line_start + end,
+            });
         }
     }
 

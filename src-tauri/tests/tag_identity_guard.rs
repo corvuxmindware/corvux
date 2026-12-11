@@ -12,7 +12,9 @@
 //!   tg1 — nothing re-implements the old ASCII-only tag character test;
 //!   tg2 — only the two modules that fold may read the `tags` relation, and
 //!         the graph builds tag node ids in exactly one place;
-//!   tg3 — the agent tag-guards compare by identity, never by exact string.
+//!   tg3 — the agent tag-guards compare by identity, never by exact string;
+//!   tg4 — task lines use the note parser's line scanner (which skips inline
+//!         code), and the code-blind single-`#` check stays private to it.
 //!
 //! Text-only (no crate linking), so it is fast and runs on every platform.
 
@@ -179,5 +181,48 @@ fn tg3_agent_tag_guards_compare_by_identity() {
     assert!(
         edit.contains("tags_not_in("),
         "tg3: roost_edit must use tags_not_in"
+    );
+}
+
+#[test]
+fn tg4_task_lines_use_the_note_tag_scanner() {
+    let src = manifest_dir().join("src");
+    let mut files = Vec::new();
+    collect_files(&src, &["rs"], &mut files);
+
+    // `scan_inline_tag` checks one `#` and knows nothing about code spans. A
+    // caller that loops over `#` bytes with it counts tags inside `code`
+    // (the task-line bug fixed 2026-12-11). Only the line scanner may use it.
+    let primitive = format!("{}(", "scan_inline_tag");
+    let mut offenders = Vec::new();
+    for file in &files {
+        let r = rel(file, &src);
+        if r == "parser/tags.rs" {
+            continue;
+        }
+        let text = fs::read_to_string(file).unwrap_or_default();
+        if text.contains(primitive.as_str()) {
+            offenders.push(r);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "tg4: {offenders:?} call `scan_inline_tag` directly. It ignores inline code spans; \
+         use `parser::tags::scan_line_tags` (one line) or `parse_tags` (a whole note)."
+    );
+
+    let tags = fs::read_to_string(src.join("parser").join("tags.rs")).expect("read tags.rs");
+    assert!(
+        tags.contains("\nfn scan_inline_tag("),
+        "tg4: `scan_inline_tag` must stay private to parser/tags.rs"
+    );
+
+    let tasks =
+        fs::read_to_string(src.join("parser").join("checkboxes.rs")).expect("read checkboxes.rs");
+    let prod = tasks.split("#[cfg(test)]").next().unwrap_or(&tasks);
+    assert!(
+        prod.contains("tags::scan_line_tags("),
+        "tg4: task-line `#tags` must come from `super::tags::scan_line_tags`, so a task and \
+         its note agree on what a tag is (LR-7)."
     );
 }

@@ -1,0 +1,29 @@
+{
+  "_README": "Shared WIKI-LINK parsing contract (LR-5). The SAME file is asserted by TWO implementations: the app parser (src-tauri/src/parser/links.rs::shared_wikilink_fixture_matches) and the standalone MCP parser (corvux-mcp/src/index.rs::shared_wikilink_fixture_matches). `cases`: running `content` through the note-level link extractor must give exactly `links`, in order. `target` is the text before the first `|`, trimmed. `display` is the text after it, trimmed, or null. A link never spans lines. `[[...]]` inside a fenced block (``` or ~~~, toggled by any fence line) or an inline `code` span is documentation, not a link. Keys starting with `_` are metadata. Change a rule here only together with BOTH implementations.",
+  "cases": [
+    { "name": "simple", "content": "Hello [[World]] there", "links": [{ "target": "World", "display": null }] },
+    { "name": "alias", "content": "See [[Target|shown text]] here", "links": [{ "target": "Target", "display": "shown text" }] },
+    { "name": "later pipes stay in the display", "content": "[[a|b|c]]", "links": [{ "target": "a", "display": "b|c" }] },
+    { "name": "heading and block anchors stay in the target", "content": "see [[Note#Heading]] and [[Note#^block]]", "links": [{ "target": "Note#Heading", "display": null }, { "target": "Note#^block", "display": null }] },
+    { "name": "multiple links keep their order", "content": "A [[First]] and [[Second]] note", "links": [{ "target": "First", "display": null }, { "target": "Second", "display": null }] },
+    { "name": "target and display are trimmed", "content": "[[  Spaced  |  alias  ]]", "links": [{ "target": "Spaced", "display": "alias" }] },
+    { "name": "empty link is ignored", "content": "[[]] text", "links": [] },
+    { "name": "blank target with an alias is ignored", "content": "[[ |alias]] text [[Kept]]", "links": [{ "target": "Kept", "display": null }] },
+    { "name": "a link never spans lines", "content": "[[broken\nlink]] and [[Fine]]", "links": [{ "target": "Fine", "display": null }] },
+    { "name": "fenced code block", "content": "before [[Real]]\n```\n[[NotALink]]\nmore [[AlsoNot]]\n```\nafter [[Also]]", "links": [{ "target": "Real", "display": null }, { "target": "Also", "display": null }] },
+    { "name": "indented fence with a language tag", "content": "  ```rust\nlet x = \"[[Nope]]\";\n  ```\n[[Yes]]", "links": [{ "target": "Yes", "display": null }] },
+    { "name": "tilde fence", "content": "~~~\n[[Nope]]\n~~~\n[[Yes]]", "links": [{ "target": "Yes", "display": null }] },
+    { "name": "unclosed fence hides the rest of the note", "content": "[[Before]]\n```\n[[Hidden]]", "links": [{ "target": "Before", "display": null }] },
+    { "name": "inline code span", "content": "use `[[NotALink]]` but [[RealLink]] works", "links": [{ "target": "RealLink", "display": null }] },
+    { "name": "double backticks toggle twice (known quirk, kept for parity)", "content": "``[[x]]`` and [[y]]", "links": [{ "target": "x", "display": null }, { "target": "y", "display": null }] },
+    { "name": "a backtick inside a link aborts it", "content": "[[a`b]]` [[c]]", "links": [{ "target": "c", "display": null }] },
+    { "name": "single closing bracket inside the target", "content": "[[a]b]]", "links": [{ "target": "a]b", "display": null }] },
+    { "name": "extra closing bracket", "content": "[[a]]]", "links": [{ "target": "a", "display": null }] },
+    { "name": "triple opening bracket", "content": "[[[a]]", "links": [{ "target": "[a", "display": null }] },
+    { "name": "an open link swallows a nested opener", "content": "[[a [[b]]", "links": [{ "target": "a [[b", "display": null }] },
+    { "name": "frontmatter links count", "content": "---\nrelated: \"[[Spec]]\"\n---\nbody [[Body]]", "links": [{ "target": "Spec", "display": null }, { "target": "Body", "display": null }] },
+    { "name": "unicode targets and aliases", "content": "link to [[资料]] and [[café|顯示]] and [[🦀]]", "links": [{ "target": "资料", "display": null }, { "target": "café", "display": "顯示" }, { "target": "🦀", "display": null }] },
+    { "name": "crlf line endings", "content": "a [[One]]\r\n```\r\n[[Nope]]\r\n```\r\nb [[Two]]", "links": [{ "target": "One", "display": null }, { "target": "Two", "display": null }] },
+    { "name": "task line with a code-span link", "content": "- [ ] document `[[Spec]]` syntax with [[Owner]] 📅 2026-12-12", "links": [{ "target": "Owner", "display": null }] }
+  ]
+}

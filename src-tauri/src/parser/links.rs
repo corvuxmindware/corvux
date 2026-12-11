@@ -50,8 +50,10 @@ pub fn parse_links(content: String) -> Vec<WikiLink> {
 
 /// Scan one line for `[[wiki-links]]`, skipping inline `code` spans. `line`
 /// contains no newline; offsets are reported relative to `content` by adding
-/// `line_start`.
-fn collect_wikilinks_in_line(line: &str, line_start: usize, links: &mut Vec<WikiLink>) {
+/// `line_start`. Fence lines are the caller's job. This is the single scanner
+/// behind [`parse_links`] and the task-line extractor in `parser::checkboxes`,
+/// so a task and its note always agree on what a link is.
+pub(crate) fn collect_wikilinks_in_line(line: &str, line_start: usize, links: &mut Vec<WikiLink>) {
     let mut iter = line.char_indices().peekable();
     let mut in_inline_code = false;
 
@@ -255,5 +257,43 @@ mod tests {
         let links = parse_links(content.clone());
         assert_eq!(links.len(), 1);
         assert_eq!(&content[links[0].start..links[0].end], "[[Target]]");
+    }
+
+    /// Shared contract — the SAME fixture is asserted against the standalone
+    /// MCP parser (`corvux-mcp/src/index.rs::extract_link_targets`). If either
+    /// side drifts, one fails.
+    #[test]
+    fn shared_wikilink_fixture_matches() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("corvux-mcp")
+            .join("tests")
+            .join("fixtures")
+            .join("wikilinks.json");
+        let raw = std::fs::read_to_string(&path).expect("read wikilinks.json");
+        let fixture: serde_json::Value = serde_json::from_str(&raw).expect("parse fixture");
+
+        let cases = fixture["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 20, "fixture looks truncated");
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let content = case["content"].as_str().unwrap();
+            let want: Vec<(String, Option<String>)> = case["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    (
+                        l["target"].as_str().unwrap().to_string(),
+                        l["display"].as_str().map(str::to_string),
+                    )
+                })
+                .collect();
+            let got: Vec<(String, Option<String>)> = parse_links(content.to_string())
+                .into_iter()
+                .map(|l| (l.target, l.display))
+                .collect();
+            assert_eq!(got, want, "case {name:?}");
+        }
     }
 }
