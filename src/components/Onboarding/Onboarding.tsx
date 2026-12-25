@@ -4,7 +4,8 @@ import { errMsg, isSecurityCancel } from "../../lib/error";
 import { log } from "../../lib/log";
 import { isAndroid as platformIsAndroid, isIOS as platformIsIOS } from "../../lib/platform";
 import { lsSet } from "../../lib/storage";
-import { roostStore } from "../../stores/roost";
+import { roostStore, welcomeNoteDefault } from "../../stores/roost";
+import { WELCOME_NOTE, WELCOME_NOTE_TITLE } from "../../lib/welcome-note";
 import { settingsStore, THEME_OPTIONS, type Theme } from "../../stores/settings";
 import { tabStore } from "../../stores/tabs";
 import CorvuxLogo from "../Brand/CorvuxLogo";
@@ -22,50 +23,12 @@ type Provider = "gemini" | "openrouter" | "skip";
 
 /** Shown (neutral, not an error) when the user cancels the key confirmation. */
 export const KEY_CANCELLED_NOTE =
-  "Nothing was saved. Press Continue to try again, or choose Skip and add a key later in Settings → AI.";
+  "Nothing was saved. Press Continue to try again, or choose Skip and add a key later in Settings → AI Models.";
 
 /** Said BEFORE the user saves, so the system dialog that follows is expected
  *  rather than alarming (every key save now asks for a confirmation). */
 export const KEY_CONFIRM_HINT =
   "When you continue, your computer will ask you to confirm saving this key. Choose “Allow change”.";
-
-/** Welcome-note content seeded into the user's roost on first run.
- *
- *  Doubles as the "tips" surface — the previous flow had a separate
- *  shortcut-cheat-sheet step that the user dismissed without
- *  internalizing. Folding the same info into a real markdown file in
- *  the roost makes it discoverable forever (re-open the note any time)
- *  and contextualizes "this is what a note looks like; you can edit
- *  it." Keep this short — overlong welcome notes get deleted before
- *  they're read. */
-const WELCOME_NOTE = `# Welcome to Corvux
-
-This is a real note in your roost — edit it, delete it, link from it. Everything you write goes to plain markdown files on disk, organized however you want.
-
-## Try these
-
-- **Type \`[[\`** anywhere to link to another note. The other note will see this one in its backlinks panel.
-- **Type \`#\`** to add a tag. Tags surface in search and the graph view.
-- **Press \`Ctrl+L\`** to open Corvux Agent — ask questions about anything in your roost.
-- **Press \`Ctrl+D\`** to open today's daily note.
-- **Press \`Ctrl+P\`** for the command palette.
-- **Press \`Ctrl+/\`** for the full keyboard shortcut cheat sheet.
-
-## What makes Corvux different
-
-- **Local-first.** Your notes are markdown files on your disk. You can open them in any other editor, sync them with any cloud storage, or \`git commit\` the folder.
-- **Graph-aware.** Every link and tag is indexed in a graph database, so the AI can follow backlinks and connections — not just keyword matches — to find relevant context.
-- **AI is opt-in.** No telemetry, no analytics. When you send a chat, your prompt and any note snippets the agent retrieved go to your chosen cloud provider (Gemini or OpenRouter today). See **Settings → Privacy** for exactly what leaves your device given your current setup.
-- **You approve every change.** When the agent wants to edit or create a note, it shows the full before-and-after diff first. Nothing is written until you click Approve.
-
-## Heads-up
-
-Deleted notes go to \`.corvux-trash/\` inside your roost folder. Restore them from your file manager any time.
-
-## Next
-
-Try creating a note about something you're working on. Link to this one with \`[[Welcome to Corvux]]\` and you'll see it appear in this note's backlinks panel.
-`;
 
 // Android has a real folder picker (SAF), iOS has the doc-picker plugin.
 // The shared platform helpers handle iPad-masquerading-as-Mac so the iPad
@@ -86,11 +49,24 @@ export default function Onboarding(props: OnboardingProps) {
   // Neutral (not red) note shown when the user cancels the key confirmation.
   const [keyNote, setKeyNote] = createSignal<string | null>(null);
 
-  // Step 2 — welcome note opt-IN (default off; user ticks to add it).
+  // Welcome-note checkbox. Its starting state is set when the roost opens
+  // (`roostOpened`): ticked for an empty folder, unticked for one that
+  // already has notes. The user can always change it.
   const [includeWelcomeNote, setIncludeWelcomeNote] = createSignal(false);
   const [finishing, setFinishing] = createSignal(false);
 
   const [error, setError] = createSignal<string | null>(null);
+
+  /** Every roost pick lands here: choose the checkbox default from what the
+   *  folder holds, then move to the next step. `openRoost` returns quietly,
+   *  without throwing, when the open doesn't happen (the user declines the
+   *  first-open prompt, or the open is cancelled or overtaken). There is no
+   *  roost then, so stay on this step. */
+  function roostOpened() {
+    if (!roostStore.roostPath()) return;
+    setIncludeWelcomeNote(welcomeNoteDefault(roostStore.files()));
+    setStep(2);
+  }
 
   async function handleOpenRoost() {
     setError(null);
@@ -104,7 +80,7 @@ export default function Onboarding(props: OnboardingProps) {
         } else {
           await roostStore.openRoost("/mock-roost", undefined, undefined, { skipWelcome: true });
         }
-        setStep(2);
+        roostOpened();
       } catch (e) {
         const msg = errMsg(e);
         if (/abort/i.test(msg)) return;
@@ -121,7 +97,7 @@ export default function Onboarding(props: OnboardingProps) {
           "plugin:saf|pick_folder",
         );
         await roostStore.openRoost(picked.uri, picked.displayName, undefined, { skipWelcome: true });
-        setStep(2);
+        roostOpened();
         return;
       }
       if (isIOS) {
@@ -135,14 +111,14 @@ export default function Onboarding(props: OnboardingProps) {
           bookmark: string;
         }>("plugin:ios-picker|pick_folder");
         await roostStore.openRoost(picked.path, picked.displayName, picked.bookmark, { skipWelcome: true });
-        setStep(2);
+        roostOpened();
         return;
       }
       const { open } = await import("@tauri-apps/plugin-dialog");
       const selected = await open({ directory: true, multiple: false });
       if (selected) {
         await roostStore.openRoost(selected as string, undefined, undefined, { skipWelcome: true });
-        setStep(2);
+        roostOpened();
       }
     } catch (e) {
       const msg = typeof e === "string" ? e : (e as Error).message;
@@ -233,7 +209,7 @@ export default function Onboarding(props: OnboardingProps) {
     try {
       if (includeWelcomeNote()) {
         try {
-          const path = await roostStore.createNewNote("Welcome to Corvux");
+          const path = await roostStore.createNewNote(WELCOME_NOTE_TITLE);
           if (path) {
             await unwrap(commands.writeFile(path, WELCOME_NOTE));
             // Open the note in a tab so the user lands inside the note,
@@ -265,8 +241,8 @@ export default function Onboarding(props: OnboardingProps) {
   }
 
   return (
-    <div class="fixed inset-0 z-50 bg-bg-primary flex items-center justify-center">
-      <div class="max-w-md w-full px-8">
+    <div class="fixed inset-0 z-50 bg-bg-primary flex overflow-y-auto pt-[var(--corvux-safe-area-top)] pb-[var(--corvux-keyboard-inset,0px)]">
+      <div class="m-auto max-w-md w-full px-8">
         {/* Logo + title */}
         <div class="text-center mb-8">
           <CorvuxLogo
@@ -390,8 +366,9 @@ export default function Onboarding(props: OnboardingProps) {
             <div class="text-center space-y-2">
               <h2 class="text-lg font-semibold text-text-primary">AI setup</h2>
               <p class="text-text-muted text-sm">
-                Corvux Agent and semantic search need a model API key. Pick a
-                provider — you can change or remove this in Settings later.
+                Corvux Agent needs a model API key to answer questions about
+                your notes. Pick a provider — you can change or remove this in
+                Settings later.
               </p>
             </div>
 
@@ -471,10 +448,9 @@ export default function Onboarding(props: OnboardingProps) {
 
             <Show when={provider() === "skip"}>
               <div class="text-text-muted text-xs px-1">
-                Corvux will work as a plain markdown editor — file tree, links,
-                tags, search by keyword. AI features (chat, semantic search,
-                concept extraction) stay disabled until you add a key in
-                Settings → AI.
+                Everything else works without a key — notes, links, tags,
+                tasks, reminders and search. Corvux Agent stays off until you
+                add a key in Settings → AI Models.
               </div>
             </Show>
 
@@ -553,9 +529,9 @@ export default function Onboarding(props: OnboardingProps) {
             <div class="text-center space-y-2">
               <h2 class="text-lg font-semibold text-text-primary">Almost done</h2>
               <p class="text-text-muted text-sm">
-                We can drop a starter note in your roost to show you what's
-                possible — links, tags, Corvux Agent, the keyboard shortcuts you'll
-                use most. Skip if you'd rather start with an empty workspace.
+                We can add a short guide note to your roost: links, tags, tasks
+                and reminders, Corvux Agent, connecting your own AI app, and the
+                shortcuts you'll use most. Untick it if you'd rather start empty.
               </p>
             </div>
 
@@ -568,11 +544,11 @@ export default function Onboarding(props: OnboardingProps) {
               />
               <span class="flex-1">
                 <span class="block text-text-primary text-sm">
-                  Create <span class="font-mono">Welcome to Corvux.md</span>
+                  Create <span class="font-mono">{WELCOME_NOTE_TITLE}.md</span>
                 </span>
                 <span class="block text-text-muted text-xs mt-0.5">
-                  ~30 lines of markdown showing core features. Edit or delete
-                  any time.
+                  A one-page guide to the core features. Edit or delete it any
+                  time.
                 </span>
               </span>
             </label>

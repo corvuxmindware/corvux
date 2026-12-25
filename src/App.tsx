@@ -4,6 +4,7 @@ import BugReportModal from "./components/BugReport/BugReportModal";
 import ReauthPrompt from "./components/Roost/ReauthPrompt";
 import DevPerfPanel from "./components/DevPerf/DevPerfPanel";
 import MobileBottomBar from "./components/MobileBottomBar/MobileBottomBar";
+import { isNoteCovered } from "./components/MobileFormatBar/visibility";
 import { isMacOS, isMobile as isMobilePlatform } from "./lib/platform";
 import { commands, unwrap } from "./lib/invoke";
 import { log } from "./lib/log";
@@ -303,7 +304,10 @@ function App() {
       await unwrap(commands.deleteFile(abs, vp));
       return true;
     } catch (e) {
-      log.error("app", `delete audio failed: ${relPath} (abs=${abs})`, e);
+      // The paths travel as structured fields, never in the message text
+      // (I07): `relPath` / `absPath` are recognised keys, so a report masks
+      // them whole whatever the file is called.
+      log.error("app", "delete audio failed", { relPath, absPath: abs, e });
       return false;
     }
   }
@@ -507,7 +511,13 @@ function App() {
           y-coordinate), or the Graph view is active (the graph is a
           full-screen view with its own footer/controls; the graph's close
           X handles getting back). */}
-      <Show when={isMobile() && !sidebarVisible() && !showChat() && !isGraphActive()}>
+      <Show
+        when={
+          isMobile() &&
+          !isNoteCovered({ sidebarOpen: sidebarVisible(), chatOpen: showChat() }) &&
+          !isGraphActive()
+        }
+      >
         <MobileBottomBar
           onOpenQuickSwitcher={() => setShowQuickSwitcher(true)}
           onToggleGraph={() => {

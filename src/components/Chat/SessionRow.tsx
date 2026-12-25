@@ -1,4 +1,5 @@
 import { Show, createSignal, type JSX } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import type { ChatSession } from "../../stores/chat";
 import { isMobile as isMobilePlatform } from "../../lib/platform";
 
@@ -215,6 +216,7 @@ export default function SessionRow(props: {
 
   const closeSwipe = () => setSwipeOffset(0);
   const closeLongPressMenu = () => setLongPressMenuOpen(false);
+  createAndroidBackClose(longPressMenuOpen, closeLongPressMenu);
 
   return (
     <div

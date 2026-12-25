@@ -1,4 +1,5 @@
 import { Show, createRoot, createSignal, onCleanup, onMount } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 
 // `window.prompt()` is non-functional in Tauri WebView2 on Windows (silently
 // returns null without showing a dialog), so every UI surface that needs an
@@ -80,16 +81,18 @@ function PromptModalInner(props: { opts: PendingPrompt }) {
     }
   }
 
+  createAndroidBackClose(() => true, () => promptStore.cancel());
+
   onMount(() => {
     document.addEventListener("keydown", handleKey);
     onCleanup(() => document.removeEventListener("keydown", handleKey));
   });
 
   return (
-    <div class="fixed inset-0 z-[80] flex items-center justify-center p-4">
+    <div class="fixed inset-0 z-[80] flex items-center justify-center p-4 pb-[calc(1rem+var(--corvux-keyboard-inset,0px))]">
       <div class="absolute inset-0 bg-black/60" onClick={() => promptStore.cancel()} />
       <div
-        class="relative w-full max-w-md bg-bg-primary border border-border rounded-lg shadow-xl overflow-hidden"
+        class="relative w-full max-w-md bg-bg-primary border border-border rounded-lg shadow-xl max-h-full overflow-y-auto"
         role="dialog"
         aria-modal="true"
         aria-labelledby="prompt-modal-title"

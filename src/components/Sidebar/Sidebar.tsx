@@ -959,6 +959,20 @@ interface FlatRow {
   emptyGhost?: boolean;
 }
 
+function treeHasPath(entries: FileEntry[], path: string): boolean {
+  return entries.some(
+    (e) => e.path === path || (e.is_dir && treeHasPath(e.children, path)),
+  );
+}
+
+/// Stable identity of a row. The list is matched by this string, never by the
+/// row object: every scroll, resize and refresh builds new objects, and
+/// matching on those rebuilt each row. That closed the rename box as soon as
+/// the phone keyboard made the list shorter.
+function rowKey(path: string, emptyGhost = false): string {
+  return emptyGhost ? `${path}\nempty` : path;
+}
+
 function FileTree(props: {
   entries: FileEntry[];
   onContextMenu: (e: MouseEvent, entry: FileEntry) => void;
@@ -986,21 +1000,60 @@ function FileTree(props: {
     return out;
   });
 
-  const visibleRange = createMemo(() => {
+  const rowsByKey = createMemo(() => {
+    const byKey = new Map<string, FlatRow & { index: number }>();
+    rows().forEach((row, index) =>
+      byKey.set(rowKey(row.entry.path, row.emptyGhost), { ...row, index }),
+    );
+    return byKey;
+  });
+
+  // Path of the note being renamed (or null). Lives here, not in the row, so
+  // the list can keep that row on the page while it is outside the visible part.
+  const [renamingPath, setRenamingPath] = createSignal<string | null>(null);
+
+  const visibleKeys = createMemo<string[]>((shown) => {
     const h = ROW_HEIGHT();
     const start = Math.max(0, Math.floor(scrollTop() / h) - OVERSCAN_ROWS);
     const end = Math.min(
       rows().length,
       Math.ceil((scrollTop() + viewportH()) / h) + OVERSCAN_ROWS,
     );
-    return { start, end };
+    const keys = rows()
+      .slice(start, end)
+      .map((row) => rowKey(row.entry.path, row.emptyGhost));
+    const renaming = renamingPath();
+    if (renaming === null || !rowsByKey().has(renaming)) return keys;
+    // During a rename the rows already on the page keep their order and new
+    // ones go last (each row is placed by its `top`, so it looks the same).
+    // Otherwise <For> may take the renaming row out to move it. The browser
+    // then drops the focus: the keyboard closes and the half-typed name is
+    // saved.
+    const wanted = new Set(keys).add(renaming);
+    return [...shown.filter((key) => wanted.delete(key)), ...wanted];
+  }, []);
+
+  // The note was deleted, moved or its folder was collapsed: end the rename,
+  // so the box does not reopen by itself if the note comes back.
+  createEffect(() => {
+    const renaming = renamingPath();
+    if (renaming !== null && !rowsByKey().has(renaming)) setRenamingPath(null);
   });
 
-  const visibleRows = createMemo(() => {
-    const { start, end } = visibleRange();
-    const slice = rows().slice(start, end);
-    return slice.map((row, i) => ({ ...row, index: start + i }));
-  });
+  // The keyboard makes the list shorter. Bring the rename box back into view.
+  createEffect(
+    on(viewportH, (height) => {
+      const renaming = renamingPath();
+      const row = renaming === null ? undefined : rowsByKey().get(renaming);
+      if (!row) return;
+      const top = row.index * ROW_HEIGHT();
+      const bottom = top + ROW_HEIGHT();
+      if (top < scrollEl.scrollTop) scrollEl.scrollTop = top;
+      else if (bottom > scrollEl.scrollTop + height) {
+        scrollEl.scrollTop = bottom - height;
+      }
+    }, { defer: true }),
+  );
 
   // Track viewport size — file tree resizes when the user drags the
   // sidebar splitter or rotates the device.
@@ -1024,46 +1077,60 @@ function FileTree(props: {
         class="relative"
         style={{ height: `${rows().length * ROW_HEIGHT()}px` }}
       >
-        <For each={visibleRows()}>
-          {(row) => (
-            <div
-              class="absolute left-0 right-0"
-              style={{
-                top: `${row.index * ROW_HEIGHT()}px`,
-                height: `${ROW_HEIGHT()}px`,
-              }}
-            >
-              <Show
-                when={!row.emptyGhost}
-                fallback={
-                  <div
-                    class="flex items-center h-full text-xs text-text-muted/60 italic select-none"
-                    style={{ "padding-left": `${6 + row.depth * 12 + 14}px` }}
-                  >
-                    Empty
-                  </div>
-                }
+        <For each={visibleKeys()}>
+          {(key) => {
+            // Falls back to the last value for the moment between a row
+            // leaving the tree and <For> removing it.
+            const row = createMemo<FlatRow & { index: number }>(
+              (prev) => rowsByKey().get(key) ?? prev,
+              rowsByKey().get(key)!,
+            );
+            return (
+              <div
+                class="absolute left-0 right-0"
+                style={{
+                  top: `${row().index * ROW_HEIGHT()}px`,
+                  height: `${ROW_HEIGHT()}px`,
+                }}
               >
                 <Show
-                  when={row.entry.is_dir}
+                  when={!row().emptyGhost}
                   fallback={
-                    <FileRow
-                      entry={row.entry}
-                      depth={row.depth}
-                      onContextMenu={props.onContextMenu}
-                      onAfterOpenFile={props.onAfterOpenFile}
-                    />
+                    <div
+                      class="flex items-center h-full text-xs text-text-muted/60 italic select-none"
+                      style={{ "padding-left": `${6 + row().depth * 12 + 14}px` }}
+                    >
+                      Empty
+                    </div>
                   }
                 >
-                  <FolderRow
-                    entry={row.entry}
-                    depth={row.depth}
-                    onContextMenu={props.onContextMenu}
-                  />
+                  <Show
+                    when={row().entry.is_dir}
+                    fallback={
+                      <FileRow
+                        entry={row().entry}
+                        depth={row().depth}
+                        renaming={renamingPath() === key}
+                        onRenamingChange={(on) =>
+                          setRenamingPath((prev) =>
+                            on ? key : prev === key ? null : prev,
+                          )
+                        }
+                        onContextMenu={props.onContextMenu}
+                        onAfterOpenFile={props.onAfterOpenFile}
+                      />
+                    }
+                  >
+                    <FolderRow
+                      entry={row().entry}
+                      depth={row().depth}
+                      onContextMenu={props.onContextMenu}
+                    />
+                  </Show>
                 </Show>
-              </Show>
-            </div>
-          )}
+              </div>
+            );
+          }}
         </For>
       </div>
     </div>
@@ -1208,6 +1275,9 @@ function FolderRow(props: {
 function FileRow(props: {
   entry: FileEntry;
   depth: number;
+  /// Owned by FileTree, which keeps this row on the page while it is true.
+  renaming: boolean;
+  onRenamingChange: (renaming: boolean) => void;
   onContextMenu: (e: MouseEvent, entry: FileEntry) => void;
   onAfterOpenFile?: () => void;
 }) {
@@ -1218,15 +1288,9 @@ function FileRow(props: {
   // absolute, platform-separator path — convert before the lookup.
   const syncFailure = createMemo(() => {
     if (props.entry.is_dir) return undefined;
-    const roost = roostStore.roostPath() ?? "";
-    let rel = props.entry.path;
-    if (roost && rel.startsWith(roost)) {
-      rel = rel.slice(roost.length).replace(/^[\\/]+/, "");
-    }
-    rel = rel.replace(/\\/g, "/");
-    return syncStatusStore.noteSyncFailures[rel];
+    // The store reduces an absolute / platform-separator path to its NFC key.
+    return syncStatusStore.noteSyncFailureFor(props.entry.path);
   });
-  const [renaming, setRenaming] = createSignal(false);
   const [renameName, setRenameName] = createSignal("");
   // Submission latch — both `onKeyDown(Enter)` AND `onBlur` on the
   // rename input call handleRenameSubmit. Without this flag, pressing
@@ -1237,7 +1301,6 @@ function FileRow(props: {
   // error popup on a rename that actually worked.
   let submitting = false;
   let inputRef!: HTMLInputElement;
-  let fileRowRef!: HTMLDivElement;
   // Touch-pressed visual state. iOS Safari's `:active` pseudo-class is
   // unreliable inside WKWebView (it sometimes won't apply during a long
   // hold even with `cursor: pointer` set), so we track press explicitly:
@@ -1247,8 +1310,10 @@ function FileRow(props: {
   // like the app is ignoring them.
   const [pressed, setPressed] = createSignal(false);
   let gestures: ReturnType<typeof attachTouchGestures> | undefined;
-  onMount(() => {
-    gestures = attachTouchGestures(fileRowRef, {
+  // Called from the element's `ref`: closing the rename box draws a new
+  // element, and that one needs the touch handling again.
+  function attachRowGestures(el: HTMLDivElement) {
+    const attached = attachTouchGestures(el, {
       onTap: () => {
         tabStore.openTab(props.entry.path);
         props.onAfterOpenFile?.();
@@ -1262,27 +1327,43 @@ function FileRow(props: {
         props.onContextMenu(ev, props.entry);
       },
     });
-    onCleanup(() => gestures?.dispose());
-  });
+    gestures = attached;
+    onCleanup(() => attached.dispose());
+  }
 
   // Listen for inline rename trigger from context menu
   function handleStartRename() {
     const baseName = props.entry.name.replace(/\.md$/, "");
     setRenameName(baseName);
-    setRenaming(true);
     submitting = false;
+    props.onRenamingChange(true);
     requestAnimationFrame(() => {
       inputRef?.focus();
       inputRef?.select();
     });
   }
 
+  // Latched too: the browser fires blur when the box leaves the page, and
+  // that would save the very name the user just cancelled.
+  function handleRenameCancel() {
+    submitting = true;
+    props.onRenamingChange(false);
+  }
+
   async function handleRenameSubmit() {
     if (submitting) return;
     submitting = true;
+    // The note was deleted or moved while its box was open. Removing the box
+    // fires blur too, and nobody asked for this name to be saved. A row that
+    // left because its folder or the drawer closed still has its note, and
+    // there the blur is the user finishing the rename.
+    if (!treeHasPath(roostStore.files(), props.entry.path)) {
+      props.onRenamingChange(false);
+      return;
+    }
     const newName = renameName().trim();
     if (!newName || newName === props.entry.name.replace(/\.md$/, "")) {
-      setRenaming(false);
+      props.onRenamingChange(false);
       return;
     }
     // Path separator: Windows entries come through as `W:\roost\file.md`,
@@ -1317,7 +1398,7 @@ function FileRow(props: {
         alert(`Rename failed: ${msg}\n\nOld: ${props.entry.path}\nNew: ${newPath}`);
       }
     }
-    setRenaming(false);
+    props.onRenamingChange(false);
   }
 
   return (
@@ -1334,7 +1415,7 @@ function FileRow(props: {
       }}
     >
       <Show
-        when={!renaming()}
+        when={!props.renaming}
         fallback={
           <div
             class="mx-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md h-[34px] sm:h-[22px]"
@@ -1347,7 +1428,7 @@ function FileRow(props: {
               onInput={(e) => setRenameName(e.currentTarget.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleRenameSubmit();
-                if (e.key === "Escape") setRenaming(false);
+                if (e.key === "Escape") handleRenameCancel();
               }}
               onBlur={() => handleRenameSubmit()}
               class="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-bg-tertiary border border-accent text-text-primary text-[15px] sm:text-[13px] focus:outline-none"
@@ -1356,7 +1437,7 @@ function FileRow(props: {
         }
       >
         <div
-          ref={fileRowRef}
+          ref={attachRowGestures}
           class={`mx-1 flex items-center px-1.5 py-0.5 rounded-md cursor-pointer text-[15px] sm:text-[13px] transition-colors h-[34px] sm:h-[22px] [-webkit-touch-callout:none] [-webkit-user-select:none] [touch-action:manipulation] select-none ${
             isActive()
               ? "bg-accent/15 text-text-primary font-medium"

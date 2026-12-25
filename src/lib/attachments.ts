@@ -91,7 +91,9 @@ export async function loadImage(
           : `image/${ext}`;
     return `data:${mime};base64,${b64}`;
   } catch (e) {
-    log.error("attachments", `failed to load image: ${relPath}`, e);
+    // The attachment's path travels as a structured `path` field, never in
+    // the message text (I07): a bare file name is a private name.
+    log.error("attachments", "failed to load image", { path: relPath, e });
     return null;
   }
 }
@@ -153,7 +155,8 @@ export async function loadAudio(
     const blob = new Blob([bytes], { type: mime });
     return { url: URL.createObjectURL(blob), buffer: bytes.buffer };
   } catch (e) {
-    log.error("attachments", `failed to load audio: ${relPath}`, e);
+    // The paths travel as structured fields, never in the message text (I07).
+    log.error("attachments", "failed to load audio", { path: relPath, e });
     return null;
   }
 }

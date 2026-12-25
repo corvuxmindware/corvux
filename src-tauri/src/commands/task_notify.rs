@@ -863,6 +863,15 @@ async fn run_ticker(state: Arc<Mutex<SchedulerState>>, wake: Arc<Notify>) {
             if guard.timers.remove(&key).is_none() {
                 continue;
             }
+            // Record the live fire in the missed-notification ledger, so the
+            // next launch's `reschedule_all` doesn't show this same reminder
+            // again as "[Missed]" while it is still unticked (only the
+            // missed path used to record).
+            guard.ledger.record(dispatch_key(
+                &entry.task.note_id,
+                entry.task.source_line,
+                &entry.task.due_at,
+            ));
             guard.app_handle.clone()
         };
         let Some(app) = app else { continue };

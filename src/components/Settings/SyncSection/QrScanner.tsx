@@ -1,6 +1,8 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import jsQR from "jsqr";
+import { createAndroidBackClose } from "../../../app/android-back-close";
 import { log } from "../../../lib/log";
+import { createMediaRequest } from "../../../lib/media-request";
 import { reportActionError } from "../../../lib/action-error";
 import {
   centerSquare,
@@ -76,9 +78,11 @@ export default function QrScanner(props: {
   video.setAttribute("playsinline", "");
   let canvas!: HTMLCanvasElement;
   const [status, setStatus] = createSignal<"starting" | "scanning">("starting");
+  createAndroidBackClose(() => true, cancel);
   const [cameras, setCameras] = createSignal<MediaDeviceInfo[]>([]);
   const [camIndex, setCamIndex] = createSignal(0);
 
+  const camera = createMediaRequest();
   let stream: MediaStream | null = null;
   let raf: number | null = null;
   let done = false;
@@ -93,6 +97,7 @@ export default function QrScanner(props: {
   }
   function cleanup() {
     done = true;
+    camera.cancel();
     if (raf !== null) {
       cancelAnimationFrame(raf);
       raf = null;
@@ -102,8 +107,15 @@ export default function QrScanner(props: {
   }
   onCleanup(cleanup);
 
-  /** (Re)open a camera by deviceId, or the default back camera if omitted. */
+  function cancel() {
+    cleanup();
+    props.onCancel();
+  }
+
+  /** (Re)open a camera by deviceId, or the default back camera if omitted.
+   *  Does nothing once the scanner is closed. */
   async function openCamera(deviceId?: string): Promise<void> {
+    if (done) return;
     stopStream();
     // Request a high capture resolution: the pairing ticket is ~290–380
     // chars, so the QR is dense (many small modules). At default webcam
@@ -117,13 +129,12 @@ export default function QrScanner(props: {
     const videoConstraints: MediaTrackConstraints = deviceId
       ? { deviceId: { exact: deviceId }, ...resolution }
       : { facingMode: { ideal: "environment" }, ...resolution };
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: videoConstraints,
-      audio: false,
-    });
+    const opened = await camera.open({ video: videoConstraints, audio: false });
+    if (!opened) return; // closed, or another camera was picked, while waiting
+    stream = opened;
     video.muted = true;
     video.setAttribute("playsinline", "true");
-    video.srcObject = stream;
+    video.srcObject = opened;
     try {
       await video.play();
     } catch {
@@ -131,7 +142,7 @@ export default function QrScanner(props: {
     }
     // Best-effort continuous autofocus — helps a close QR snap into focus,
     // especially after switching away from a fixed-focus ultra-wide lens.
-    const track = stream.getVideoTracks()[0];
+    const track = opened.getVideoTracks()[0];
     try {
       if (track && typeof track.getCapabilities === "function") {
         const caps = track.getCapabilities() as FocusCapabilities;
@@ -306,10 +317,7 @@ export default function QrScanner(props: {
       </div>
       <button
         class="w-full text-text-muted text-xs hover:text-text-secondary"
-        onClick={() => {
-          cleanup();
-          props.onCancel();
-        }}
+        onClick={cancel}
       >
         Cancel scan
       </button>

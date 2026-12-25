@@ -67,7 +67,7 @@ fn main() {
 
     let Some(roost_path) = roost_arg else {
         eprintln!(
-            "corvux-mcp {}\n\nusage: corvux-mcp <roost-path> [--mode read-only|capture-only|full]\n   or: set CORVUX_ROOST=<roost-path>\n\nThe roost path is the folder your Corvux notes live in\n(find it in Corvux: Roost Switcher or Settings -> Manage Roosts).",
+            "corvux-mcp {}\n\nusage: corvux-mcp <roost-path> [--mode read-only|capture-only|full]\n   or: set CORVUX_ROOST=<roost-path>\n\nThe roost path is the folder your Corvux notes live in\n(find it in Corvux: Settings -> Roost).",
             env!("CARGO_PKG_VERSION")
         );
         std::process::exit(2);

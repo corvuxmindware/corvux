@@ -24,12 +24,21 @@ const toast = vi.hoisted(() => ({ show: vi.fn(), showError: vi.fn() }));
 vi.mock("../../src/components/Toast/Toast", () => ({ toastStore: toast }));
 
 // Onboarding pulls these in; the key step does not need them to be real.
+// `roost` lets the roost-step tests below shape what the open produced.
+const roost = vi.hoisted(() => ({
+  path: "/mock-roost" as string | null,
+  files: [] as unknown[],
+  welcomeDefault: false,
+}));
+const welcomeNoteDefault = vi.hoisted(() => vi.fn((_entries: unknown[]) => roost.welcomeDefault));
 vi.mock("../../src/stores/roost", () => ({
   roostStore: {
     openRoost: vi.fn(async () => {}),
     createNewNote: vi.fn(async () => null),
-    roostPath: () => "/mock-roost",
+    roostPath: () => roost.path,
+    files: () => roost.files,
   },
+  welcomeNoteDefault,
 }));
 vi.mock("../../src/stores/tabs", () => ({ tabStore: { openTab: vi.fn(async () => {}) } }));
 
@@ -217,7 +226,7 @@ describe("OllamaProvider — token removal and probes", () => {
     const be = backend({ saved: { ollama: true } });
     await settingsStore.load();
     const el = await mount(() => <OllamaProvider />);
-    button(el, "▸ Advanced (auth proxy)").click();
+    button(el, "▸ API key (Ollama Cloud or auth proxy)").click();
     await flush();
 
     be.fail = DECLINED;
@@ -323,6 +332,54 @@ describe("reportProviderSaveFailure", () => {
 });
 
 // ── Onboarding (first run) ──────────────────────────────────────────────────
+
+// Not about key saving, but this file holds the Onboarding harness. The
+// "Create Welcome to Corvux.md" box used to start unticked for everyone, so
+// new users with an empty folder never got the guide (2026-12-19).
+describe("Onboarding — the roost step and the welcome-note box", () => {
+  afterEach(() => {
+    roost.path = "/mock-roost";
+    roost.files = [];
+    roost.welcomeDefault = false;
+    welcomeNoteDefault.mockClear();
+  });
+
+  async function openFolder() {
+    const el = await mount(() => <Onboarding onComplete={() => {}} />);
+    button(el, "Continue").click();
+    await flush();
+    button(el, "Open Folder").click();
+    await flush();
+    return el;
+  }
+
+  it("stays on the roost step when the open didn't happen (declined or cancelled)", async () => {
+    backend();
+    await settingsStore.load();
+    roost.path = null; // openRoost returned quietly without opening anything
+    const el = await openFolder();
+    expect(el.textContent).toContain("Choose your roost");
+    expect(el.textContent).not.toContain("AI setup");
+    expect(welcomeNoteDefault).not.toHaveBeenCalled();
+  });
+
+  for (const ticked of [true, false]) {
+    it(`starts the box ${ticked ? "ticked" : "unticked"} when the folder calls for it`, async () => {
+      backend();
+      await settingsStore.load();
+      const entries = [{ name: "a.md", path: "/mock-roost/a.md", is_dir: false, children: [] }];
+      roost.files = entries;
+      roost.welcomeDefault = ticked;
+      const el = await openFolder();
+      expect(welcomeNoteDefault).toHaveBeenCalledWith(entries);
+      button(el, "Continue").click(); // empty key = skip the AI step
+      await flush();
+      const box = el.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      expect(el.textContent).toContain("Welcome to Corvux.md");
+      expect(box.checked).toBe(ticked);
+    });
+  }
+});
 
 describe("Onboarding — saving the first key", () => {
   /** Walk to the AI-setup step: Continue (theme) → Open Folder (roost). */

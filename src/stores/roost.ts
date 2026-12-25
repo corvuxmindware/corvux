@@ -20,9 +20,10 @@ import {
   isRoostOpenDeclined,
 } from "./roosts";
 import { startupStore } from "./startup";
-import { startupRoostErrorMessage } from "../lib/startup-roost-error";
+import { isDeadRoostPathError, startupRoostErrorMessage } from "../lib/startup-roost-error";
 import { saveRoostNote } from "../lib/save";
 import { newNoteDestDir } from "../lib/new-note-dest";
+import { WELCOME_NOTE, WELCOME_NOTE_TITLE } from "../lib/welcome-note";
 
 // Re-exported from the generated tauri-specta bindings so existing
 // `import { FileEntry } from "stores/roost"` call sites keep working.
@@ -59,6 +60,16 @@ export function shouldSeedWelcome(
   opts: { isSaf: boolean; skipWelcome: boolean },
 ): boolean {
   if (opts.isSaf || opts.skipWelcome) return false;
+  return countMdFiles(entries) === 0;
+}
+
+/// Should onboarding's "Create Welcome to Corvux.md" box start ticked for
+/// the roost the user just picked? Yes for an empty folder: the note is
+/// the only in-app guide, and while the box started unticked most people
+/// never got it. No for a folder that already holds notes, so Corvux never
+/// adds a file to someone's existing notes unless they tick it (the same
+/// "don't litter a populated folder" rule as `shouldSeedWelcome`).
+export function welcomeNoteDefault(entries: FileEntry[]): boolean {
   return countMdFiles(entries) === 0;
 }
 
@@ -364,55 +375,12 @@ function createRoostStore() {
     }
   }
 
+  // The text lives in lib/welcome-note.ts, shared with onboarding.
   async function createWelcomeNote(roost: string) {
-    const path = `${roost}/Welcome to Corvux.md`;
-    const content = `---
-tags:
-  - welcome
-  - getting-started
----
-
-# Welcome to Corvux
-
-Your AI-native second brain. Here's how to get started:
-
-## Quick Start
-
-- **Create a note** — Press \`Ctrl+N\` or click the + button in the sidebar
-- **Daily note** — Press \`Ctrl+D\` to create today's journal
-- **Link notes** — Type \`[[\` to link to another note
-- **Add tags** — Use \`#tag\` syntax to categorize notes
-
-## Navigation
-
-- \`Ctrl+O\` — Quick switcher (jump to any note)
-- \`Ctrl+P\` — Command palette
-- \`Ctrl+Shift+F\` — Search across your roost
-- \`Ctrl+G\` — Graph view (see your knowledge network)
-- \`Ctrl+/\` — Keyboard shortcut cheat sheet
-
-## Corvux Agent
-
-Press \`Ctrl+L\` to open the Corvux Agent. You can:
-- Ask questions about your open note
-- Search your roost semantically ("What did I write about X?")
-- Get summaries, action items, and insights
-
-> [!tip] Set your Gemini API key in the chat panel to enable AI features.
-
-## Links in Action
-
-Try creating a new note and linking back here: [[Welcome to Corvux]]
-
-This note itself has the tags #welcome and #getting-started — they show as colored pills in the editor.
-
----
-
-*Built with love by Corvux Mindware*
-`;
+    const path = `${roost}/${WELCOME_NOTE_TITLE}.md`;
     try {
       await unwrap(commands.createFile(path));
-      await unwrap(commands.writeFile(path, content));
+      await unwrap(commands.writeFile(path, WELCOME_NOTE));
     } catch (e) {
       log.error("roost", "failed to create welcome note", e);
     }
@@ -580,7 +548,7 @@ This note itself has the tags #welcome and #getting-started — they show as col
         try {
           await openRoost(last, lastName ?? undefined, undefined, { silent: true });
         } catch (e) {
-          if (isDeadPathError(e)) clearStaleLastRoost(last);
+          if (isDeadRoostPathError(e)) clearStaleLastRoost(last);
         }
       }
       // No stored roost → onboarding gate already shows the picker; nothing to do.
@@ -601,7 +569,7 @@ This note itself has the tags #welcome and #getting-started — they show as col
         // locked because another Corvux instance has it open") leave the
         // breadcrumb intact so the user can retry once the conflict is
         // resolved.
-        const removed = isDeadPathError(e) && clearStaleLastRoost(last);
+        const removed = isDeadRoostPathError(e) && clearStaleLastRoost(last);
         // openRoost ran silent (it already logged), so this is the only
         // place the user can learn the roost did not open. Without it a
         // failed start looks like an ordinary empty welcome screen (A1).
@@ -611,23 +579,6 @@ This note itself has the tags #welcome and #getting-started — they show as col
         });
       }
     }
-  }
-
-  /// Is this open-roost failure a "the path is gone" error vs a
-  /// transient lock conflict? We pattern-match on the Rust error
-  /// strings — there's no stable error code yet, so adding new dead-
-  /// path messages here is the maintenance cost. Anything not on this
-  /// list is treated as recoverable.
-  function isDeadPathError(err: unknown): boolean {
-    const msg =
-      err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
-    return (
-      /does not exist/i.test(msg) ||
-      /not a directory/i.test(msg) ||
-      /is a symlink/i.test(msg) ||
-      /no such file/i.test(msg) ||
-      /bookmark/i.test(msg)
-    );
   }
 
   /// Drop every stored reference to a roost path that no longer opens.

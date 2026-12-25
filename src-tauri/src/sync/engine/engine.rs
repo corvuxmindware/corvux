@@ -54,7 +54,7 @@ use tracing::{debug, info, warn};
 use crate::roostfs::RoostFs;
 use crate::sync::crypto::fingerprint::Fingerprint;
 use crate::sync::crypto::pairing::Pin;
-use crate::sync::error::{SyncError, SyncResult};
+use crate::sync::error::{EngineError, SyncError, SyncResult};
 use crate::sync::identity::{DeviceId, Identity};
 use crate::sync::queue::client::QueueClient;
 use crate::sync::store::doc_store::DocStore;
@@ -158,6 +158,21 @@ pub(super) struct SyncEngineInner {
     pub(super) pending_trash:
         Arc<Mutex<crate::sync::store::pending_trash_store::PendingTrashStore>>,
 
+    /// Review finding 2: the user's durable "I deleted this note" intents,
+    /// shared with the command layer (which writes them BEFORE a file is
+    /// trashed or renamed away, even while sync is off). An open intent means
+    /// the tombstone is not committed yet: recovery never re-renders that
+    /// note, the startup pass and every supervisor tick resolve it. See
+    /// `store/delete_intent_store.rs` and `engine/delete_intents.rs`.
+    pub(super) delete_intents: Arc<crate::sync::store::delete_intent_store::DeleteIntents>,
+    /// The supervisor's retry of a failing delete intent has already told the
+    /// user (so it does not repeat the notice every 15 s). Reset by a clean pass.
+    pub(super) intent_failures_announced: std::sync::atomic::AtomicBool,
+    /// GE-3: per-note retry backoff for journalled renders whose disk write
+    /// keeps failing (e.g. a name collision or read-only folder), so the 15 s
+    /// supervisor tick doesn't repeat a folder listing and warning every tick.
+    pub(super) render_backoff: super::render_backoff::RenderBackoff,
+
     /// Monotonic counter handing a unique `generation` to every
     /// `register_peer` call. The peer task's async cleanup compares its
     /// generation against the one currently in `peers` so a superseded
@@ -245,6 +260,22 @@ pub(super) struct SyncEngineInner {
     /// is not.
     pub(super) lan_lookup: iroh::address_lookup::MemoryLookup,
 
+    /// Where this engine's live iroh address is published on the LAN (mDNS in
+    /// production). Installed by the command layer once discovery is up; the
+    /// engine owns the publish loop (see `discovery::publish`).
+    pub(super) lan_publisher:
+        std::sync::Mutex<Option<Arc<dyn crate::sync::discovery::publish::LanPublisher>>>,
+    /// Latest LAN hint per paired peer (H3). Bounded; see `lan_hint.rs`.
+    pub(super) lan_hints: std::sync::Mutex<super::lan_hint::HintTable>,
+    /// Wakes the LAN publish loop when the pairing set changes in a way it
+    /// must react to at once (the last peer unpaired → withdraw the advert).
+    pub(super) lan_poke: Arc<tokio::sync::Notify>,
+    /// When the LAN publication was last refreshed by a wake / focus /
+    /// Reconnect (`refresh_lan_publication`); throttles the refresh so every
+    /// window focus does not re-register the advert. Wall clock, so time an
+    /// Apple device spends asleep counts.
+    pub(super) lan_refreshed_at: std::sync::Mutex<Option<std::time::SystemTime>>,
+
     /// Optional store-and-forward queue client. When set, local writes
     /// to known-but-currently-disconnected peers fan out as encrypted
     /// queue pushes; on demand, the engine pulls + decrypts + applies
@@ -277,11 +308,28 @@ pub(super) struct SyncEngineInner {
     /// burst to an unreachable queue costs one timeout, not 2,000 serialised
     /// ones. Held-off intents stay durable in the outbox; the drainer retries.
     pub(super) queue_peer_failed_at: std::sync::Mutex<HashMap<DeviceId, std::time::Instant>>,
+    /// F5: the `(peer, note)` keys with an upload in flight — at most one at a
+    /// time, so two uploads for one note can't land at the queue server out of
+    /// order. See `outbox::PushClaims`.
+    pub(super) queue_push_claims: super::outbox::PushClaims,
+    /// F6: this roost's sync state dir (`<app_data>/vaults/<index dir>/sync`),
+    /// so a queue pull/revoke can read which peers the OTHER roosts on this
+    /// install are paired with (`peer_store::other_roost_peers`).
+    pub(super) state_dir: PathBuf,
+    /// F6: queue frames this roost could not apply but another roost on this
+    /// device might (kept, not acked). Remembered so a held frame is not
+    /// downloaded again on every pull; pruned to the ids the server still
+    /// lists. See `queue_ops::should_delete_unprocessable`.
+    pub(super) queue_held: std::sync::Mutex<super::queue_ops::HeldFrames>,
 
     /// SY-2: the notes whose file this engine has actually seen on disk. A
     /// rescan may turn a missing note into a tombstone only if it is in here;
     /// anything else is restored, not deleted. See `disk_seen.rs`.
     pub(super) disk_seen: super::disk_seen::DiskSeen,
+
+    /// F3: which note-name collisions the user was already told about (see
+    /// `note_name.rs`), so a repeated scan warns once per collision.
+    pub(super) name_warnings: super::note_name::CollisionWarnings,
 
     /// SY-2: single-flight gate for the off-loop watcher-overflow reconcile.
     overflow_gate: OverflowGate,
@@ -481,7 +529,23 @@ pub(super) struct ReconnectState {
     pub(super) last_error: Option<String>,
     /// Unix millis of the last successful connection this run.
     pub(super) last_success_at_millis: Option<u64>,
+    /// Consecutive established sessions that died before
+    /// [`STABLE_SESSION_MS`]. Escalates backoff for a flapping peer (N8).
+    pub(super) flap_streak: u32,
 }
+
+/// An established session shorter than this counts as a flap (N8, audit
+/// 2026-12-12). A drop after a long healthy session retries fast; a session
+/// that keeps dying right after it connects (a note that always fails, a
+/// frame that can never be sent) used to reconnect every 15 s forever,
+/// paying the full note-list exchange each time, because ANY established
+/// session reset the backoff.
+pub(super) const STABLE_SESSION_MS: u64 = 60_000;
+
+/// Highest backoff step a flapping peer reaches (60 s between attempts). Kept
+/// well below [`MAX_RECONNECT_ATTEMPTS`]: flaps must slow redials down, never
+/// make the supervisor give up on a peer that keeps answering.
+pub(super) const MAX_FLAP_ATTEMPTS: u32 = 8;
 
 /// Per-peer reconnect backoff schedule (millis), indexed by consecutive
 /// failures. Capped at 60s (was 5 min): pairings are one-directional, so
@@ -555,6 +619,34 @@ pub(super) struct IrohListenState {
     pub(super) node_id: NodeId,
     pub(super) incoming_pin: Arc<RwLock<Pin>>,
     pub(super) task: JoinHandle<()>,
+    /// LAN publish loop for THIS endpoint (H1). Owned here so every bind,
+    /// rebind and stop starts/ends it together with the endpoint.
+    pub(super) publish_task: Option<JoinHandle<()>>,
+}
+
+impl IrohListenState {
+    pub(super) fn abort_tasks(&self) {
+        self.task.abort();
+        if let Some(t) = &self.publish_task {
+            t.abort();
+        }
+    }
+}
+
+/// Abort a LAN publish loop and wait until it has really stopped. `abort()`
+/// alone only takes effect at the loop's next await, so an mDNS registration
+/// it is part-way through could land AFTER a withdraw or after its
+/// replacement's first plan (security re-check, NEW-1). `Discovery::announce`
+/// has no await between recording the name and registering it, so once this
+/// returns the old loop's publish has fully happened or not at all. The loop
+/// takes no engine lock that a caller holds here (`lifecycle`,
+/// `iroh_listen_state`), and an aborted task is dropped without being polled
+/// again, so the wait cannot deadlock.
+pub(super) async fn retire_publish_task(task: Option<JoinHandle<()>>) {
+    if let Some(t) = task {
+        t.abort();
+        let _ = t.await;
+    }
 }
 
 impl SyncEngine {
@@ -645,6 +737,12 @@ impl SyncEngine {
                 outbox: Arc::new(Mutex::new(outbox)),
                 peers: Arc::new(RwLock::new(HashMap::new())),
                 pending_trash: Arc::new(Mutex::new(pending_trash)),
+                delete_intents:
+                    crate::sync::store::delete_intent_store::DeleteIntents::for_state_dir(
+                        &state_dir,
+                    ),
+                intent_failures_announced: std::sync::atomic::AtomicBool::new(false),
+                render_backoff: super::render_backoff::RenderBackoff::default(),
                 live_pending: Mutex::new(HashMap::new()),
                 peer_gen: std::sync::atomic::AtomicU64::new(0),
                 stopped: std::sync::atomic::AtomicBool::new(false),
@@ -655,6 +753,10 @@ impl SyncEngine {
                 listen_state: Mutex::new(None),
                 iroh_listen_state: Mutex::new(None),
                 lan_lookup: iroh::address_lookup::MemoryLookup::new(),
+                lan_publisher: std::sync::Mutex::new(None),
+                lan_hints: std::sync::Mutex::new(Default::default()),
+                lan_poke: Arc::new(tokio::sync::Notify::new()),
+                lan_refreshed_at: std::sync::Mutex::new(None),
                 queue_client: tokio::sync::RwLock::new(None),
                 queue_pull_task: Mutex::new(None),
                 outbox_drain_task: Mutex::new(None),
@@ -664,9 +766,13 @@ impl SyncEngine {
                     super::outbox::QUEUE_PUSH_CONCURRENCY,
                 ),
                 queue_peer_failed_at: std::sync::Mutex::new(HashMap::new()),
+                queue_push_claims: super::outbox::PushClaims::default(),
+                queue_held: std::sync::Mutex::new(super::queue_ops::HeldFrames::default()),
+                state_dir: state_dir.clone(),
                 disk_seen: super::disk_seen::DiskSeen::default(),
+                name_warnings: super::note_name::CollisionWarnings::default(),
                 overflow_gate: OverflowGate::default(),
-                removal_guard: super::removal_guard::RemovalGuard::default(),
+                removal_guard: super::removal_guard::RemovalGuard::open(&state_dir),
                 watcher_task: Mutex::new(None),
                 events,
                 pairing_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(
@@ -703,6 +809,11 @@ impl SyncEngine {
     /// sync loop on it so `stop()` drains the loop (SYN-I4).
     pub(super) fn tracker_clone(&self) -> TaskTracker {
         self.inner.tracker.clone()
+    }
+
+    /// For `peer::spawn`: lets a session pass news about a note to the others.
+    pub(super) fn relay(&self) -> super::relay::Relay {
+        super::relay::Relay::new(&self.inner)
     }
 
     /// A fresh child of the engine cancel token — for `peer::spawn` and any
@@ -785,8 +896,9 @@ impl SyncEngine {
         self.inner.pairing_secret.clone()
     }
 
-    /// Roost folder name used in the sync handshake. Exposed so UI / mDNS
-    /// can surface it ("Nearby: Raj's Phone — roost MyBrain").
+    /// Roost folder name used in the sync handshake. Exposed so the UI — and,
+    /// for a device already paired, the discovery bridge — can surface it.
+    /// Never broadcast: the automatic LAN advert carries no names (review #2).
     pub fn roost_name(&self) -> &str {
         &self.inner.roost_name
     }
@@ -861,7 +973,7 @@ impl SyncEngine {
     /// bounded peer cache keep paired peers when fake LAN adverts fill it
     /// (SY-6): unpaired entries are evicted first.
     // Unused until `commands::sync::sync_init` passes it to `browse_with_paired`
-    // (no-queue-server builds keep `sync` crate-private, so the lint can fire).
+    // (`sync` is crate-private, so the lint can fire).
     #[allow(dead_code)]
     pub fn paired_lookup(&self) -> crate::sync::discovery::PairedLookup {
         let engine = self.clone();
@@ -869,22 +981,6 @@ impl SyncEngine {
             let engine = engine.clone();
             async move { engine.is_paired(device_id).await }
         })
-    }
-
-    /// Clone of the currently-bound iroh `Endpoint`, or `None` if the iroh
-    /// listener isn't up. Used by the mDNS re-announce task (`commands::sync`)
-    /// to watch this endpoint's direct-address changes via
-    /// `Endpoint::watch_addr` and re-broadcast the fresh addrs over mDNS, so
-    /// the LAN fast path keeps working after the endpoint discovers or changes
-    /// its addresses post-bind (the one-shot announce would otherwise go
-    /// stale). `Endpoint` is cheap to clone (Arc inside).
-    pub async fn iroh_endpoint(&self) -> Option<Endpoint> {
-        self.inner
-            .iroh_listen_state
-            .lock()
-            .await
-            .as_ref()
-            .map(|s| s.endpoint.clone())
     }
 
     /// Current docstore text for a note, or `None` if the note isn't in the
@@ -903,8 +999,24 @@ impl SyncEngine {
         store.load_or_create(path).ok()?.render().ok()
     }
 
+    /// Test-only: is the note's stored doc tombstoned? `None` = the store has
+    /// no doc for it (or it cannot be read). Lets the command-layer tests see
+    /// the engine's decision without reaching into the private docstore.
+    #[cfg(test)]
+    pub(crate) async fn tombstone_state_for_test(
+        &self,
+        path: &crate::sync::protocol::NotePath,
+    ) -> Option<bool> {
+        let store = self.inner.doc_store.lock().await;
+        if !store.exists(path) {
+            return None;
+        }
+        store.load_or_create(path).ok()?.is_deleted().ok()
+    }
+
     /// Human-readable device name chosen at init time. Shown in the peer's
-    /// Sync UI and included in mDNS TXT records.
+    /// Sync UI and in the pairing handshake. Never broadcast: the automatic
+    /// LAN advert carries no names (review 2026-12-20, #2).
     pub fn display_name(&self) -> &str {
         &self.inner.device_name
     }
@@ -1003,7 +1115,18 @@ impl SyncEngine {
                     // whatever backoff accrued before the last success and
                     // waits out the cap instead of retrying promptly.
                     entry.attempts = if was_connected {
-                        1
+                        let lasted =
+                            at_millis.saturating_sub(entry.last_success_at_millis.unwrap_or(0));
+                        if lasted >= STABLE_SESSION_MS {
+                            entry.flap_streak = 0;
+                        } else {
+                            entry.flap_streak = entry.flap_streak.saturating_add(1);
+                        }
+                        // First drop after any session retries fast (1); each
+                        // further short-lived session backs off further — but
+                        // never up to the give-up cutoff: a flapping peer is
+                        // reachable, so auto-dial must not silently stop.
+                        entry.flap_streak.clamp(1, MAX_FLAP_ATTEMPTS)
                     } else {
                         entry.attempts.saturating_add(1)
                     };
@@ -1015,7 +1138,11 @@ impl SyncEngine {
                     // without an intervening reset), so this fires once.
                     hit_cutoff = entry.attempts == MAX_RECONNECT_ATTEMPTS;
                 }
-                // Dialing / Handshaking / Disconnected don't change backoff.
+                // A clean end (Bye) is not a flap.
+                PeerConnectionState::Disconnected => {
+                    entry.flap_streak = 0;
+                }
+                // Dialing / Handshaking don't change backoff.
                 _ => {}
             }
         }
@@ -1051,6 +1178,64 @@ impl SyncEngine {
         });
     }
 
+    /// Take the dial slot for `device`, or say why not. The check AND the
+    /// claim happen inside one hold of the state lock, so of two callers that
+    /// race here exactly one wins and the other is told the truth: a session
+    /// is already live ([`EngineError::AlreadyConnected`]), or another dial
+    /// owns the peer ([`EngineError::DialInProgress`]). Neither may read as a
+    /// connection: the pairing IPC persists a ticket on `Ok` (review #5).
+    ///
+    /// On success the peer shows `Dialing` immediately, so every later exit
+    /// of the caller must leave a terminal state (`Failed` / `Handshaking`).
+    pub(super) async fn claim_dial(&self, device: DeviceId) -> Result<(), EngineError> {
+        // Lock order peers → peer_states → reconnect, the same as `status()`;
+        // neither guard is held while the other is taken.
+        if self.inner.peers.read().await.contains_key(&device) {
+            return Err(EngineError::AlreadyConnected);
+        }
+        let claimed = {
+            let mut states = self.inner.peer_states.write().await;
+            match states.get(&device) {
+                Some(PeerConnectionState::Dialing | PeerConnectionState::Handshaking) => false,
+                _ => {
+                    states.insert(device, PeerConnectionState::Dialing);
+                    true
+                }
+            }
+        };
+        if !claimed {
+            return Err(EngineError::DialInProgress);
+        }
+        let _ = self.inner.events.send(SyncEvent::PeerStatusChanged {
+            device_id: device,
+            state: PeerConnectionState::Dialing,
+        });
+        Ok(())
+    }
+
+    /// Wait until no dial owns `device` any more (it ended connected, failed
+    /// or idle), or until `max` has passed. `true` = the dial slot is free.
+    ///
+    /// Polls the state map: a dial always leaves a terminal state on every
+    /// exit (see [`Self::claim_dial`]) and is itself bounded by the dial
+    /// timeout, so this cannot wait on a dial that never ends.
+    pub(super) async fn wait_for_dial_to_settle(&self, device: DeviceId, max: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max;
+        loop {
+            let busy = matches!(
+                self.inner.peer_states.read().await.get(&device),
+                Some(PeerConnectionState::Dialing | PeerConnectionState::Handshaking)
+            );
+            if !busy {
+                return true;
+            }
+            if self.is_stopped() || tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Disconnect and forget a peer. Removes the stored pin + pairing
     /// record; the next reconnect will need a fresh PIN.
     pub async fn unpair(&self, device: DeviceId) -> SyncResult<()> {
@@ -1058,32 +1243,14 @@ impl SyncEngine {
             handle.shutdown().await;
         }
         // H-3: before we drop the peer record (and its NodeId), tell the queue
-        // server to purge any ciphertext we've pushed for this peer. Without
-        // this, messages we queued sit on the server for up to the 30-day TTL
-        // and the unpaired device — which still holds the symmetric queue key —
-        // could pull and decrypt them. Best-effort: a removed device can still
-        // read anything it already pulled, and a queue-less (strict-P2P) setup
-        // has nothing to purge, so a failure here never blocks the unpair.
-        let peer_node_id = self
-            .inner
-            .peer_store
-            .lock()
-            .await
-            .get(device)
-            .and_then(|rec| rec.peer_node_id);
-        if let (Some(recipient), Some(client)) =
-            (peer_node_id, self.inner.queue_client.read().await.clone())
-        {
-            match client.revoke(recipient).await {
-                Ok(purged) => {
-                    if purged > 0 {
-                        info!(purged, "unpair: purged queued messages for revoked peer");
-                    }
-                }
-                Err(e) => warn!(error = %e, "unpair: queue revoke failed (best-effort)"),
-            }
-        }
+        // server to purge any ciphertext we've pushed for this peer (F6: only
+        // THIS roost's, when the same device is also paired in another roost
+        // here). See `revoke_queued_for_peer`.
+        self.revoke_queued_for_peer(device).await;
         self.inner.peer_store.lock().await.remove(device)?;
+        // An unpaired device keeps no route in our dialer: drop its LAN hint
+        // and the entry the advert fed the address lookup (H3).
+        self.clear_lan_hint(device);
         // Purge the in-memory dial bookkeeping too. Without this the unpaired
         // peer lingers as a ghost in `peer_states`/`reconnect` — surfacing a
         // stale dot and retry countdown in the UI, and getting swept up by
@@ -1102,6 +1269,10 @@ impl SyncEngine {
         if removed > 0 {
             self.emit_outbox_status().await;
         }
+        // The advert on the LAN is only for devices we are paired with
+        // (review #2). Unpairing the last one must withdraw it now, not at
+        // the publish loop's next tick.
+        self.poke_lan_publish();
         Ok(())
     }
 
@@ -1284,7 +1455,7 @@ impl SyncEngine {
             state.task.abort();
         }
         if let Some(state) = self.inner.iroh_listen_state.lock().await.take() {
-            state.task.abort();
+            state.abort_tasks();
             // Doesn't wait — we don't want shutdown to block on a slow relay.
             state.endpoint.close().await;
         }
@@ -1310,6 +1481,10 @@ impl SyncEngine {
         // lock (or `lifecycle`) to unwind would otherwise deadlock against us.
         self.inner.tracker.close();
         self.inner.tracker.wait().await;
+        // Blocking store work started by a cancelled task is still running:
+        // taking the store's lock waits for it, and closing the store stops
+        // any that hasn't started yet (sync simulation finding, 2026-12-12).
+        self.inner.doc_store.lock().await.close();
 
         let _ = self.inner.events.send(SyncEvent::Stopped);
         Ok(())
@@ -1373,12 +1548,17 @@ impl SyncEngine {
         // The stopped-latch guard lives in `commit_tombstone`: a removal
         // scheduled just before a roost switch / shutdown must not fire into a
         // torn-down engine and tombstone into the previous roost's docstore.
-        self.commit_tombstone(
-            note,
-            super::fanout::TombstoneOrigin::InferredFromDisk,
-            scheduled_at,
-        )
-        .await;
+        // A storage failure was already logged and shown (`NoteSyncFailed`) by
+        // `commit_tombstone`. An inferred removal leaves no delete intent: a
+        // guess must never be replayed past the mass-missing breaker, so the
+        // next startup restores the note instead (the recover policy, SY-2).
+        let _outcome = self
+            .commit_tombstone(
+                note,
+                crate::sync::engine::fanout::TombstoneOrigin::InferredFromDisk,
+                scheduled_at,
+            )
+            .await;
     }
 
     /// Is the note's doc already tombstoned? A read failure is an `Err`: callers
@@ -1537,9 +1717,11 @@ impl SyncEngine {
         let batch_refused = !verdict.is_allow() || delete_candidates.len() > budget;
         if batch_refused {
             if verdict.is_allow() {
-                self.announce_removal_suppressed(RemovalVerdict::RateLimited {
-                    recent: delete_candidates.len(),
-                });
+                self.announce_removal_suppressed(
+                    self.inner
+                        .removal_guard
+                        .batch_refusal(delete_candidates.len()),
+                );
             }
             warn!(
                 delete_candidates = delete_candidates.len(),
@@ -1668,9 +1850,9 @@ impl SyncEngine {
         // is a mass removal, not a user deleting a folder.
         let budget = self.inner.removal_guard.budget(std::time::Instant::now());
         if candidates.len() > budget {
-            self.announce_removal_suppressed(RemovalVerdict::RateLimited {
-                recent: candidates.len(),
-            });
+            self.announce_removal_suppressed(
+                self.inner.removal_guard.batch_refusal(candidates.len()),
+            );
             warn!(
                 prefix = %prefix,
                 candidates = candidates.len(),
@@ -1759,6 +1941,35 @@ impl SyncEngine {
         // cancel-aware at each phase boundary: a cancel drops the in-flight
         // phase (idempotent — re-runs on next start) and skips the rest.
         self.spawn_tracked(move |token| async move {
+            // Finding 2: settle every delete the user made but the DocStore never
+            // recorded (the commit failed, the app died between the file move and
+            // the commit, or sync was off). FIRST of all: the render replay, the
+            // scan and the recovery pass below would otherwise bring those notes
+            // back from their still-live docs. (Absent file: tombstone; present
+            // file: the intent is dropped; nothing is ever trashed or restored.)
+            tokio::select! {
+                _ = token.cancelled() => return,
+                _ = engine.resolve_delete_intents() => {}
+            }
+            // N4: THEN write out any received change that never reached its
+            // file (quit / crash / failed write last time). Only then may the
+            // scan compare disk with docs — otherwise it would take those
+            // stale files as the newer side and undo the received edits on
+            // every device.
+            tokio::select! {
+                _ = token.cancelled() => return,
+                r = engine.replay_pending_renders() => {
+                    if let Err(e) = r {
+                        // The scan below then ingests nothing (it can't tell
+                        // stale files apart): say so instead of failing quietly.
+                        warn!(error = %e, "startup: render journal unreadable — the scan will not ingest files this time");
+                        engine.send_event(SyncEvent::NoteSyncFailed {
+                            path: String::new(),
+                            reason: "Couldn't read the sync safety log, so notes changed while Corvux was closed weren't checked this time. Sync keeps retrying.".into(),
+                        });
+                    }
+                }
+            }
             tokio::select! {
                 _ = token.cancelled() => return,
                 r = engine.scan_roost() => {
@@ -1812,7 +2023,10 @@ impl SyncEngine {
                     },
                 };
                 let change = match received {
-                    super::watcher::WatcherEvent::Change(change) => change,
+                    // A removal arrives under the exact name the OS used (the
+                    // index watcher needs that); here it is folded to the note
+                    // identity, which is what every lock / tombstone is keyed by.
+                    super::watcher::WatcherEvent::Change(change) => change.into_identity(),
                     super::watcher::WatcherEvent::Rescan => {
                         // Off the loop: a full-roost reconcile must not stall
                         // intake (single-flight; a pass that fails re-requests).
@@ -1832,6 +2046,11 @@ impl SyncEngine {
                     // is really gone after a short delay first. The OS saying
                     // "removed" is itself evidence the file existed.
                     engine.inner.disk_seen.mark(path);
+                    // One of two same-named files may be gone: if that settled
+                    // a collision the user was told about, forget the warning
+                    // and reset any render backoff so the next tick tries again.
+                    engine.forget_resolved_name_warnings(&path.0).await;
+                    engine.inner.render_backoff.reset_under(&path.0);
                     engine.schedule_verified_tombstone(path.clone()).await;
                     continue;
                 }
@@ -1849,7 +2068,12 @@ impl SyncEngine {
                     engine.spawn_tracked(move |token| async move {
                         tokio::select! {
                             _ = token.cancelled() => {}
-                            _ = worker.schedule_prefix_removal(prefix) => {}
+                            _ = async {
+                                // A renamed folder can settle a collision too.
+                                worker.forget_resolved_name_warnings(&prefix.0).await;
+                                worker.inner.render_backoff.reset_under(&prefix.0);
+                                worker.schedule_prefix_removal(prefix).await;
+                            } => {}
                         }
                     });
                     continue;
@@ -1886,7 +2110,7 @@ impl SyncEngine {
                     peers.read().await.values().map(clone_handle).collect();
                 for handle in snapshot {
                     if let Err(e) = handle.send_local(change.clone()) {
-                        debug!(peer = %handle.display_name, error = %e, "peer channel closed/full, queueing for retry");
+                        debug!(peer = %handle.device_id, error = %e, "peer channel closed/full, queueing for retry");
                         // Live-drop coverage. Record BOTH intents: the outbox
                         // (offline / queue path, no-op without a queue client)
                         // and the always-on live-pending set (redelivered over
@@ -1974,7 +2198,6 @@ impl SyncEngine {
             .peer_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         handle.generation = generation;
-        let display_name = handle.display_name.clone();
         // CL-6: resolve a simultaneous dial deterministically. Decided and applied
         // under the peers write lock; the loser's Bye is sent after it drops.
         let displaced = {
@@ -2028,9 +2251,9 @@ impl SyncEngine {
         // its handle from the peers map. Previously we detached and dropped
         // the JoinHandle, which meant a dropped transport left a stale
         // handle in the map — status() kept reporting the peer as live and
-        // auto-reconnect never fired. The sync loop itself emits the
-        // PeerDisconnected event before returning; this task just owns the
-        // map cleanup.
+        // auto-reconnect never fired. This task owns the map cleanup AND the
+        // PeerDisconnected event, emitted only once the map no longer lists
+        // the session (N7), so a status refresh it triggers is accurate.
         let peers = Arc::clone(&self.inner.peers);
         let engine = self.clone();
         // SYN-I4: tracked + cancel-aware. On `stop()` (cancel) the peers map is
@@ -2038,15 +2261,19 @@ impl SyncEngine {
         // otherwise await the peer loop's exit and reconcile the map.
         self.spawn_tracked(move |token| async move {
             let err_reason = tokio::select! {
-                _ = token.cancelled() => return,
+                _ = token.cancelled() => {
+                    // Engine stopping: `stop()` already drained the map.
+                    engine.send_event(SyncEvent::PeerDisconnected { device_id: device });
+                    return;
+                }
                 r = task => match r {
                     Ok(Ok(())) => None,
                     Ok(Err(e)) => {
-                        warn!(peer = %display_name, error = %e, "peer task exited with error");
+                        warn!(peer = %device, error = %e, "peer task exited with error");
                         Some(e.to_string())
                     }
                     Err(e) => {
-                        warn!(peer = %display_name, error = %e, "peer task panicked");
+                        warn!(peer = %device, error = %e, "peer task panicked");
                         Some(format!("panic: {e}"))
                     }
                 },
@@ -2064,7 +2291,15 @@ impl SyncEngine {
                     Some(h) if h.generation == generation => {
                         guard.remove(&device);
                     }
-                    _ => return,
+                    // Superseded by a newer connection: it owns the state.
+                    Some(_) => return,
+                    // Someone else removed it (unpair): the device is gone, so
+                    // the app still needs to hear about it.
+                    None => {
+                        drop(guard);
+                        engine.send_event(SyncEvent::PeerDisconnected { device_id: device });
+                        return;
+                    }
                 }
             }
             let new_state = match err_reason {
@@ -2075,6 +2310,8 @@ impl SyncEngine {
                 None => PeerConnectionState::Disconnected,
             };
             engine.set_peer_state(device, new_state).await;
+            // N7: only now, with the map and state already updated.
+            engine.send_event(SyncEvent::PeerDisconnected { device_id: device });
         });
     }
 }
@@ -2520,14 +2757,23 @@ mod tests {
 
     /// Register an offline peer with queue identity, install a dead queue
     /// client, seed a note, and fan it out so a failed-delivery intent lands
-    /// in the outbox. Returns the engine + the peer device id. Shared setup
-    /// for the "stale intents get cleared" tests below.
-    async fn engine_with_one_stuck_intent() -> (SyncEngine, tempfile::TempDir, DeviceId) {
+    /// in the outbox. Returns the engine, BOTH temp dirs (roost + app data) and
+    /// the peer device id. Shared setup for the "stale intents get cleared"
+    /// tests below.
+    ///
+    /// F5: the dirs must outlive the call. The fixture used to drop the app
+    /// data dir (docstore, outbox file) as it returned, while the spawned push
+    /// was still reading the seeded doc: a push that lost that race found no
+    /// doc, reported "delivered" and cleared the intent, so the failure these
+    /// tests wait for never happened. (Each caller keeps the pair in its
+    /// `_v` binding.)
+    async fn engine_with_one_stuck_intent(
+    ) -> (SyncEngine, (tempfile::TempDir, tempfile::TempDir), DeviceId) {
         use crate::sync::crdt::NoteDoc;
         use crate::sync::queue::client::QueueClient;
         use crate::sync::store::peer_store::PeerRecord;
 
-        let (a, v, _d) = setup_engine();
+        let (a, v, d) = setup_engine();
         let b_device = DeviceId([0xBB; 16]);
         {
             let mut ps = a.inner.peer_store.lock().await;
@@ -2547,7 +2793,7 @@ mod tests {
         }
         a.queue_push_to_offline_peers(NotePath("o.md".into())).await;
         wait_for_outbox_total(&a, 1).await; // precondition: one stuck intent
-        (a, v, b_device)
+        (a, (v, d), b_device)
     }
 
     /// Unpairing a peer must drop its queued deliveries — they can never
@@ -3208,6 +3454,129 @@ mod tests {
     /// fix `pending_trash` was in-memory only, so engine #2 would start with
     /// an empty set and this note would never be retried — a permanent
     /// tombstone↔file divergence.
+    /// Build an engine over an existing roost + state dir (a "restart").
+    fn engine_at(roost_root: &std::path::Path, app_data: &std::path::Path) -> SyncEngine {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        SyncEngine::new(
+            roost_root.to_path_buf(),
+            app_data.join("sync-state"),
+            None,
+            Arc::new(Identity::load_or_create(app_data).unwrap()),
+            Arc::new(TlsIdentity::generate().unwrap()),
+            "test-device".into(),
+        )
+        .unwrap()
+    }
+
+    /// Commit a peer's edit of `note` the way the receive paths do — journal
+    /// first, then commit — but stop before the render, as if the app quit
+    /// right there.
+    async fn commit_received_edit_without_render(engine: &SyncEngine, note: &NotePath, text: &str) {
+        use crate::sync::crdt::NoteDoc;
+        let store = engine.inner.doc_store.lock().await;
+        let mut doc = store.load_or_create(note).unwrap();
+        let before = doc.render().unwrap();
+        let mut peer = NoteDoc::load(&doc.save(), DeviceId([9u8; 16])).unwrap();
+        peer.apply_markdown(text).unwrap();
+        store.render_begin(note, &before).unwrap();
+        doc.merge(&mut peer).unwrap();
+        store.save(note, &mut doc).unwrap();
+    }
+
+    /// N4 (audit 2026-12-12): a received edit committed to the doc but not yet
+    /// written to its file (quit / crash / kill in between) must NOT be undone
+    /// by the next start's roost scan — which used to take the stale file as
+    /// the newer side, diff it back into the doc, and sync that undo to every
+    /// device. The scan now leaves such a note alone and the startup replay
+    /// writes the received text out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn received_edit_survives_a_quit_before_it_reached_disk() {
+        let roost = tempdir().unwrap();
+        let roost_root = roost.path().join("test-roost");
+        std::fs::create_dir_all(&roost_root).unwrap();
+        let app_data = tempdir().unwrap();
+        let note = NotePath("n.md".into());
+        std::fs::write(roost_root.join("n.md"), "old text").unwrap();
+        {
+            let engine1 = engine_at(&roost_root, app_data.path());
+            engine1.scan_roost().await.unwrap();
+            commit_received_edit_without_render(&engine1, &note, "new text from the peer").await;
+            // engine1 drops here: the app quit before the render.
+        }
+        assert_eq!(
+            std::fs::read_to_string(roost_root.join("n.md")).unwrap(),
+            "old text",
+            "precondition: the file is stale"
+        );
+
+        let engine2 = engine_at(&roost_root, app_data.path());
+        let doc_text = |engine: &SyncEngine| {
+            let store = engine.inner.doc_store.clone();
+            let note = note.clone();
+            async move {
+                store
+                    .lock()
+                    .await
+                    .load_or_create(&note)
+                    .unwrap()
+                    .render()
+                    .unwrap()
+            }
+        };
+        // Even a scan that runs first must not ingest the known-stale file.
+        engine2.scan_roost().await.unwrap();
+        assert_eq!(doc_text(&engine2).await, "new text from the peer");
+        // The startup replay writes the received text out and closes the entry.
+        assert_eq!(engine2.replay_pending_renders().await.unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(roost_root.join("n.md")).unwrap(),
+            "new text from the peer"
+        );
+        assert!(engine2
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .render_pending_all()
+            .unwrap()
+            .is_empty());
+        engine2.scan_roost().await.unwrap();
+        assert_eq!(doc_text(&engine2).await, "new text from the peer");
+    }
+
+    /// N4, lossless: if the stale file was edited after the interruption, the
+    /// replay keeps that edit as a conflict copy before writing the doc.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_keeps_a_file_edited_after_the_interruption() {
+        let roost = tempdir().unwrap();
+        let roost_root = roost.path().join("test-roost");
+        std::fs::create_dir_all(&roost_root).unwrap();
+        let app_data = tempdir().unwrap();
+        let note = NotePath("n.md".into());
+        std::fs::write(roost_root.join("n.md"), "old text").unwrap();
+        {
+            let engine1 = engine_at(&roost_root, app_data.path());
+            engine1.scan_roost().await.unwrap();
+            commit_received_edit_without_render(&engine1, &note, "new text from the peer").await;
+        }
+        // Edited in another app while Corvux was closed.
+        std::fs::write(roost_root.join("n.md"), "old text + my offline edit").unwrap();
+
+        let engine2 = engine_at(&roost_root, app_data.path());
+        engine2.replay_pending_renders().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roost_root.join("n.md")).unwrap(),
+            "new text from the peer"
+        );
+        let copies: Vec<String> = std::fs::read_dir(&roost_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("n.conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(copies, vec!["old text + my offline edit".to_string()]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_trash_survives_engine_restart() {
         use crate::sync::crdt::NoteDoc;
@@ -3324,9 +3693,51 @@ mod tests {
                 established_at: std::time::Instant::now(),
                 peer_reconnect: None,
                 resumption_token: [0u8; 32].into(),
+                session_stop: tokio_util::sync::CancellationToken::new(),
             },
             rx,
         )
+    }
+
+    /// Sync simulation finding (2026-12-12): news about a note in one session
+    /// reaches every OTHER live session — a change is offered on (MarkDirty),
+    /// a replaced copy makes them start over (Resync). A full control channel
+    /// falls back to the live-pending set; the reporting session is skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn note_news_reaches_every_other_session() {
+        use crate::sync::engine::peer::PeerControl;
+        use crate::sync::engine::relay::NoteNews;
+        let (engine, _v, _d) = setup_engine();
+        let note = NotePath("n.md".into());
+        let (from, mut from_rx) = fake_handle(DeviceId([1; 16]), "from");
+        let (other, mut other_rx) = fake_handle(DeviceId([2; 16]), "other");
+        let (wedged, _wedged_rx) = fake_handle(DeviceId([3; 16]), "wedged");
+        wedged
+            .send_mark_dirty(NotePath("filler.md".into()))
+            .unwrap(); // its one slot is now full
+        {
+            let mut peers = engine.inner.peers.write().await;
+            peers.insert(from.device_id, from);
+            peers.insert(other.device_id, other);
+            peers.insert(wedged.device_id, wedged);
+        }
+        let relay = engine.relay();
+
+        relay
+            .tell_others(DeviceId([1; 16]), &note, NoteNews::Changed)
+            .await;
+        assert!(matches!(other_rx.try_recv(), Ok(PeerControl::MarkDirty(p)) if p == note));
+        assert!(
+            from_rx.try_recv().is_err(),
+            "the reporting session is skipped"
+        );
+        assert!(engine.inner.live_pending.lock().await[&DeviceId([3; 16])].contains(&note));
+
+        relay
+            .tell_others(DeviceId([1; 16]), &note, NoteNews::Replaced)
+            .await;
+        assert!(matches!(other_rx.try_recv(), Ok(PeerControl::Resync(p)) if p == note));
+        assert!(from_rx.try_recv().is_err());
     }
 
     /// `fake_handle` with an explicit direction and establishment time, for the
@@ -3635,6 +4046,143 @@ mod tests {
         );
     }
 
+    /// N4 watcher twin (security review 2026-12-12): while a received change
+    /// is still waiting for its render, a watcher event on the stale file
+    /// (an iCloud/OneDrive metadata touch is enough) must not ingest it —
+    /// that would undo the received edit on every device. The change is
+    /// written out instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watcher_event_on_a_stale_file_does_not_undo_a_received_edit() {
+        let roost = tempdir().unwrap();
+        let roost_root = roost.path().join("test-roost");
+        std::fs::create_dir_all(&roost_root).unwrap();
+        let app_data = tempdir().unwrap();
+        let note = NotePath("n.md".into());
+        std::fs::write(roost_root.join("n.md"), "old text").unwrap();
+        let engine = engine_at(&roost_root, app_data.path());
+        engine.scan_roost().await.unwrap();
+        commit_received_edit_without_render(&engine, &note, "new text from the peer").await;
+
+        let changed = engine
+            .apply_local_change(&LocalChange::Modified {
+                path: note.clone(),
+                abs: roost_root.join("n.md"),
+            })
+            .await
+            .unwrap();
+        assert!(!changed, "the stale file must not be ingested");
+        let doc_text = engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .load_or_create(&note)
+            .unwrap()
+            .render()
+            .unwrap();
+        assert_eq!(doc_text, "new text from the peer");
+        assert_eq!(
+            std::fs::read_to_string(roost_root.join("n.md")).unwrap(),
+            "new text from the peer"
+        );
+    }
+
+    /// Security review 2026-12-12: flap backoff must never reach the give-up
+    /// cutoff — a peer that keeps answering is reachable, so the supervisor
+    /// must keep (slowly) redialing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flap_backoff_never_reaches_the_give_up_cutoff() {
+        let (engine, _v, _d) = setup_engine();
+        let device = DeviceId([6u8; 16]);
+        for _ in 0..(MAX_RECONNECT_ATTEMPTS + 10) {
+            engine
+                .set_peer_state(device, PeerConnectionState::Connected)
+                .await;
+            engine
+                .set_peer_state(
+                    device,
+                    PeerConnectionState::Failed {
+                        reason: "flap".into(),
+                        at_millis: now_millis(),
+                    },
+                )
+                .await;
+        }
+        let attempts = engine
+            .inner
+            .reconnect
+            .read()
+            .await
+            .get(&device)
+            .unwrap()
+            .attempts;
+        assert_eq!(attempts, MAX_FLAP_ATTEMPTS);
+        assert!(!should_skip_reconnect(attempts, 0, now_millis()));
+    }
+
+    /// N8 (audit 2026-12-12): a peer whose sessions keep dying right after
+    /// they connect must back off, not reconnect every 15 s forever; a drop
+    /// after a long, healthy session still retries fast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_lived_sessions_escalate_backoff_long_ones_do_not() {
+        let (engine, _v, _d) = setup_engine();
+        let device = DeviceId([7u8; 16]);
+        let flap = |engine: SyncEngine| async move {
+            engine
+                .set_peer_state(device, PeerConnectionState::Connected)
+                .await;
+            engine
+                .set_peer_state(
+                    device,
+                    PeerConnectionState::Failed {
+                        reason: "transport: frame exceeds max size".into(),
+                        at_millis: now_millis(),
+                    },
+                )
+                .await;
+            engine
+                .inner
+                .reconnect
+                .read()
+                .await
+                .get(&device)
+                .unwrap()
+                .attempts
+        };
+        assert_eq!(flap(engine.clone()).await, 1, "first drop retries fast");
+        assert_eq!(flap(engine.clone()).await, 2);
+        assert_eq!(flap(engine.clone()).await, 3, "a flapping peer backs off");
+
+        // A session that lasted longer than STABLE_SESSION_MS resets it.
+        engine
+            .set_peer_state(device, PeerConnectionState::Connected)
+            .await;
+        engine
+            .inner
+            .reconnect
+            .write()
+            .await
+            .get_mut(&device)
+            .unwrap()
+            .last_success_at_millis = Some(now_millis() - STABLE_SESSION_MS - 1_000);
+        engine
+            .set_peer_state(
+                device,
+                PeerConnectionState::Failed {
+                    reason: "transport: io: connection lost".into(),
+                    at_millis: now_millis(),
+                },
+            )
+            .await;
+        let rc = engine.inner.reconnect.read().await;
+        let entry = rc.get(&device).unwrap();
+        assert_eq!(
+            entry.attempts, 1,
+            "drop after a healthy session retries fast"
+        );
+        assert_eq!(entry.flap_streak, 0);
+    }
+
     /// `force_reconnect_all` zeroes accrued backoff so a foreground/resume (or
     /// manual retry) dials immediately instead of waiting out a window that
     /// grew while the app was suspended.
@@ -3676,6 +4224,156 @@ mod tests {
             engine.is_stopped(),
             "stop() must latch the stopped flag so in-flight dials bail"
         );
+    }
+
+    /// Security review (2026-12-12): another program writing the note after
+    /// the editor save's check must make the save a conflict, never be
+    /// overwritten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_editor_save_never_replaces_a_file_changed_after_its_check() {
+        use crate::sync::protocol::NotePath;
+        let (engine, roost, _d) = setup_engine();
+        let file = roost.path().join("test-roost").join("n.md");
+        std::fs::write(&file, "loaded").unwrap();
+        let base = crate::sync::store::render_journal::text_hash_hex("loaded");
+        let outcome = engine
+            .save_from_editor(
+                NotePath("n.md".into()),
+                "loaded + edit".into(),
+                Some(&base),
+                |expected| {
+                    let file = file.clone();
+                    async move {
+                        // Another program writes right after the check...
+                        std::fs::write(&file, "another program").unwrap();
+                        // ...and the write only replaces what was checked.
+                        if std::fs::read(&file).ok() != expected {
+                            return Ok(crate::roostfs::CasWrite::Refused);
+                        }
+                        std::fs::write(&file, "loaded + edit").unwrap();
+                        Ok(crate::roostfs::CasWrite::Written)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::sync::engine::EditorSave::Conflict);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "another program");
+        assert!(!engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .exists(&NotePath("n.md".into())));
+    }
+
+    /// Security review (2026-12-12): a save racing a stop wrote the file but
+    /// couldn't commit; it used to report "synced", so nothing passed the
+    /// write on (on Android nothing else ever would).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_editor_save_racing_a_stop_says_it_was_not_synced() {
+        use crate::sync::protocol::NotePath;
+        let (engine, roost, _d) = setup_engine();
+        let file = roost.path().join("test-roost").join("n.md");
+        let outcome = engine
+            .save_from_editor(NotePath("n.md".into()), "text".into(), None, |_| {
+                let file = file.clone();
+                let engine = &engine;
+                async move {
+                    engine.stop().await.unwrap();
+                    std::fs::write(&file, "text").unwrap();
+                    Ok(crate::roostfs::CasWrite::Written)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::sync::engine::EditorSave::WrittenNotSynced);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+    }
+
+    /// Security review (2026-12-12): the render after a local save replaced a
+    /// file another program had changed since the save wrote it, with no
+    /// copy. It must keep that text as a conflict copy first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_save_keeps_a_newer_file_as_a_conflict_copy() {
+        use crate::sync::protocol::NotePath;
+        let (engine, roost, _d) = setup_engine();
+        let dir = roost.path().join("test-roost");
+        // The caller wrote "saved", then another program wrote "newer".
+        std::fs::write(dir.join("n.md"), "newer").unwrap();
+        engine
+            .notify_local_write(NotePath("n.md".into()), "saved".into())
+            .await;
+        assert_eq!(std::fs::read_to_string(dir.join("n.md")).unwrap(), "saved");
+        let copies: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(copies, vec!["newer".to_string()]);
+    }
+
+    /// Sync simulation finding (2026-12-12): blocking store work isn't
+    /// cancelled with the task that started it. `stop()` returned while such
+    /// work was still queued, and it landed after a new engine had loaded the
+    /// render journal — losing the journal line of a received change that
+    /// then never reached the file. `stop()` must wait for store work already
+    /// running, and store work after it must do nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_waits_for_store_work_and_later_store_work_does_nothing() {
+        use crate::sync::crdt::NoteDoc;
+        use crate::sync::protocol::NotePath;
+        let (engine, _v, _d) = setup_engine();
+        let engine = Arc::new(engine);
+        let store = engine.inner.doc_store.clone();
+        let note = NotePath("n.md".into());
+
+        // Store work queued behind a lock we hold, then its caller cancelled.
+        let held = store.clone().lock_owned().await;
+        let work = {
+            let store = store.clone();
+            let guard = Arc::new(engine.inner.note_locks.lock(&note).await);
+            let note = note.clone();
+            tokio::spawn(super::super::util::store_task(store, guard, move |s| {
+                let mut doc = NoteDoc::seed_from_markdown(&note.0, "text")?;
+                s.save(&note, &mut doc)?;
+                Ok(())
+            }))
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        work.abort();
+
+        let stopping = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.stop().await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stopping.is_finished(),
+            "stop() must not return while store work is still running"
+        );
+        drop(held);
+        stopping.await.unwrap().unwrap();
+        assert!(
+            store.lock().await.exists(&note),
+            "the queued work ran before stop returned"
+        );
+
+        // Anything after the stop leaves the store alone.
+        let later = NotePath("later.md".into());
+        let guard = Arc::new(engine.inner.note_locks.lock(&later).await);
+        let result = {
+            let later = later.clone();
+            super::super::util::store_task(store.clone(), guard, move |s| {
+                let mut doc = NoteDoc::seed_from_markdown(&later.0, "late")?;
+                s.save(&later, &mut doc)?;
+                Ok(())
+            })
+            .await
+        };
+        assert!(result.is_err());
+        assert!(!store.lock().await.exists(&later));
     }
 
     /// SYN-B7: `stop()` must CANCEL a pending detached task, not wait it out.
@@ -4376,6 +5074,50 @@ mod tests {
             "a rescan that suppresses must not restore"
         );
         engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daily_budget_blocks_external_deletes_but_allows_user_intent() {
+        let (engine, _roost, _app) = setup_engine();
+        let notes = seen_roost(&engine, "", 6).await;
+        assert_eq!(engine.external_delete_limit(None).unwrap(), 100);
+        assert_eq!(engine.external_delete_limit(Some(20)).unwrap(), 20);
+        assert!(engine.external_delete_limit(Some(0)).is_err());
+        let now = crate::sync::engine::util::now_millis();
+        for i in 1..20 {
+            engine
+                .inner
+                .removal_guard
+                .reserve_daily(&engine.inner.state_dir, now - i * 1_800_000)
+                .unwrap();
+        }
+        let mut events = engine.inner.events.subscribe();
+        for n in &notes[..2] {
+            std::fs::remove_file(engine.inner.roost.join(&n.0)).unwrap();
+            engine.verify_then_tombstone(n.clone()).await;
+        }
+        assert!(is_tombstoned(&engine, &notes[0]).await);
+        assert!(!is_tombstoned(&engine, &notes[1]).await);
+        assert_eq!(
+            engine
+                .inner
+                .removal_guard
+                .rate_count(std::time::Instant::now()),
+            1
+        );
+        assert!(notices(&drain_events(&mut events))
+            .iter()
+            .any(|text| text.contains("24 hours")));
+        let guard = engine.delete_intents().begin(&notes[1..2]).unwrap();
+        engine.commit_user_deletes(&guard, &notes[1..2]).await;
+        assert!(is_tombstoned(&engine, &notes[1]).await);
+        assert_eq!(engine.external_delete_limit(Some(100)).unwrap(), 100);
+        assert_eq!(
+            crate::sync::store::daily_deletes::DailyDeletes::load(&engine.inner.state_dir)
+                .unwrap()
+                .available(now),
+            80
+        );
     }
 
     /// A vanish that unfolds over minutes (a branch switch on an antivirus-scanned
@@ -5471,5 +6213,1933 @@ mod tests {
 
         a.stop().await.unwrap();
         b.stop().await.unwrap();
+    }
+
+    // ───────────── FIX 2 (review finding 2): durable user-delete intents ─────────────
+
+    /// An engine over an existing roost dir + app-data dir. A "restart" builds a
+    /// second one over the same state.
+    fn f2_engine_at(roost_root: &std::path::Path, app_data: &std::path::Path) -> SyncEngine {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let identity = Arc::new(Identity::load_or_create(app_data).unwrap());
+        let tls = Arc::new(TlsIdentity::generate().unwrap());
+        SyncEngine::new(
+            roost_root.to_path_buf(),
+            app_data.join("sync-state"),
+            None,
+            identity,
+            tls,
+            "test-device".into(),
+        )
+        .unwrap()
+    }
+
+    /// A roost + app-data pair for the restart tests.
+    fn f2_dirs() -> (tempfile::TempDir, std::path::PathBuf, tempfile::TempDir) {
+        let roost = tempdir().unwrap();
+        let roost_root = roost.path().join("test-roost");
+        std::fs::create_dir_all(&roost_root).unwrap();
+        (roost, roost_root, tempdir().unwrap())
+    }
+
+    /// The review's probe, unchanged: a failed tombstone save must not let the
+    /// recovery pass restore the deleted note.
+    #[tokio::test]
+    async fn review_probe_failed_tombstone() {
+        let (engine, root, app) = setup_engine();
+        let path = NotePath("deleted.md".into());
+        let disk = root.path().join("test-roost").join(&path.0);
+        std::fs::write(&disk, "should be deleted").unwrap();
+        assert_eq!(engine.scan_roost().await.unwrap(), 1);
+        let mut rx = engine.events();
+        std::fs::rename(&disk, root.path().join("trashed.md")).unwrap();
+        std::fs::create_dir(app.path().join("sync-state/docs/deleted.md.automerge.tmp")).unwrap();
+        engine.notify_local_remove(path.clone()).await;
+        let notice = rx.try_recv();
+        let recovered = engine.recover_missing_files().await.unwrap();
+        assert!(!disk.exists(), "the recovery pass restored {recovered} notes after a failed tombstone. First notification = {notice:?}");
+    }
+
+    /// F2: a failed commit is SHOWN (it used to be a log line) and leaves an
+    /// open intent behind.
+    #[tokio::test]
+    async fn f2_a_failed_tombstone_is_shown_and_leaves_an_open_intent() {
+        let (engine, root, app) = setup_engine();
+        let path = NotePath("deleted.md".into());
+        let disk = root.path().join("test-roost").join(&path.0);
+        std::fs::write(&disk, "should be deleted").unwrap();
+        engine.scan_roost().await.unwrap();
+        let mut rx = engine.events();
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::create_dir(app.path().join("sync-state/docs/deleted.md.automerge.tmp")).unwrap();
+
+        engine.notify_local_remove(path.clone()).await;
+
+        let mut told = false;
+        while let Ok(ev) = rx.try_recv() {
+            told |=
+                matches!(ev, SyncEvent::NoteSyncFailed { ref path, .. } if path == "deleted.md");
+        }
+        assert!(told, "the user must be told the delete was not recorded");
+        assert!(engine.inner.delete_intents.contains(&path));
+        assert!(
+            !engine.note_is_tombstoned(&path).await.unwrap(),
+            "the commit really failed"
+        );
+    }
+
+    /// F2: after a failed commit, a RESTART (fresh engine, intents reloaded from
+    /// disk) still does not restore the note, and the tombstone completes once
+    /// storage recovers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_a_failed_tombstone_survives_a_restart_and_completes_when_storage_recovers() {
+        let (_roost, roost_root, app_data) = f2_dirs();
+        let note = NotePath("deleted.md".into());
+        let tmp_block = app_data
+            .path()
+            .join("sync-state/docs/deleted.md.automerge.tmp");
+        let weak = {
+            let engine1 = f2_engine_at(&roost_root, app_data.path());
+            std::fs::write(roost_root.join("deleted.md"), "text").unwrap();
+            engine1.scan_roost().await.unwrap();
+            std::fs::remove_file(roost_root.join("deleted.md")).unwrap();
+            std::fs::create_dir(&tmp_block).unwrap();
+            engine1.notify_local_remove(note.clone()).await;
+            assert!(engine1.inner.delete_intents.contains(&note));
+            Arc::downgrade(&engine1.inner.delete_intents)
+        };
+        assert!(
+            weak.upgrade().is_none(),
+            "session 1 must be fully gone: the restart has to reload from disk"
+        );
+
+        // Restart while storage is still broken.
+        let engine2 = f2_engine_at(&roost_root, app_data.path());
+        assert!(engine2.inner.delete_intents.contains(&note), "reloaded");
+        assert_eq!(engine2.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost_root.join("deleted.md").exists(), "not restored");
+        engine2.resolve_delete_intents().await;
+        assert!(
+            engine2.inner.delete_intents.contains(&note),
+            "the retry fails too while the storage problem lasts: the intent stays"
+        );
+        assert_eq!(engine2.recover_missing_files().await.unwrap(), 0);
+
+        // Storage recovers: the next pass commits and settles.
+        std::fs::remove_dir(&tmp_block).unwrap();
+        engine2.resolve_delete_intents().await;
+        assert!(engine2.note_is_tombstoned(&note).await.unwrap());
+        assert!(!engine2.inner.delete_intents.contains(&note));
+        assert_eq!(engine2.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost_root.join("deleted.md").exists());
+
+        // A third start has nothing left to do.
+        drop(engine2);
+        let engine3 = f2_engine_at(&roost_root, app_data.path());
+        assert!(!engine3.inner.delete_intents.contains(&note));
+        assert_eq!(engine3.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost_root.join("deleted.md").exists());
+    }
+
+    /// F2: the app dies between "file moved" and "tombstone committed" (only the
+    /// intent made it to disk): the next start finishes the delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_a_crash_between_the_file_move_and_the_commit_is_finished_at_the_next_start() {
+        let (_roost, roost_root, app_data) = f2_dirs();
+        let note = NotePath("crashed.md".into());
+        let weak = {
+            let engine1 = f2_engine_at(&roost_root, app_data.path());
+            std::fs::write(roost_root.join("crashed.md"), "text").unwrap();
+            engine1.scan_roost().await.unwrap();
+            let guard = engine1
+                .delete_intents()
+                .begin(std::slice::from_ref(&note))
+                .unwrap();
+            std::fs::remove_file(roost_root.join("crashed.md")).unwrap();
+            // ... and the process dies here: no commit, nothing settled.
+            drop(guard);
+            Arc::downgrade(&engine1.inner.delete_intents)
+        };
+        assert!(weak.upgrade().is_none(), "the crash loses all memory");
+
+        let engine2 = f2_engine_at(&roost_root, app_data.path());
+        // Even before the startup pass has run, recovery keeps its hands off.
+        assert_eq!(engine2.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost_root.join("crashed.md").exists());
+        engine2.resolve_delete_intents().await;
+        assert!(engine2.note_is_tombstoned(&note).await.unwrap());
+        assert!(engine2.inner.delete_intents.idle().is_empty());
+        assert_eq!(engine2.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost_root.join("crashed.md").exists());
+    }
+
+    /// F2: the user recreates the same name before the restart: the intent is
+    /// dropped, the NEW file is kept untouched, and it syncs (the doc follows it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_a_note_recreated_before_the_restart_is_kept_and_syncs() {
+        let (_roost, roost_root, app_data) = f2_dirs();
+        let note = NotePath("again.md".into());
+        {
+            let engine1 = f2_engine_at(&roost_root, app_data.path());
+            std::fs::write(roost_root.join("again.md"), "old text").unwrap();
+            engine1.scan_roost().await.unwrap();
+            let guard = engine1
+                .delete_intents()
+                .begin(std::slice::from_ref(&note))
+                .unwrap();
+            std::fs::remove_file(roost_root.join("again.md")).unwrap();
+            drop(guard); // crash
+        }
+        // The user makes the note again while Corvux is closed.
+        std::fs::write(roost_root.join("again.md"), "brand new text").unwrap();
+
+        let engine2 = f2_engine_at(&roost_root, app_data.path());
+        engine2.resolve_delete_intents().await;
+        assert!(
+            !engine2.inner.delete_intents.contains(&note),
+            "a present file settles the intent"
+        );
+        assert!(
+            !engine2.note_is_tombstoned(&note).await.unwrap(),
+            "the new note must not be tombstoned"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost_root.join("again.md")).unwrap(),
+            "brand new text",
+            "never trashed or overwritten"
+        );
+        // It syncs: the startup scan ingests the new text into the live doc.
+        engine2.scan_roost().await.unwrap();
+        assert_eq!(
+            engine2.rendered_note_text(&note).await.as_deref(),
+            Some("brand new text")
+        );
+    }
+
+    /// F2: a file that is present when the user's delete is committed is a newer
+    /// file: it is never trashed and never tombstoned.
+    #[tokio::test]
+    async fn f2_a_newer_file_under_the_same_name_is_never_trashed_or_tombstoned() {
+        let (engine, root, _app) = setup_engine();
+        let note = NotePath("keep.md".into());
+        let disk = root.path().join("test-roost/keep.md");
+        std::fs::write(&disk, "mine").unwrap();
+        engine.scan_roost().await.unwrap();
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        // (The file was never trashed, or was recreated since.)
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&note))
+            .await;
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "mine");
+        assert!(!engine.note_is_tombstoned(&note).await.unwrap());
+        drop(guard);
+        assert!(!engine.inner.delete_intents.contains(&note), "settled");
+    }
+
+    /// F2: an existence probe that cannot answer is not "absent": the intent stays
+    /// open (nothing is tombstoned on doubt) and the next pass decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_an_unreadable_probe_keeps_the_intent_open_and_the_retry_decides() {
+        let (engine, faulty, _roost, _app) = setup_engine_faulty();
+        let roost_root = engine.inner.roost.clone();
+        let note = NotePath("n.md".into());
+        std::fs::write(roost_root.join("n.md"), "text").unwrap();
+        engine.scan_roost().await.unwrap();
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost_root.join("n.md")).unwrap();
+        drop(guard);
+        faulty.exists_err_once.lock().unwrap().insert("n.md".into());
+
+        engine.resolve_delete_intents().await;
+        assert!(engine.inner.delete_intents.contains(&note));
+        assert!(!engine.note_is_tombstoned(&note).await.unwrap());
+
+        engine.resolve_delete_intents().await;
+        assert!(engine.note_is_tombstoned(&note).await.unwrap());
+        assert!(!engine.inner.delete_intents.contains(&note));
+    }
+
+    /// F2: a user's delete of a whole folder is not an "inference": the
+    /// mass-missing breaker (20 per minute) must not refuse it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_a_user_deleting_many_notes_is_not_held_back_by_the_breaker() {
+        let (engine, root, _app) = setup_engine();
+        let dir = root.path().join("test-roost/dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes: Vec<NotePath> = (0..25).map(|i| NotePath(format!("dir/n{i}.md"))).collect();
+        for n in &notes {
+            std::fs::write(root.path().join("test-roost").join(&n.0), "x").unwrap();
+        }
+        assert_eq!(engine.scan_roost().await.unwrap(), 25);
+        let guard = engine.delete_intents().begin(&notes).unwrap();
+        for n in &notes {
+            std::fs::remove_file(root.path().join("test-roost").join(&n.0)).unwrap();
+        }
+        engine.commit_user_deletes(&guard, &notes).await;
+        for n in &notes {
+            assert!(engine.note_is_tombstoned(n).await.unwrap(), "{n}");
+            assert!(!engine.inner.delete_intents.contains(n));
+        }
+        assert!(
+            engine.inner.pending_trash.lock().await.is_empty(),
+            "a user delete never trashes: nothing enrolls for a trash retry"
+        );
+    }
+
+    /// F2 twin (watcher double fire): after the user's delete committed, the
+    /// watcher's inferred removal of the same note changes nothing.
+    #[tokio::test]
+    async fn f2_the_watcher_double_fire_after_a_user_delete_changes_nothing() {
+        let (engine, root, _app) = setup_engine();
+        let note = NotePath("twice.md".into());
+        let disk = root.path().join("test-roost/twice.md");
+        std::fs::write(&disk, "x").unwrap();
+        engine.scan_roost().await.unwrap();
+        std::fs::remove_file(&disk).unwrap();
+        let first = engine
+            .commit_tombstone(
+                note.clone(),
+                crate::sync::engine::fanout::TombstoneOrigin::UserIntent,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            crate::sync::engine::fanout::TombstoneOutcome::Committed
+        );
+        let again = engine
+            .commit_tombstone(
+                note.clone(),
+                crate::sync::engine::fanout::TombstoneOrigin::InferredFromDisk,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            crate::sync::engine::fanout::TombstoneOutcome::AlreadyDeleted
+        );
+        let user_again = engine
+            .commit_tombstone(
+                note,
+                crate::sync::engine::fanout::TombstoneOrigin::UserIntent,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            user_again,
+            crate::sync::engine::fanout::TombstoneOutcome::AlreadyDeleted
+        );
+    }
+
+    /// F2: an INFERRED removal whose commit fails is no longer silent, but leaves
+    /// no intent (a guess is never replayed past the breaker); startup recovery
+    /// then keeps treating it the way it always did.
+    #[tokio::test]
+    async fn f2_a_failed_inferred_tombstone_is_shown_but_leaves_no_intent() {
+        let (engine, root, app) = setup_engine();
+        let note = NotePath("guess.md".into());
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join("guess.md"), "x").unwrap();
+        std::fs::write(roost.join("other.md"), "y").unwrap();
+        engine.scan_roost().await.unwrap();
+        let mut rx = engine.events();
+        std::fs::remove_file(roost.join("guess.md")).unwrap();
+        std::fs::create_dir(app.path().join("sync-state/docs/guess.md.automerge.tmp")).unwrap();
+
+        engine.verify_then_tombstone(note.clone()).await;
+
+        let mut told = false;
+        while let Ok(ev) = rx.try_recv() {
+            told |= matches!(ev, SyncEvent::NoteSyncFailed { ref path, .. } if path == "guess.md");
+        }
+        assert!(told, "a storage failure must be shown");
+        assert!(!engine.inner.delete_intents.contains(&note));
+    }
+
+    /// F2: a stopped engine settles nothing (its intents wait for the next one).
+    #[tokio::test]
+    async fn f2_a_stopped_engine_leaves_the_intents_open() {
+        let (engine, root, _app) = setup_engine();
+        let note = NotePath("later.md".into());
+        let disk = root.path().join("test-roost/later.md");
+        std::fs::write(&disk, "x").unwrap();
+        engine.scan_roost().await.unwrap();
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(&disk).unwrap();
+        drop(guard);
+        engine
+            .inner
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        engine.resolve_delete_intents().await;
+
+        assert!(engine.inner.delete_intents.contains(&note));
+        assert!(!engine.note_is_tombstoned(&note).await.unwrap());
+    }
+
+    /// F2: the REAL startup task finishes the user's deletes (resolve, then recover).
+    /// `b.md` (removed from disk, no intent) is the control: recovery restores it,
+    /// which proves the recovery pass ran — and `a.md` (user-deleted) stays gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f2_startup_finishes_user_deletes_and_never_restores_them() {
+        let (_roost, roost_root, app_data) = f2_dirs();
+        let a = NotePath("a.md".into());
+        {
+            let engine1 = f2_engine_at(&roost_root, app_data.path());
+            std::fs::write(roost_root.join("a.md"), "user deleted this").unwrap();
+            std::fs::write(roost_root.join("b.md"), "lost from disk").unwrap();
+            engine1.scan_roost().await.unwrap();
+            let guard = engine1
+                .delete_intents()
+                .begin(std::slice::from_ref(&a))
+                .unwrap();
+            std::fs::remove_file(roost_root.join("a.md")).unwrap();
+            std::fs::remove_file(roost_root.join("b.md")).unwrap();
+            drop(guard); // crash before the commit
+        }
+
+        let engine2 = f2_engine_at(&roost_root, app_data.path());
+        engine2.start_watcher().await.unwrap();
+        let mut waited = 0;
+        while !roost_root.join("b.md").exists() {
+            assert!(waited < 300, "the startup recovery pass never ran");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !roost_root.join("a.md").exists(),
+            "the user-deleted note must not be restored by startup recovery"
+        );
+        assert!(engine2.note_is_tombstoned(&a).await.unwrap());
+        assert!(!engine2.inner.delete_intents.contains(&a));
+        engine2.stop().await.unwrap();
+    }
+
+    // ── F3: one note identity (NFC) for every name that differs only in Unicode form ──
+
+    const F3_NFC: &str = "caf\u{e9}.md";
+    const F3_NFD: &str = "cafe\u{301}.md";
+
+    /// Every `NoteSyncFailed` the engine has sent so far: (path, reason).
+    fn f3_failures(rx: &mut broadcast::Receiver<SyncEvent>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let SyncEvent::NoteSyncFailed { path, reason } = event {
+                out.push((path, reason));
+            }
+        }
+        out
+    }
+
+    async fn f3_listed(engine: &SyncEngine) -> Vec<NotePath> {
+        let mut listed = engine.inner.doc_store.lock().await.list().unwrap();
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        listed
+    }
+
+    /// The review's probe (finding 3). Two files whose names differ only in
+    /// Unicode form share ONE sync identity. The probe used to expect two
+    /// documents; the design is stricter: ingest NEITHER, touch neither, and
+    /// tell the user — so the guarantee kept here is "nothing is silent":
+    /// both files stay as they were and the user is told, naming both.
+    /// (Once one is renamed both sync: see
+    /// `f3_scan_warns_once_and_ingests_both_notes_after_one_is_renamed`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_probe_distinct_unicode_names() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join("caf\u{e9}.md"), "one").unwrap();
+        std::fs::write(roost.join("cafe\u{301}.md"), "two").unwrap();
+        if std::fs::read_to_string(roost.join("caf\u{e9}.md")).unwrap() != "one" {
+            return;
+        }
+        let mut rx = engine.events();
+        let scanned = engine.scan_roost().await.unwrap();
+        let listed = f3_listed(&engine).await;
+        let failures = f3_failures(&mut rx);
+        assert_eq!(scanned, 0, "neither colliding file may be ingested");
+        assert!(
+            listed.is_empty(),
+            "nothing may reach the doc store: {listed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.join("caf\u{e9}.md")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.join("cafe\u{301}.md")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            failures.len(),
+            1,
+            "exactly ONE visible warning, not silence and not a flood: {failures:?}"
+        );
+        let (path, reason) = &failures[0];
+        assert_eq!(path, F3_NFC);
+        assert!(
+            reason.contains(F3_NFC) && reason.contains(F3_NFD),
+            "the warning must name both spellings: {reason}"
+        );
+    }
+
+    /// The same collision in a FOLDER name: the identity covers the whole
+    /// relative path, so `café/x.md` and `cafe\u{301}/x.md` are one note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_colliding_folder_names_are_ingested_neither_and_warned() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::create_dir(roost.join("caf\u{e9}")).unwrap();
+        // APFS and HFS+ fold the two spellings into ONE folder, so the second
+        // create reports AlreadyExists there (this call used to `.unwrap()` and
+        // panic on every Mac). The read-back below then ends the test, exactly
+        // as it does for the file-level twins; the folded outcome has its own
+        // test (`f3_on_a_volume_that_folds_unicode_forms_...`).
+        match std::fs::create_dir(roost.join("cafe\u{301}")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("create_dir: {e}"),
+        }
+        std::fs::write(roost.join("caf\u{e9}/x.md"), "one").unwrap();
+        std::fs::write(roost.join("cafe\u{301}/x.md"), "two").unwrap();
+        std::fs::write(roost.join("plain.md"), "plain").unwrap();
+        if std::fs::read_to_string(roost.join("caf\u{e9}/x.md")).unwrap() != "one" {
+            return;
+        }
+        let mut rx = engine.events();
+        let scanned = engine.scan_roost().await.unwrap();
+        let failures = f3_failures(&mut rx);
+        assert_eq!(scanned, 1, "only the plain note is ingested");
+        assert_eq!(f3_listed(&engine).await, vec![NotePath("plain.md".into())]);
+        assert_eq!(
+            std::fs::read_to_string(roost.join("caf\u{e9}/x.md")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.join("cafe\u{301}/x.md")).unwrap(),
+            "two"
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].1.contains("caf\u{e9}") && failures[0].1.contains("cafe\u{301}"),
+            "the warning names both folders: {}",
+            failures[0].1
+        );
+    }
+
+    /// The other half of F3, for a volume that folds Unicode forms at the
+    /// filesystem (APFS, HFS+). There the two spellings are ONE directory entry:
+    /// writing the second overwrites the first, so a "collision" cannot exist and
+    /// the collision tests above skip themselves. The right outcome is simply one
+    /// file, one note and no warning, reachable under either spelling. (Added
+    /// 2026-12-14 after the full suite was first run on a Mac: nothing asserted
+    /// this on the very volume most Mac users have.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_on_a_volume_that_folds_unicode_forms_the_two_spellings_are_one_note() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        if std::fs::read_to_string(roost.join(F3_NFC)).unwrap() == "one" {
+            // This volume keeps the two spellings apart; the collision tests
+            // above are the ones that apply.
+            return;
+        }
+        let md_entries = std::fs::read_dir(&roost)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .count();
+        assert_eq!(
+            md_entries, 1,
+            "a folding volume holds ONE entry for both spellings"
+        );
+
+        let mut rx = engine.events();
+        let scanned = engine.scan_roost().await.unwrap();
+        let failures = f3_failures(&mut rx);
+        assert_eq!(scanned, 1, "one file, one note");
+        assert!(failures.is_empty(), "nothing to warn about: {failures:?}");
+        assert_eq!(f3_listed(&engine).await, vec![NotePath(F3_NFC.into())]);
+        for spelling in [F3_NFC, F3_NFD] {
+            assert_eq!(
+                std::fs::read_to_string(roost.join(spelling)).unwrap(),
+                "two",
+                "the text is intact and reachable as {spelling:?}"
+            );
+        }
+    }
+
+    /// A scan says it once per collision, ingests neither file, re-checks on
+    /// every later scan, and the moment the user renames one both are synced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_scan_warns_once_and_ingests_both_notes_after_one_is_renamed() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        if std::fs::read_to_string(roost.join(F3_NFC)).unwrap() != "one" {
+            return;
+        }
+        let mut rx = engine.events();
+        engine.scan_roost().await.unwrap();
+        engine.scan_roost().await.unwrap();
+        assert_eq!(f3_failures(&mut rx).len(), 1, "two scans, ONE warning");
+        assert!(f3_listed(&engine).await.is_empty());
+
+        // The user resolves it: rename the decomposed file.
+        std::fs::rename(roost.join(F3_NFD), roost.join("cafe-two.md")).unwrap();
+        let scanned = engine.scan_roost().await.unwrap();
+        assert_eq!(scanned, 2, "both notes are ingestible now");
+        assert_eq!(
+            f3_listed(&engine).await,
+            vec![NotePath("cafe-two.md".into()), NotePath(F3_NFC.into())]
+        );
+        assert!(
+            f3_failures(&mut rx).is_empty(),
+            "nothing more to warn about"
+        );
+        assert_eq!(
+            engine.inner.name_warnings.len(),
+            0,
+            "the warning is forgotten"
+        );
+
+        // And if the collision comes back, that is news again.
+        std::fs::write(roost.join(F3_NFD), "again").unwrap();
+        engine.scan_roost().await.unwrap();
+        assert_eq!(f3_failures(&mut rx).len(), 1);
+    }
+
+    /// A lone decomposed file is one note under the canonical key: ingested,
+    /// edited, rendered and recovered in place, never duplicated under the
+    /// other spelling. Runs on any volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_a_lone_decomposed_file_is_one_note_under_the_canonical_key() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let file = roost.join(F3_NFD);
+        std::fs::write(&file, "first").unwrap();
+        let key = NotePath(F3_NFC.into());
+        assert_eq!(engine.scan_roost().await.unwrap(), 1);
+        assert_eq!(f3_listed(&engine).await, vec![key.clone()]);
+        assert!(engine.inner.disk_seen.contains(&NotePath(F3_NFD.into())));
+
+        // A watcher event for the file ingests it under the canonical key.
+        std::fs::write(&file, "second").unwrap();
+        let changed = engine
+            .apply_local_change(&super::super::watcher::LocalChange::Modified {
+                path: key.clone(),
+                abs: file.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            engine.rendered_note_text(&key).await.as_deref(),
+            Some("second")
+        );
+
+        // A received change is written into that same file.
+        let mut doc = engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .load_or_create(&key)
+            .unwrap();
+        doc.apply_markdown("remote").unwrap();
+        let outcome = super::super::peer::render_to_roost(&roost, None, &key, &mut doc)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, super::super::peer::RenderOutcome::Wrote));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "remote");
+
+        // Startup recovery sees the file (under its other spelling) and creates nothing.
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        let names: Vec<_> = std::fs::read_dir(&roost)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .collect();
+        assert_eq!(names.len(), 1, "no second file under the other spelling");
+    }
+
+    /// A local change for a name that collides is ingested NEITHER way (the
+    /// watcher twin of the scan rule); a save through the engine entry too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_a_local_change_to_a_colliding_name_ingests_neither() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        if std::fs::read_to_string(roost.join(F3_NFC)).unwrap() != "one" {
+            return;
+        }
+        let mut rx = engine.events();
+        let key = NotePath(F3_NFC.into());
+        for change in [
+            super::super::watcher::LocalChange::Modified {
+                path: key.clone(),
+                abs: roost.join(F3_NFD),
+            },
+            super::super::watcher::LocalChange::ModifiedWithContent {
+                path: key.clone(),
+                content: "three".into(),
+            },
+        ] {
+            assert!(!engine.apply_local_change(&change).await.unwrap());
+        }
+        assert!(f3_listed(&engine).await.is_empty());
+        assert_eq!(std::fs::read_to_string(roost.join(F3_NFC)).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(roost.join(F3_NFD)).unwrap(), "two");
+        assert_eq!(f3_failures(&mut rx).len(), 1, "told once, naming both");
+    }
+
+    /// The entry points take either spelling and land on ONE note: an IPC save,
+    /// a delete command's intent + commit, and every map the engine keeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f3_entry_points_and_engine_maps_fold_the_spellings() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let nfc = NotePath(F3_NFC.into());
+        let nfd = NotePath(F3_NFD.into());
+
+        // An IPC save under the raw decomposed spelling is the canonical note.
+        std::fs::write(roost.join(F3_NFD), "typed").unwrap();
+        engine.notify_local_write(nfd.clone(), "typed".into()).await;
+        std::fs::write(roost.join(F3_NFD), "typed more").unwrap();
+        engine
+            .notify_local_write(nfc.clone(), "typed more".into())
+            .await;
+        assert_eq!(f3_listed(&engine).await, vec![nfc.clone()], "one document");
+        assert_eq!(
+            engine.rendered_note_text(&nfc).await.as_deref(),
+            Some("typed more")
+        );
+
+        // The engine's own maps fold the spellings (no second entry, any spelling finds it).
+        engine.inner.disk_seen.mark(&nfd);
+        assert!(engine.inner.disk_seen.contains(&nfc));
+        let device = DeviceId([5; 16]);
+        let claim = engine.inner.queue_push_claims.claim(device, &nfd);
+        assert!(claim.is_some());
+        assert!(
+            engine.inner.queue_push_claims.claim(device, &nfc).is_none(),
+            "the other spelling must find the upload already in flight"
+        );
+        engine.record_live_pending(device, nfd.clone()).await;
+        engine.record_live_pending(device, nfc.clone()).await;
+        assert_eq!(engine.inner.live_pending.lock().await[&device].len(), 1);
+        engine
+            .inner
+            .pending_trash
+            .lock()
+            .await
+            .insert(&nfd)
+            .unwrap();
+        assert!(engine.inner.pending_trash.lock().await.contains(&nfc));
+
+        // A delete: intent under one spelling, commit under the other.
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&nfd))
+            .unwrap();
+        std::fs::remove_file(roost.join(F3_NFD)).unwrap();
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&nfc))
+            .await;
+        assert!(engine.note_is_tombstoned(&nfc).await.unwrap());
+        assert!(!engine.delete_intents().contains(&nfd), "settled");
+    }
+
+    // ── Audit round A (2026-12-13): delete intents vs renderers, never-held notes ──
+
+    async fn ga_pending_in_journal(engine: &SyncEngine, note: &NotePath) -> bool {
+        engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .render_pending(note)
+            .unwrap()
+    }
+
+    /// Item 3: a note this device never held has nothing to delete. The old
+    /// `load_or_create` made a fresh doc, tombstoned it and pushed it to peers, where
+    /// an independent same-name note lost the last-writer-wins tie and was
+    /// trashed. The user's intent is settled, no doc is made, for both origins.
+    #[tokio::test]
+    async fn ga_a_note_the_store_never_held_gets_no_tombstone() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("unseeded.md".into());
+        std::fs::write(roost.join("unseeded.md"), "never ingested").unwrap();
+        // (no scan, no notify: the engine has never seen this file)
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost.join("unseeded.md")).unwrap();
+
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&note))
+            .await;
+
+        assert_eq!(
+            engine.tombstone_state_for_test(&note).await,
+            None,
+            "no doc was made for a note the store never held"
+        );
+        assert!(!engine.delete_intents().contains(&note), "intent settled");
+        assert!(engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .list()
+            .unwrap()
+            .is_empty());
+        // The commit says so, for both origins (the watcher-inferred twin).
+        let user = engine
+            .commit_tombstone(
+                note.clone(),
+                crate::sync::engine::fanout::TombstoneOrigin::UserIntent,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        let inferred = engine
+            .commit_tombstone(
+                note.clone(),
+                crate::sync::engine::fanout::TombstoneOrigin::InferredFromDisk,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        for outcome in [user, inferred] {
+            assert_eq!(
+                outcome,
+                crate::sync::engine::fanout::TombstoneOutcome::NothingToDelete
+            );
+        }
+        engine.verify_then_tombstone(note.clone()).await;
+        assert_eq!(engine.tombstone_state_for_test(&note).await, None);
+    }
+
+    /// The recovery writer is a note-file creator too: with a delete pending it
+    /// creates nothing (create-only; `restore_note`'s overwrite stays allowed).
+    #[tokio::test]
+    async fn ga_recovery_creates_no_file_for_a_note_whose_delete_is_pending() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("pending.md".into());
+        let _guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        let outcome = engine.create_recovered_note(&note, "text").await.unwrap();
+        assert!(matches!(
+            outcome,
+            crate::sync::engine::scan::RecoverOutcome::Skipped
+        ));
+        assert!(!roost.join("pending.md").exists());
+        // The control: the same call with no intent creates the file.
+        let other = NotePath("free.md".into());
+        let outcome = engine.create_recovered_note(&other, "text").await.unwrap();
+        assert!(matches!(
+            outcome,
+            crate::sync::engine::scan::RecoverOutcome::Created
+        ));
+    }
+
+    /// The journal replay is a renderer. A received change that was committed
+    /// but never written (the journal entry) must not recreate a note the user
+    /// deleted before its tombstone is committed; the commit then tombstones it
+    /// and closes the entry, so nothing ever renders it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_the_journal_replay_never_recreates_a_note_the_user_deleted() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("n.md".into());
+        std::fs::write(roost.join("n.md"), "base\n").unwrap();
+        engine
+            .notify_local_write(note.clone(), "base\n".into())
+            .await;
+        {
+            // A received change, committed and journalled, its write pending.
+            let store = engine.inner.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.apply_markdown("base\nreceived\n").unwrap();
+            store.render_begin(&note, "base\n").unwrap();
+            store.save(&note, &mut doc).unwrap();
+        }
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost.join("n.md")).unwrap();
+
+        // The replay runs between the trash and the commit.
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert!(
+            !roost.join("n.md").exists(),
+            "the replay recreated the note"
+        );
+        assert!(ga_pending_in_journal(&engine, &note).await, "entry kept");
+
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&note))
+            .await;
+
+        assert!(!roost.join("n.md").exists());
+        assert!(engine.note_is_tombstoned(&note).await.unwrap());
+        assert!(
+            !ga_pending_in_journal(&engine, &note).await,
+            "the tombstone closes the entry: nothing is left to render"
+        );
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        assert!(!roost.join("n.md").exists());
+    }
+
+    /// "The user recreated the same name deliberately" still wins, and it is
+    /// told apart from a renderer: only a LOCAL write puts a file there, and it
+    /// drops the open intent under the note lock. Both local-write arms.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_a_note_the_user_recreates_wins_and_drops_the_open_intent() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        for (name, via_watcher) in [("saved.md", false), ("watched.md", true)] {
+            let note = NotePath(name.into());
+            std::fs::write(roost.join(name), "old\n").unwrap();
+            engine
+                .notify_local_write(note.clone(), "old\n".into())
+                .await;
+            // The delete: intent saved, file gone, the command ended before the
+            // commit (a crash / failed commit): the intent is open and idle.
+            let guard = engine
+                .delete_intents()
+                .begin(std::slice::from_ref(&note))
+                .unwrap();
+            std::fs::remove_file(roost.join(name)).unwrap();
+            drop(guard);
+            assert!(engine.delete_intents().contains(&note));
+
+            // The user creates the note again.
+            std::fs::write(roost.join(name), "new text\n").unwrap();
+            if via_watcher {
+                engine
+                    .apply_local_change(&LocalChange::Modified {
+                        path: note.clone(),
+                        abs: roost.join(name),
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                engine
+                    .notify_local_write(note.clone(), "new text\n".into())
+                    .await;
+            }
+
+            assert!(
+                !engine.delete_intents().contains(&note),
+                "{name}: the recreate drops the stale intent"
+            );
+            engine.resolve_delete_intents().await;
+            assert_eq!(
+                engine.tombstone_state_for_test(&note).await,
+                Some(false),
+                "{name}: the recreated note is live"
+            );
+            assert_eq!(
+                engine.rendered_note_text(&note).await.as_deref(),
+                Some("new text\n")
+            );
+            assert_eq!(
+                std::fs::read_to_string(roost.join(name)).unwrap(),
+                "new text\n"
+            );
+        }
+    }
+
+    // ── Audit round D (GD): delete-intent vs journal, conflict copies, stopping session, try_exists ──
+
+    /// Round D F1: user deletes a note, a peer edit arrives while the delete
+    /// intent is open (leaving a pending render expecting the deleted text),
+    /// and the user then RECREATES the note under the same name. Every recreate
+    /// path (editor save, local write, watcher, and offline recreate before
+    /// restart) must keep the user's new text on the path with NO conflict copy
+    /// and NO overwrite by the deleted note's peer edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_f1_recreating_a_deleted_note_with_pending_render_keeps_users_text() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        for (name, mode) in [
+            ("editor.md", 0u8),
+            ("local.md", 1),
+            ("watcher.md", 2),
+            ("offline.md", 3),
+        ] {
+            let note = NotePath(name.into());
+            std::fs::write(roost.join(name), "old deleted\n").unwrap();
+            engine
+                .notify_local_write(note.clone(), "old deleted\n".into())
+                .await;
+            // Peer edit arrives while delete intent is open: committed + journalled
+            // expecting "old deleted\n", not rendered because file is gone.
+            let guard = engine
+                .delete_intents()
+                .begin(std::slice::from_ref(&note))
+                .unwrap();
+            std::fs::remove_file(roost.join(name)).unwrap();
+            {
+                let store = engine.inner.doc_store.lock().await;
+                let mut doc = store.load_or_create(&note).unwrap();
+                doc.apply_markdown("old deleted\npeer edit\n").unwrap();
+                store.render_begin(&note, "old deleted\n").unwrap();
+                store.save(&note, &mut doc).unwrap();
+            }
+            // Command ended before committing (e.g. failed commit / crash): intent is idle.
+            drop(guard);
+            assert!(engine.delete_intents().contains_idle(&note));
+            assert!(ga_pending_in_journal(&engine, &note).await);
+
+            let new_text = format!("brand new text for {name}\n");
+            match mode {
+                0 => {
+                    // Editor save creating the note afresh (with a base_hash set).
+                    let roost_write = roost.clone();
+                    let name_s = name.to_string();
+                    let body = new_text.clone();
+                    let outcome = engine
+                        .save_from_editor(
+                            note.clone(),
+                            new_text.clone(),
+                            Some("deadbeef"),
+                            |exp| async move {
+                                assert!(exp.is_none());
+                                std::fs::write(roost_write.join(&name_s), body.as_bytes()).unwrap();
+                                Ok(crate::roostfs::CasWrite::Written)
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(outcome, crate::sync::engine::fanout::EditorSave::Saved),
+                        "{name}: recreating over an idle delete intent must save, not conflict"
+                    );
+                }
+                1 => {
+                    std::fs::write(roost.join(name), &new_text).unwrap();
+                    engine
+                        .notify_local_write(note.clone(), new_text.clone())
+                        .await;
+                }
+                2 => {
+                    std::fs::write(roost.join(name), &new_text).unwrap();
+                    engine
+                        .apply_local_change(&LocalChange::Modified {
+                            path: note.clone(),
+                            abs: roost.join(name),
+                        })
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    // Offline recreate before startup: resolve -> replay -> scan.
+                    std::fs::write(roost.join(name), &new_text).unwrap();
+                    engine.resolve_delete_intents().await;
+                    assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+                    engine.scan_roost().await.unwrap();
+                }
+            }
+
+            assert!(
+                !engine.delete_intents().contains(&note),
+                "{name}: stale intent must be dropped"
+            );
+            assert!(
+                !ga_pending_in_journal(&engine, &note).await,
+                "{name}: stale render journal for deleted text must be closed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(roost.join(name)).unwrap(),
+                new_text,
+                "{name}: user's recreated text must remain on disk"
+            );
+            assert_eq!(
+                engine.rendered_note_text(&note).await.as_deref(),
+                Some(new_text.as_str()),
+                "{name}: doc must hold the user's recreated text"
+            );
+            assert_eq!(engine.tombstone_state_for_test(&note).await, Some(false));
+            // No conflict copy was generated next to the note.
+            let conflicts: Vec<_> = std::fs::read_dir(&roost)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(&format!("{}.conflict-", name.trim_end_matches(".md")))
+                })
+                .collect();
+            assert!(
+                conflicts.is_empty(),
+                "{name}: no conflict copy should be written: {conflicts:?}"
+            );
+        }
+    }
+
+    /// Round D F1 edge: a user deletes a note, a peer ALSO tombstones it while
+    /// the journal stays open (e.g. crash before `mark_rendered`), and the user
+    /// recreates the note with the EXACT SAME text it used to hold. The stale
+    /// journal entry must be closed and the recreated file must NEVER be trashed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_f1_recreating_with_same_text_over_pending_remote_tombstone_is_not_trashed() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("same.md".into());
+        std::fs::write(roost.join("same.md"), "unchanged\n").unwrap();
+        engine
+            .notify_local_write(note.clone(), "unchanged\n".into())
+            .await;
+
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost.join("same.md")).unwrap();
+        {
+            // Peer's tombstone committed + journalled, interrupted before render_done.
+            let store = engine.inner.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.mark_deleted(1_234).unwrap();
+            store.render_begin(&note, "unchanged\n").unwrap();
+            store.save(&note, &mut doc).unwrap();
+        }
+        drop(guard);
+
+        // User recreates with the exact same text.
+        std::fs::write(roost.join("same.md"), "unchanged\n").unwrap();
+        engine
+            .notify_local_write(note.clone(), "unchanged\n".into())
+            .await;
+
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert!(
+            roost.join("same.md").exists(),
+            "the recreated file must not be trashed by a stale journalled tombstone"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.join("same.md")).unwrap(),
+            "unchanged\n"
+        );
+        assert_eq!(engine.tombstone_state_for_test(&note).await, Some(false));
+    }
+
+    /// Round D F1 edge: user deleted a note, created a new file at that path
+    /// externally while the idle intent + pending render were still open, then
+    /// edited & saved that recreated file in the editor (with `base_hash`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_f1_save_from_editor_on_already_recreated_file_succeeds() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("recreated.md".into());
+        std::fs::write(roost.join("recreated.md"), "old\n").unwrap();
+        engine
+            .notify_local_write(note.clone(), "old\n".into())
+            .await;
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost.join("recreated.md")).unwrap();
+        {
+            let store = engine.inner.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.apply_markdown("old\npeer\n").unwrap();
+            store.render_begin(&note, "old\n").unwrap();
+            store.save(&note, &mut doc).unwrap();
+        }
+        drop(guard);
+
+        // User recreated the file externally before the next supervisor tick.
+        std::fs::write(roost.join("recreated.md"), "fresh v1\n").unwrap();
+        let base = crate::sync::store::render_journal::text_hash_hex("fresh v1\n");
+        let roost_write = roost.clone();
+        let outcome = engine
+            .save_from_editor(
+                note.clone(),
+                "fresh v2\n".into(),
+                Some(&base),
+                |exp| async move {
+                    assert_eq!(exp.as_deref(), Some(b"fresh v1\n".as_slice()));
+                    std::fs::write(roost_write.join("recreated.md"), b"fresh v2\n").unwrap();
+                    Ok(crate::roostfs::CasWrite::Written)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::sync::engine::fanout::EditorSave::Saved
+        ));
+        assert_eq!(
+            std::fs::read_to_string(roost.join("recreated.md")).unwrap(),
+            "fresh v2\n"
+        );
+        assert!(!engine.delete_intents().contains(&note));
+        assert!(!ga_pending_in_journal(&engine, &note).await);
+    }
+
+    /// Crash between a remote tombstone commit and `render_done`: when the
+    /// user's own delete intent resolves (`AlreadyDeleted`), the lingering
+    /// journal entry is closed so a later recreate is never trashed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_already_deleted_tombstone_commit_closes_stale_render_journal() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let note = NotePath("both-deleted.md".into());
+        std::fs::write(roost.join("both-deleted.md"), "bye\n").unwrap();
+        engine
+            .notify_local_write(note.clone(), "bye\n".into())
+            .await;
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(roost.join("both-deleted.md")).unwrap();
+        {
+            let store = engine.inner.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.mark_deleted(5_000).unwrap();
+            store.render_begin(&note, "bye\n").unwrap();
+            store.save(&note, &mut doc).unwrap();
+        }
+        drop(guard);
+
+        engine.resolve_delete_intents().await;
+        assert!(!engine.delete_intents().contains(&note));
+        assert!(
+            !ga_pending_in_journal(&engine, &note).await,
+            "AlreadyDeleted with file absent must close the stale journal entry"
+        );
+        // Recreating afterwards stays intact across replay.
+        std::fs::write(roost.join("both-deleted.md"), "reborn\n").unwrap();
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(roost.join("both-deleted.md")).unwrap(),
+            "reborn\n"
+        );
+    }
+
+    // ── GB (audit of F3, 2026-12-13): the EXACT name vs the identity ─────────
+
+    /// A real volume that keeps two spellings apart? (NTFS / ext4 do; APFS
+    /// folds them, and there is nothing to prove there.)
+    fn gb_volume_keeps_spellings_apart(roost: &std::path::Path) -> bool {
+        std::fs::write(roost.join("gb-probe-\u{e9}.md"), "one").unwrap();
+        std::fs::write(roost.join("gb-probe-e\u{301}.md"), "two").unwrap();
+        let apart = std::fs::read_to_string(roost.join("gb-probe-\u{e9}.md")).unwrap() == "one";
+        let _ = std::fs::remove_file(roost.join("gb-probe-\u{e9}.md"));
+        let _ = std::fs::remove_file(roost.join("gb-probe-e\u{301}.md"));
+        apart
+    }
+
+    fn gb_hash(text: &str) -> String {
+        crate::sync::store::render_journal::text_hash_hex(text)
+    }
+
+    /// What an editor-save writer returns (see `gb_cas_writer`).
+    type GbCasFuture = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::roostfs::CasWrite, String>> + Send>,
+    >;
+
+    /// An editor-save writer that writes the EXACT path it was given, only over
+    /// what the check read (what `commands::files::write_note_checked` does).
+    fn gb_cas_writer(
+        roost: std::path::PathBuf,
+        rel: &'static str,
+        text: &'static str,
+        called: Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl FnOnce(Option<Vec<u8>>) -> GbCasFuture {
+        move |on_disk| {
+            Box::pin(async move {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                let fs = crate::roostfs::native::NativeFs::new(&roost);
+                crate::roostfs::RoostFs::write_atomic_if_unchanged(
+                    &fs,
+                    rel,
+                    text.as_bytes(),
+                    on_disk.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+        }
+    }
+
+    /// GB-1. With both spellings on disk the editor's save is NOT this engine's
+    /// to make: the read would find the exact-name file of the OTHER spelling,
+    /// the base-hash check would fail, and every save ended as a conflict (the
+    /// user could never save). It hands the write to the caller (`NotSyncing`)
+    /// without reading or writing, for either spelling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_an_editor_save_hands_over_when_two_spellings_exist() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        let mut rx = engine.events();
+        for (spelling, text) in [(F3_NFC, "one"), (F3_NFD, "two")] {
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let outcome = engine
+                .save_from_editor(
+                    NotePath(spelling.into()),
+                    "edited".into(),
+                    Some(&gb_hash(text)),
+                    gb_cas_writer(roost.clone(), spelling, "edited", called.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                super::super::EditorSave::NotSyncing,
+                "{spelling:?}"
+            );
+            assert!(
+                !called.load(std::sync::atomic::Ordering::SeqCst),
+                "the engine must not write while two files share the name"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(roost.join(F3_NFC)).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(roost.join(F3_NFD)).unwrap(), "two");
+        assert!(f3_listed(&engine).await.is_empty(), "nothing was ingested");
+        assert_eq!(f3_failures(&mut rx).len(), 1, "told once, naming both");
+    }
+
+    /// GB-1, the other half: with only ONE spelling on disk the save is the
+    /// engine's, exactly as before: it checks, writes the exact path the
+    /// editor holds, commits, and creates no twin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_an_editor_save_with_one_spelling_is_unchanged() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        std::fs::write(roost.join(F3_NFD), "typed").unwrap();
+        let key = NotePath(F3_NFC.into());
+        for spelling in [F3_NFD, F3_NFC] {
+            std::fs::write(roost.join(F3_NFD), "typed").unwrap();
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The editor holds the exact path of the file; on a volume that
+            // folds names the canonical spelling is the same file.
+            let writer = gb_cas_writer(roost.clone(), F3_NFD, "edited", called.clone());
+            let outcome = engine
+                .save_from_editor(
+                    NotePath(spelling.into()),
+                    "edited".into(),
+                    Some(&gb_hash("typed")),
+                    writer,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome, super::super::EditorSave::Saved, "{spelling:?}");
+            assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                std::fs::read_to_string(roost.join(F3_NFD)).unwrap(),
+                "edited"
+            );
+            assert_eq!(
+                engine.rendered_note_text(&key).await.as_deref(),
+                Some("edited")
+            );
+            let md_files: Vec<_> = std::fs::read_dir(&roost)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+                .collect();
+            assert_eq!(md_files.len(), 1, "no second file under the other spelling");
+        }
+    }
+
+    /// GB-1, fail closed. A folder that cannot be listed says nothing about the
+    /// name: ingest REFUSES (and says so) instead of guessing "no collision",
+    /// and the editor's save is handed to the caller. A healthy folder is the
+    /// control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_a_folder_that_cannot_be_listed_fails_closed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempdir().unwrap();
+        let roost = root.path().join("test-roost");
+        std::fs::create_dir_all(&roost).unwrap();
+        let app_data = tempdir().unwrap();
+        let mut faulty = crate::roostfs::test_support::FaultyFs::new(&roost);
+        faulty.fail_list_dir = Some(String::new()); // the roost root itself
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(faulty);
+        let engine = SyncEngine::new(
+            roost.clone(),
+            app_data.path().join("sync-state"),
+            Some(backend),
+            Arc::new(Identity::load_or_create(app_data.path()).unwrap()),
+            Arc::new(TlsIdentity::generate().unwrap()),
+            "test-device".into(),
+        )
+        .unwrap();
+        std::fs::write(roost.join(F3_NFC), "text").unwrap();
+        let key = NotePath(F3_NFC.into());
+        let mut rx = engine.events();
+
+        for change in [
+            super::super::watcher::LocalChange::Modified {
+                path: key.clone(),
+                abs: roost.join(F3_NFC),
+            },
+            super::super::watcher::LocalChange::ModifiedWithContent {
+                path: key.clone(),
+                content: "text".into(),
+            },
+        ] {
+            assert!(
+                engine.apply_local_change(&change).await.is_err(),
+                "an unverifiable name must not be ingested"
+            );
+        }
+        assert!(f3_listed(&engine).await.is_empty());
+        let failures = f3_failures(&mut rx);
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures
+                .iter()
+                .all(|(path, why)| path == F3_NFC && why.contains("could not check")),
+            "{failures:?}"
+        );
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome = engine
+            .save_from_editor(
+                key,
+                "edited".into(),
+                Some(&gb_hash("text")),
+                gb_cas_writer(roost.clone(), F3_NFC, "edited", called.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, super::super::EditorSave::NotSyncing);
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Control: the same note in a healthy engine is ingested.
+        let (healthy, healthy_root, _app) = setup_engine();
+        let healthy_roost = healthy_root.path().join("test-roost");
+        std::fs::write(healthy_roost.join(F3_NFC), "text").unwrap();
+        assert!(healthy
+            .apply_local_change(&super::super::watcher::LocalChange::ModifiedWithContent {
+                path: NotePath(F3_NFC.into()),
+                content: "text".into(),
+            })
+            .await
+            .unwrap());
+    }
+
+    /// GB-4. A received change for a note whose name is on disk twice is refused
+    /// BEFORE anything is written: no conflict copy of the file the exact-name
+    /// read happens to find (the render's journal hash does not match it), and
+    /// both files are untouched. The same for a name with an exotic twin (KELVIN
+    /// SIGN), which used to slip past every check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_a_render_into_two_spellings_writes_no_conflict_copy() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        let pairs = [
+            (F3_NFC.to_string(), F3_NFD.to_string()),
+            ("300K.md".to_string(), "300\u{212A}.md".to_string()),
+        ];
+        for (first, second) in pairs {
+            std::fs::write(roost.join(&first), "one").unwrap();
+            std::fs::write(roost.join(&second), "two").unwrap();
+            let key = NotePath::canonical(&first);
+            let mut doc = engine
+                .inner
+                .doc_store
+                .lock()
+                .await
+                .load_or_create(&key)
+                .unwrap();
+            doc.apply_markdown("received").unwrap();
+            // The journal's expectation matches neither file: the old code would
+            // keep the file it found as a conflict copy and only then refuse.
+            let outcome = super::super::peer::render_received(
+                &roost,
+                None,
+                &key,
+                &mut doc,
+                Some(&gb_hash("what the journal expected")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let super::super::peer::RenderOutcome::Failed { reason } = outcome else {
+                panic!("two files share the name: the render must be refused");
+            };
+            assert!(
+                reason.contains(&first) && reason.contains(&second),
+                "{reason}"
+            );
+            let mut names: Vec<String> = std::fs::read_dir(&roost)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".md"))
+                .collect();
+            names.sort();
+            let mut expected = vec![first.clone(), second.clone()];
+            expected.sort();
+            assert_eq!(names, expected, "no conflict copy, no third file");
+            assert_eq!(std::fs::read_to_string(roost.join(&first)).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(roost.join(&second)).unwrap(), "two");
+            std::fs::remove_file(roost.join(&first)).unwrap();
+            std::fs::remove_file(roost.join(&second)).unwrap();
+        }
+    }
+
+    /// GB-3, end to end. A LONE file spelled with the KELVIN SIGN has the ASCII
+    /// key `300K.md`: the startup scan ingests it (it used to read NotFound and
+    /// skip it), a watcher change ingests an edit (it used to return `Ok(false)`),
+    /// and a received change is written INTO it (it used to be written beside it
+    /// as an ASCII twin). Both files together are refused and reported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_a_lone_kelvin_named_note_is_scanned_edited_and_rendered_in_place() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        let kelvin = roost.join("300\u{212A}.md");
+        std::fs::write(&kelvin, "first").unwrap();
+        if roost.join("300K.md").exists() {
+            return; // this volume folds the two names together
+        }
+        let key = NotePath("300K.md".into());
+        assert_eq!(engine.scan_roost().await.unwrap(), 1, "the scan reads it");
+        assert_eq!(f3_listed(&engine).await, vec![key.clone()]);
+        assert_eq!(
+            engine.rendered_note_text(&key).await.as_deref(),
+            Some("first")
+        );
+
+        std::fs::write(&kelvin, "second").unwrap();
+        let changed = engine
+            .apply_local_change(&super::super::watcher::LocalChange::Modified {
+                path: key.clone(),
+                abs: kelvin.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(changed, "the watcher's change is ingested, not dropped");
+        assert_eq!(
+            engine.rendered_note_text(&key).await.as_deref(),
+            Some("second")
+        );
+
+        let mut doc = engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .load_or_create(&key)
+            .unwrap();
+        doc.apply_markdown("received").unwrap();
+        let outcome = super::super::peer::render_to_roost(&roost, None, &key, &mut doc)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, super::super::peer::RenderOutcome::Wrote));
+        assert_eq!(std::fs::read_to_string(&kelvin).unwrap(), "received");
+        assert!(
+            !roost.join("300K.md").exists(),
+            "the render wrote beside the note instead of into it"
+        );
+
+        // Both spellings: refused, and the user is told once (the scan and the
+        // watcher share the gate).
+        std::fs::write(roost.join("300K.md"), "ascii").unwrap();
+        let mut rx = engine.events();
+        engine.scan_roost().await.unwrap();
+        assert!(!engine
+            .apply_local_change(&super::super::watcher::LocalChange::ModifiedWithContent {
+                path: key.clone(),
+                content: "three".into(),
+            })
+            .await
+            .unwrap());
+        let failures = f3_failures(&mut rx);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "300K.md");
+        assert_eq!(std::fs::read_to_string(&kelvin).unwrap(), "received");
+        assert_eq!(
+            std::fs::read_to_string(roost.join("300K.md")).unwrap(),
+            "ascii"
+        );
+    }
+
+    /// GB-2 through the engine's own watcher: an external delete of a note whose
+    /// name is DECOMPOSED reaches the engine under the exact name the OS used and
+    /// is folded to the one note identity, so the note is tombstoned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_an_external_delete_of_a_decomposed_name_tombstones_the_one_note() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        std::fs::write(roost.join(F3_NFD), "text").unwrap();
+        std::fs::write(roost.join("stays.md"), "keeps the roost non-empty").unwrap();
+        let key = NotePath(F3_NFC.into());
+        assert_eq!(engine.scan_roost().await.unwrap(), 2);
+        engine.start_watcher().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::remove_file(roost.join(F3_NFD)).unwrap();
+        let mut waited = 0;
+        while !engine.note_is_tombstoned(&key).await.unwrap() {
+            assert!(waited < 300, "the delete never became a tombstone");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!engine
+            .note_is_tombstoned(&NotePath("stays.md".into()))
+            .await
+            .unwrap());
+        engine.stop().await.unwrap();
+    }
+
+    /// GB-6c. Removing or renaming one of two same-named files settles the
+    /// collision, and the warning is forgotten then, not at the next scan (so a
+    /// recurrence is news). A collision that is still there keeps its warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_a_removal_that_settles_a_collision_forgets_its_warning() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        std::fs::create_dir(roost.join("caf\u{e9}")).unwrap();
+        std::fs::create_dir(roost.join("cafe\u{301}")).unwrap();
+        std::fs::write(roost.join("caf\u{e9}/x.md"), "a").unwrap();
+        std::fs::write(roost.join("cafe\u{301}/y.md"), "b").unwrap();
+        engine.scan_roost().await.unwrap();
+        assert_eq!(
+            engine.inner.name_warnings.len(),
+            2,
+            "the file pair and the folder pair"
+        );
+
+        // Nothing resolved: both warnings stay.
+        engine.forget_resolved_name_warnings(F3_NFC).await;
+        engine.forget_resolved_name_warnings("caf\u{e9}").await;
+        assert_eq!(engine.inner.name_warnings.len(), 2);
+
+        // One file renamed away: that warning goes, the folder pair's stays.
+        std::fs::rename(roost.join(F3_NFD), roost.join("cafe-two.md")).unwrap();
+        engine.forget_resolved_name_warnings(F3_NFC).await;
+        assert_eq!(engine.inner.name_warnings.len(), 1);
+
+        // The folder pair: removing the decomposed folder settles it; the call
+        // is made for the FOLDER's name (a removed prefix).
+        std::fs::remove_dir_all(roost.join("cafe\u{301}")).unwrap();
+        engine.forget_resolved_name_warnings("caf\u{e9}").await;
+        assert_eq!(engine.inner.name_warnings.len(), 0);
+
+        // The recurrence is news again.
+        let mut rx = engine.events();
+        std::fs::write(roost.join(F3_NFD), "again").unwrap();
+        engine.scan_roost().await.unwrap();
+        assert_eq!(f3_failures(&mut rx).len(), 1);
+    }
+
+    /// GB-6c through the watcher loop: removing one of the two files forgets
+    /// the warning without waiting for another scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_the_watcher_forgets_a_warning_when_one_of_two_files_is_removed() {
+        let (engine, root, _app) = setup_engine();
+        let roost = root.path().join("test-roost");
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        std::fs::write(roost.join(F3_NFC), "one").unwrap();
+        std::fs::write(roost.join(F3_NFD), "two").unwrap();
+        engine.scan_roost().await.unwrap();
+        assert_eq!(engine.inner.name_warnings.len(), 1);
+        engine.start_watcher().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::remove_file(roost.join(F3_NFD)).unwrap();
+        let mut waited = 0;
+        while engine.inner.name_warnings.len() != 0 {
+            assert!(waited < 200, "the warning was never forgotten");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        engine.stop().await.unwrap();
+    }
+
+    /// GB-6a. The SAF bootstrap seed reports a collision through the same
+    /// once-per-collision gate as the scan: every session start used to repeat
+    /// the warning. A handle that reaches no engine (a test) tells everyone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gb_the_seed_reports_a_collision_once_through_the_scans_gate() {
+        let (engine, _root, _app) = setup_engine();
+        let relay = engine.relay();
+        let collision = super::super::note_name::NameCollision {
+            identity: F3_NFC.into(),
+            spellings: vec![F3_NFC.into(), F3_NFD.into()],
+        };
+        let all = std::slice::from_ref(&collision);
+        assert_eq!(relay.unreported_name_collisions(all).len(), 1);
+        for _ in 0..3 {
+            assert!(
+                relay.unreported_name_collisions(all).is_empty(),
+                "a reconnect must not repeat the warning"
+            );
+        }
+        // The scan's own warning counts: the seed does not repeat it either.
+        engine.inner.name_warnings.retain_only(&Default::default());
+        engine.warn_name_collision(&collision);
+        assert!(relay.unreported_name_collisions(all).is_empty());
+        // Once the collision is gone from a complete listing, a recurrence is news.
+        assert!(relay.unreported_name_collisions(&[]).is_empty());
+        assert_eq!(relay.unreported_name_collisions(all).len(), 1);
+        // No engine behind the handle: everyone is told, every time.
+        let loose = super::super::relay::Relay::default();
+        assert_eq!(loose.unreported_name_collisions(all).len(), 1);
+        assert_eq!(loose.unreported_name_collisions(all).len(), 1);
+    }
+
+    /// Counting wrapper over `NativeFs` for GE-1 / GE-3 perf assertions: counts
+    /// every `list()` call on the roost backend.
+    struct CountingNativeFs {
+        inner: crate::roostfs::native::NativeFs,
+        lists: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::roostfs::RoostFs for CountingNativeFs {
+        async fn list(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Vec<crate::roostfs::Entry>, crate::roostfs::RoostError> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(rel_dir).await
+        }
+        async fn read(&self, rel: &str) -> Result<Vec<u8>, crate::roostfs::RoostError> {
+            self.inner.read(rel).await
+        }
+        async fn write_atomic(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.write_atomic(rel, bytes).await
+        }
+        async fn write_atomic_if_unchanged(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+            expected: Option<&[u8]>,
+        ) -> Result<crate::roostfs::CasWrite, crate::roostfs::RoostError> {
+            self.inner
+                .write_atomic_if_unchanged(rel, bytes, expected)
+                .await
+        }
+        async fn create(
+            &self,
+            rel: &str,
+            initial: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.create(rel, initial).await
+        }
+        async fn trash(&self, rel: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.trash(rel).await
+        }
+        async fn rename(
+            &self,
+            from_rel: &str,
+            to_rel: &str,
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.rename(from_rel, to_rel).await
+        }
+        async fn mkdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.mkdir(rel_dir).await
+        }
+        async fn rmdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.inner.rmdir(rel_dir).await
+        }
+        async fn exists(&self, rel: &str) -> Result<bool, crate::roostfs::RoostError> {
+            self.inner.exists(rel).await
+        }
+        fn exists_is_cheap(&self) -> bool {
+            self.inner.exists_is_cheap()
+        }
+        fn display_root(&self) -> &str {
+            self.inner.display_root()
+        }
+        fn root_id(&self) -> String {
+            self.inner.root_id()
+        }
+    }
+
+    /// GE-1: `scan_roost` uses the exact on-disk paths discovered during its
+    /// walk, so a roost full of NFD or Kelvin-sign notes pays ZERO per-note
+    /// directory listings during the read loop (only the single walk listing).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ge_scan_roost_uses_exact_paths_without_per_note_listings() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempdir().unwrap();
+        let roost = root.path().join("test-roost");
+        std::fs::create_dir_all(&roost).unwrap();
+        let app = tempdir().unwrap();
+
+        for i in 0..20 {
+            std::fs::write(
+                roost.join(format!("cafe\u{301}-{i}.md")),
+                format!("nfd {i}"),
+            )
+            .unwrap();
+        }
+        for i in 0..10 {
+            std::fs::write(
+                roost.join(format!("temp-{i}\u{212A}.md")),
+                format!("kelvin {i}"),
+            )
+            .unwrap();
+        }
+        let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(CountingNativeFs {
+            inner: crate::roostfs::native::NativeFs::new(&roost),
+            lists: lists.clone(),
+        });
+        let identity = Arc::new(Identity::load_or_create(app.path()).unwrap());
+        let tls = Arc::new(TlsIdentity::generate().unwrap());
+        let engine = SyncEngine::new(
+            roost.clone(),
+            app.path().join("sync-state"),
+            Some(backend),
+            identity,
+            tls,
+            "ge-scan".into(),
+        )
+        .unwrap();
+
+        let count = engine.scan_roost().await.unwrap();
+        assert_eq!(count, 30);
+        assert_eq!(
+            lists.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "scan_roost must list the folder ONCE for the walk, never again per non-canonical note"
+        );
+    }
+
+    /// GE-3: a journalled note whose render keeps failing (two colliding
+    /// spellings on disk) backs off after the first failed replay so subsequent
+    /// supervisor ticks skip it with ZERO folder listings. Removing one of the
+    /// colliding twins (or ageing past the backoff) resets the wait and the
+    /// very next replay writes the pending change out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ge_render_backoff_skips_colliding_note_until_due_and_resets_when_fixed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempdir().unwrap();
+        let roost = root.path().join("test-roost");
+        std::fs::create_dir_all(&roost).unwrap();
+        if !gb_volume_keeps_spellings_apart(&roost) {
+            return;
+        }
+        let app = tempdir().unwrap();
+        let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(CountingNativeFs {
+            inner: crate::roostfs::native::NativeFs::new(&roost),
+            lists: lists.clone(),
+        });
+        let identity = Arc::new(Identity::load_or_create(app.path()).unwrap());
+        let tls = Arc::new(TlsIdentity::generate().unwrap());
+        let engine = SyncEngine::new(
+            roost.clone(),
+            app.path().join("sync-state"),
+            Some(backend),
+            identity,
+            tls,
+            "ge-backoff".into(),
+        )
+        .unwrap();
+
+        let note = NotePath(F3_NFC.into());
+        std::fs::write(roost.join(F3_NFC), "base").unwrap();
+        engine.notify_local_write(note.clone(), "base".into()).await;
+        std::fs::write(roost.join(F3_NFD), "twin").unwrap();
+        {
+            let store = engine.inner.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.apply_markdown("from peer").unwrap();
+            store.render_begin(&note, "base").unwrap();
+            store.save(&note, &mut doc).unwrap();
+        }
+        lists.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        let after_first = lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after_first >= 1, "first replay checked the folder");
+        assert_eq!(engine.inner.render_backoff.waiting(), 1);
+
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert_eq!(
+            lists.load(std::sync::atomic::Ordering::SeqCst),
+            after_first,
+            "backed-off note must not list the folder again inside its wait window"
+        );
+
+        engine
+            .inner
+            .render_backoff
+            .age_by(std::time::Duration::from_secs(10));
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        let after_second = lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            after_second > after_first,
+            "due note must retry once its backoff elapses"
+        );
+        engine
+            .inner
+            .render_backoff
+            .age_by(std::time::Duration::from_secs(10));
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert_eq!(
+            lists.load(std::sync::atomic::Ordering::SeqCst),
+            after_second
+        );
+
+        std::fs::remove_file(roost.join(F3_NFD)).unwrap();
+        engine.inner.render_backoff.reset_under(F3_NFD);
+        assert_eq!(engine.inner.render_backoff.waiting(), 0);
+
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(roost.join(F3_NFC)).unwrap(),
+            "from peer"
+        );
+        assert_eq!(engine.inner.render_backoff.waiting(), 0);
     }
 }

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.8</string>
+	<string>0.2.12</string>
 	<key>CFBundleVersion</key>
-	<string>28</string>
+	<string>32</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -29,7 +29,7 @@
 		<string>_corvux-sync._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Corvux uses local networking to sync your notes peer-to-peer with your other devices on the same Wi-Fi. No traffic leaves the network and no Corvux server sees your content.</string>
+	<string>Corvux uses your local network to find your other devices and sync notes directly with them.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Corvux uses your microphone only when you tap the voice-memo button. The recording is saved as an attachment in your roost. No background or always-on listening.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

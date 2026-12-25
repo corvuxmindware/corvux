@@ -47,7 +47,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::sync::error::StoreError;
-use crate::sync::protocol::NotePath;
+use crate::sync::protocol::{canonical_note_str, NotePath};
 
 const PENDING_TRASH_FILE_VERSION: u16 = 1;
 
@@ -76,7 +76,9 @@ impl PendingTrashStore {
     /// exist yet (fresh install / never had a failed trash).
     pub fn load(state_dir: &std::path::Path) -> Result<Self, StoreError> {
         let path = state_dir.join("pending_trash.bin");
-        if !path.exists() {
+        // A failed probe is an error, not "no file": starting empty would drop
+        // every enrolled trash retry at the next save (F6 class).
+        if !path.try_exists()? {
             return Ok(Self {
                 path: Some(path),
                 paths: BTreeSet::new(),
@@ -92,10 +94,21 @@ impl PendingTrashStore {
                 env.version
             )));
         }
+        // F3 migration: fold every persisted path to the canonical identity
+        // (two spellings of one note become one entry). When anything was
+        // respelled or merged the in-memory set is marked dirty so the next
+        // mutation / supervisor tick rewrites the file canonically.
+        let mut respelled = false;
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        for stored in env.paths {
+            let canonical = canonical_note_str(&stored);
+            respelled |= matches!(canonical, std::borrow::Cow::Owned(_));
+            respelled |= !paths.insert(canonical.into_owned());
+        }
         Ok(Self {
             path: Some(path),
-            paths: env.paths.into_iter().collect(),
-            dirty: false,
+            paths,
+            dirty: respelled,
         })
     }
 
@@ -112,7 +125,7 @@ impl PendingTrashStore {
     }
 
     pub fn contains(&self, note: &NotePath) -> bool {
-        self.paths.contains(&note.0)
+        self.paths.contains(canonical_note_str(&note.0).as_ref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -128,7 +141,7 @@ impl PendingTrashStore {
     /// idempotent duplicate insert retries that pending flush instead of
     /// silently treating the in-memory membership as durable.
     pub fn insert(&mut self, note: &NotePath) -> Result<(), StoreError> {
-        if self.paths.insert(note.0.clone()) {
+        if self.paths.insert(canonical_note_str(&note.0).into_owned()) {
             self.dirty = true;
         }
         self.flush_pending()
@@ -138,7 +151,7 @@ impl PendingTrashStore {
     /// already gone, or abandoned because it's no longer tombstoned. No-op
     /// if not present.
     pub fn remove(&mut self, note: &NotePath) -> Result<(), StoreError> {
-        if self.paths.remove(&note.0) {
+        if self.paths.remove(canonical_note_str(&note.0).as_ref()) {
             self.dirty = true;
         }
         self.flush_pending()
@@ -302,5 +315,46 @@ mod tests {
         fs::write(&path, postcard::to_allocvec(&bad).unwrap()).unwrap();
         let err = PendingTrashStore::load(dir.path()).unwrap_err();
         assert!(matches!(err, StoreError::Decode(_)));
+    }
+
+    const F3_NFC: &str = "caf\u{e9}.md";
+    const F3_NFD: &str = "cafe\u{301}.md";
+
+    /// F3: two spellings of one name are ONE retry entry.
+    #[test]
+    fn f3_two_spellings_are_one_entry() {
+        let mut store = PendingTrashStore::in_memory();
+        store.insert(&note(F3_NFD)).unwrap();
+        store.insert(&note(F3_NFC)).unwrap();
+        assert_eq!(store.snapshot(), vec![note(F3_NFC)]);
+        assert!(store.contains(&note(F3_NFD)) && store.contains(&note(F3_NFC)));
+        store.remove(&note(F3_NFD)).unwrap();
+        assert!(
+            store.is_empty(),
+            "removing under one spelling clears the entry"
+        );
+    }
+
+    /// F3 migration: a file written with the raw spelling loads canonical and
+    /// merged, and is rewritten (the next flush) so the file is canonical too.
+    #[test]
+    fn f3_a_file_with_mixed_spellings_loads_canonical_and_merged() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending_trash.bin");
+        let env = Envelope {
+            version: PENDING_TRASH_FILE_VERSION,
+            paths: vec![F3_NFD.into(), F3_NFC.into(), "plain.md".into()],
+        };
+        fs::write(&path, postcard::to_allocvec(&env).unwrap()).unwrap();
+        let mut store = PendingTrashStore::load(dir.path()).unwrap();
+        assert_eq!(store.snapshot(), vec![note(F3_NFC), note("plain.md")]);
+        assert!(store.contains(&note(F3_NFD)));
+        // A folded file is marked unsaved: the supervisor's flush rewrites it.
+        store.flush_pending().unwrap();
+        let on_disk: Envelope = postcard::from_bytes(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk.paths,
+            vec![F3_NFC.to_string(), "plain.md".to_string()]
+        );
     }
 }

@@ -98,6 +98,16 @@ impl SearchState {
         mine
     }
 
+    /// Run `operation` on the open index when it belongs to `roost_path`;
+    /// `None` when no index is open or it is another roost's. The state mutex
+    /// is held for the whole call (no await inside — `SearchDb` is `!Sync`).
+    #[cfg_attr(not(desktop), allow(dead_code))] // periodic heal is desktop-only
+    fn with_bound<T>(&self, roost_path: &str, operation: impl FnOnce(&SearchDb) -> T) -> Option<T> {
+        let guard = self.0.lock().ok()?;
+        let bound = guard.as_ref()?;
+        (bound.roost_path == roost_path).then(|| operation(&bound.db))
+    }
+
     pub(crate) fn with_optional_db_for_path<T>(
         &self,
         path: &str,
@@ -127,7 +137,7 @@ fn now_unix_secs() -> i64 {
 /// DB-5: schedule opportunistic FTS maintenance (segment merge + VACUUM) on a
 /// detached background task so `init_search` never blocks startup on it. The
 /// task waits out `MAINTENANCE_DELAY_SECS`, then — only if a day has passed
-/// since the last run — takes the `SearchState` lock (guaranteeing no
+/// since the last attempt — takes the `SearchState` lock (guaranteeing no
 /// concurrent write) and compacts. Cheap no-op when not yet due or no DB open.
 fn spawn_search_maintenance(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -144,15 +154,9 @@ fn spawn_search_maintenance(app: AppHandle) {
             let Some(bound) = guard.as_ref() else {
                 return;
             };
-            let db = &bound.db;
-            if !db.maintenance_due(now) {
-                return;
-            }
-            match db.run_maintenance() {
-                Ok(()) => {
-                    let _ = db.mark_maintenance_done(now);
-                    tracing::info!("search: FTS maintenance (optimize + VACUUM) complete");
-                }
+            match bound.db.run_maintenance_if_due(now) {
+                Ok(false) => {}
+                Ok(true) => tracing::info!("search: FTS maintenance (optimize + VACUUM) complete"),
                 Err(e) => tracing::warn!(error = %e, "search: FTS maintenance failed"),
             }
         });
@@ -254,16 +258,32 @@ pub async fn init_search(
 
     // Same cached walk as `init_graph` — whichever fires second on cold
     // start gets the previous walk's `Arc<Vec<...>>` for free.
-    let files = crate::roostfs::walk::collect_markdown_cached(backend.as_ref(), &roost_path)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "search: roost walk failed");
-            e
-        })?;
+    let (files, read_mtimes) =
+        crate::roostfs::walk::collect_markdown_cached_with_mtimes(backend.as_ref(), &roost_path)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "search: roost walk failed");
+                e
+            })?;
 
     // SRX-5: index the whole roost in ONE transaction, then set the completion
     // marker only after it commits (SRX-3) so a torn init re-runs cleanly.
-    db.bulk_upsert(&files)?;
+    // A note that changed after the walk read it is stamped older than its
+    // file so the next heal re-indexes it (`stamp_for_walked_text`).
+    let stamped: Vec<(&str, &str, Option<f64>)> = files
+        .iter()
+        .map(|(p, c)| {
+            (
+                p.as_str(),
+                c.as_str(),
+                crate::commands::graph::stamp_for_walked_text(
+                    crate::db::queries::file_mtime_secs(p),
+                    read_mtimes.get(p).copied(),
+                ),
+            )
+        })
+        .collect();
+    db.bulk_upsert_at(&stamped)?;
     if let Err(e) = db.set_index_complete() {
         tracing::warn!(error = %e, "search: failed to set index-complete marker");
     }
@@ -467,8 +487,12 @@ async fn reconcile_search_against_disk(
         }
     }
 
-    // Collect notes added or modified off-app into one batch.
-    let mut batch: Vec<(String, String)> = Vec::new();
+    // Collect notes added or modified off-app into one batch, each with the
+    // mtime to stamp: the file's mtime when it did not change while we read
+    // it, else one older than the file so the next heal re-indexes it. (Sync
+    // may be writing while this runs; stamping the file's mtime at write time
+    // would mark old text current for good.)
+    let mut batch: Vec<(String, String, Option<f64>)> = Vec::new();
     let mut added = 0usize;
     let mut modified = 0usize;
     for (abs, rel) in &pairs {
@@ -479,15 +503,24 @@ async fn reconcile_search_against_disk(
                 crate::db::queries::file_mtime_secs(abs),
                 stored_mtimes.get(&id),
             ) {
-                (Some(disk), Some(&stored)) => disk > stored + MODIFIED_MTIME_EPSILON,
+                (Some(disk), Some(&stored)) => super::graph::mtime_differs(disk, stored),
                 _ => false,
             };
         if !is_added && !is_modified {
             continue;
         }
+        let mtime_before = crate::db::queries::file_mtime_secs(abs);
         match backend.read(rel).await {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(content) => {
+                    let mtime_after = crate::db::queries::file_mtime_secs(abs);
+                    let stamp = if mtime_after == mtime_before {
+                        mtime_after
+                    } else {
+                        mtime_after
+                            .or(mtime_before)
+                            .map(|m| m - (MODIFIED_MTIME_EPSILON + 1.0))
+                    };
                     if is_modified {
                         // Drop the stale row first (keyed by whatever path it's
                         // stored under) so the re-insert can't duplicate it.
@@ -500,7 +533,7 @@ async fn reconcile_search_against_disk(
                     } else {
                         added += 1;
                     }
-                    batch.push((abs.clone(), content));
+                    batch.push((abs.clone(), content, stamp));
                 }
                 Err(_) => {
                     tracing::warn!(path = %rel, "search: added/modified note not UTF-8; skipped")
@@ -513,7 +546,19 @@ async fn reconcile_search_against_disk(
     }
 
     if !batch.is_empty() {
-        if let Err(e) = db.bulk_upsert(&batch) {
+        // Re-checked just before the write: a file that moved since its read
+        // keeps its (old) text indexed but is stamped stale for the heal.
+        let stamped: Vec<(&str, &str, Option<f64>)> = batch
+            .iter()
+            .map(|(p, c, m)| {
+                (
+                    p.as_str(),
+                    c.as_str(),
+                    crate::commands::graph::restamp_if_moved(p, *m),
+                )
+            })
+            .collect();
+        if let Err(e) = db.bulk_upsert_at(&stamped) {
             tracing::warn!(error = %e, "search: batch re-index of added/modified notes failed");
         }
     }
@@ -522,6 +567,152 @@ async fn reconcile_search_against_disk(
         tracing::info!(purged, added, modified, "search: warm reconcile done");
     }
     db
+}
+
+/// F3 (2026-12-13): the search half of the periodic heal (see
+/// `commands::graph::spawn_periodic_heal`). Indexes notes on disk that the
+/// open index lacks, and re-indexes notes whose file is newer than their
+/// indexed copy — the same detection as the warm reconcile above, but run on
+/// the LIVE index while saves may write it, so:
+///
+/// - what the index holds is read under the state lock, the files are read
+///   without it, and every candidate is re-checked under the lock before it
+///   is written: an added note a save indexed meanwhile, or a modified note a
+///   save re-indexed meanwhile, is skipped;
+/// - a file whose mtime moved during or after our read is skipped, and each
+///   row is stamped with the mtime the file had WHEN READ, so a write that
+///   lands after the re-check leaves the row older than the file and the next
+///   heal re-indexes it;
+/// - it never purges (a listing taken before a note was created would drop
+///   it); deletes purge directly, and the warm reconcile purges at open.
+///
+/// A no-op when the index isn't open (it opens lazily; `init_search` runs the
+/// warm reconcile then) or belongs to another roost. Returns `(added, modified)`.
+#[cfg_attr(not(desktop), allow(dead_code))] // periodic heal is desktop-only
+pub(crate) async fn heal_search_additive(
+    state: &SearchState,
+    roost_path: &str,
+    backend: &dyn RoostFs,
+    pairs: &[(String, String)],
+) -> (usize, usize) {
+    let id_of = |p: &str| crate::db::queries::note_id_from_abs_path(p, roost_path);
+    // What the index holds: id → indexed mtime (None where never stamped).
+    let indexed = |db: &SearchDb| -> Option<HashMap<String, Option<f64>>> {
+        let paths = db.all_note_paths().ok()?;
+        let mtimes: HashMap<String, f64> = db
+            .all_note_mtimes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(p, m)| (id_of(&p), m))
+            .collect();
+        Some(
+            paths
+                .iter()
+                .map(|p| {
+                    let id = id_of(p);
+                    let m = mtimes.get(&id).copied();
+                    (id, m)
+                })
+                .collect(),
+        )
+    };
+    let Some(Some(before)) = state.with_bound(roost_path, indexed) else {
+        return (0, 0);
+    };
+
+    // Candidates: (abs, content, added?, mtime when read).
+    let mut candidates: Vec<(String, String, bool, Option<f64>)> = Vec::new();
+    for (abs, rel) in pairs {
+        let id = id_of(abs);
+        let disk = crate::db::queries::file_mtime_secs(abs);
+        let added = match before.get(&id) {
+            None => true,
+            Some(Some(stored)) if disk.is_some_and(|d| super::graph::mtime_differs(d, *stored)) => {
+                false
+            }
+            Some(_) => continue,
+        };
+        match backend.read(rel).await {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(content) => {
+                    let after = crate::db::queries::file_mtime_secs(abs);
+                    if after != disk {
+                        continue; // written while we read it — next heal
+                    }
+                    candidates.push((abs.clone(), content, added, after));
+                }
+                Err(_) => {
+                    // debug: the warm reconcile at open reports it once; this
+                    // runs every ten minutes.
+                    tracing::debug!(path = %rel, "search: periodic heal: note not UTF-8; skipped")
+                }
+            },
+            Err(e) => {
+                tracing::debug!(error = %e, path = %rel, "search: periodic heal: could not read note")
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return (0, 0);
+    }
+
+    state
+        .with_bound(roost_path, |db| {
+            let Some(now) = indexed(db) else {
+                return (0, 0);
+            };
+            let stored_path: HashMap<String, String> = db
+                .all_note_paths()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (id_of(&p), p))
+                .collect();
+            let mut batch: Vec<(String, String, Option<f64>)> = Vec::new();
+            let (mut added, mut modified) = (0usize, 0usize);
+            for (abs, content, was_added, observed) in candidates {
+                if crate::db::queries::file_mtime_secs(&abs) != observed {
+                    continue;
+                }
+                let id = id_of(&abs);
+                if was_added {
+                    if now.contains_key(&id) {
+                        continue; // a save indexed it meanwhile
+                    }
+                    added += 1;
+                } else {
+                    let still_stale = matches!(
+                        (now.get(&id), observed),
+                        (Some(Some(stored)), Some(seen)) if super::graph::mtime_differs(seen, *stored)
+                    );
+                    if !still_stale {
+                        continue; // a save re-indexed it meanwhile
+                    }
+                    if let Some(old) = stored_path.get(&id) {
+                        if let Err(e) = db.remove_note(old) {
+                            tracing::warn!(error = %e, path = %old, "search: periodic heal: failed to drop stale row");
+                        }
+                    }
+                    modified += 1;
+                }
+                batch.push((abs, content, observed));
+            }
+            if batch.is_empty() {
+                return (0, 0);
+            }
+            // Stamp the mtime each file had when READ (see bulk_upsert_at).
+            let stamped: Vec<(&str, &str, Option<f64>)> = batch
+                .iter()
+                .map(|(p, c, m)| (p.as_str(), c.as_str(), *m))
+                .collect();
+            match db.bulk_upsert_at(&stamped) {
+                Ok(()) => (added, modified),
+                Err(e) => {
+                    tracing::warn!(error = %e, "search: periodic heal: batch index failed");
+                    (0, 0)
+                }
+            }
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Update the FTS5 index for a single note after save.
@@ -1549,6 +1740,182 @@ mod tests {
             1,
             "exactly one row, not a duplicate"
         );
+    }
+
+    /// F3 (2026-12-13): the periodic search heal indexes a note the live path
+    /// missed and re-indexes one whose file is newer than its row. It purges
+    /// nothing, leaves another roost's index alone, and settles in one pass.
+    #[tokio::test]
+    async fn periodic_search_heal_adds_and_refreshes_but_never_purges() {
+        use crate::db::search_db::SearchDb;
+
+        let roost = TempDir::new().unwrap();
+        let root = roost.path().to_string_lossy().to_string();
+        let a = roost.path().join("a.md");
+        fs::write(&a, "alpha oldword").unwrap();
+        let a_abs = a.to_string_lossy().to_string();
+        let ghost_abs = roost.path().join("ghost.md").to_string_lossy().to_string();
+
+        let db_dir = TempDir::new().unwrap();
+        let db = SearchDb::init(db_dir.path()).unwrap();
+        db.upsert_note(&a_abs, "a", "alpha oldword").unwrap();
+        db.set_note_mtime_for_test(&a_abs, 0.0).unwrap();
+        db.upsert_note(&ghost_abs, "ghost", "ghostword").unwrap();
+        let state = SearchState::default();
+        state.install(db, root.clone(), 1).unwrap();
+
+        // Written by sync while the live index path missed both.
+        fs::write(&a, "alpha newword").unwrap();
+        fs::write(roost.path().join("b.md"), "bravoword").unwrap();
+
+        let backend = NativeFs::new(roost.path());
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&backend)
+            .await
+            .unwrap();
+        assert_eq!(
+            heal_search_additive(&state, "/some/other/roost", &backend, &pairs).await,
+            (0, 0),
+            "another roost's index is left alone"
+        );
+        assert_eq!(
+            heal_search_additive(&state, &root, &backend, &pairs).await,
+            (1, 1)
+        );
+        state
+            .with_bound(&root, |db| {
+                assert!(!db.search("bravoword").unwrap().is_empty(), "added");
+                assert!(!db.search("newword").unwrap().is_empty(), "refreshed");
+                assert!(db.search("oldword").unwrap().is_empty(), "no stale row");
+                assert!(
+                    !db.search("ghostword").unwrap().is_empty(),
+                    "never purges — that is the warm reconcile's job"
+                );
+                assert_eq!(db.note_count().unwrap(), 3);
+            })
+            .unwrap();
+        assert_eq!(
+            heal_search_additive(&state, &root, &backend, &pairs).await,
+            (0, 0),
+            "settled"
+        );
+    }
+
+    /// F3: a note written while the heal reads it is left for the next heal
+    /// (its old text would otherwise be stamped with the new mtime), which
+    /// then indexes the new text.
+    #[tokio::test]
+    async fn periodic_search_heal_skips_a_note_written_while_it_was_read() {
+        use crate::db::search_db::SearchDb;
+
+        let roost = TempDir::new().unwrap();
+        let root = roost.path().to_string_lossy().to_string();
+        fs::write(roost.path().join("late.md"), "oldword").unwrap();
+        let db_dir = TempDir::new().unwrap();
+        let state = SearchState::default();
+        state
+            .install(SearchDb::init(db_dir.path()).unwrap(), root.clone(), 1)
+            .unwrap();
+
+        let racing = crate::roostfs::test_support::WrittenDuringRead {
+            inner: NativeFs::new(roost.path()),
+            root: roost.path().to_path_buf(),
+            target: "late.md".into(),
+            next: "newword".into(),
+        };
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&racing)
+            .await
+            .unwrap();
+        assert_eq!(
+            heal_search_additive(&state, &root, &racing, &pairs).await,
+            (0, 0)
+        );
+        let plain = NativeFs::new(roost.path());
+        assert_eq!(
+            heal_search_additive(&state, &root, &plain, &pairs).await,
+            (1, 0)
+        );
+        state
+            .with_bound(&root, |db| {
+                assert!(!db.search("newword").unwrap().is_empty());
+                assert!(db.search("oldword").unwrap().is_empty());
+            })
+            .unwrap();
+    }
+
+    /// Security review follow-up (2026-12-13), the open-time twin of the heal
+    /// fix: a note sync writes while the warm reconcile reads it is indexed
+    /// (search must not lose it) but stamped OLDER than its file, so the next
+    /// heal sees it as modified and indexes the new text. Stamping the file's
+    /// mtime at write time marked the old text current for good.
+    #[tokio::test]
+    async fn warm_reconcile_stamps_a_note_written_while_it_was_read_as_stale() {
+        use crate::db::search_db::SearchDb;
+
+        let roost = TempDir::new().unwrap();
+        let root = roost.path().to_string_lossy().to_string();
+        fs::write(roost.path().join("late.md"), "oldword").unwrap();
+        let racing = crate::roostfs::test_support::WrittenDuringRead {
+            inner: NativeFs::new(roost.path()),
+            root: roost.path().to_path_buf(),
+            target: "late.md".into(),
+            next: "newword".into(),
+        };
+        let db_dir = TempDir::new().unwrap();
+        let db =
+            reconcile_search_against_disk(SearchDb::init(db_dir.path()).unwrap(), &racing, &root)
+                .await;
+        assert!(
+            !db.search("oldword").unwrap().is_empty(),
+            "indexed, not lost"
+        );
+
+        let state = SearchState::default();
+        state.install(db, root.clone(), 1).unwrap();
+        let plain = NativeFs::new(roost.path());
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&plain)
+            .await
+            .unwrap();
+        assert_eq!(
+            heal_search_additive(&state, &root, &plain, &pairs).await,
+            (0, 1),
+            "the next heal sees the stale row as modified"
+        );
+        state
+            .with_bound(&root, |db| {
+                assert!(!db.search("newword").unwrap().is_empty());
+                assert!(db.search("oldword").unwrap().is_empty());
+            })
+            .unwrap();
+    }
+
+    /// 2026-12-13: a newer text written with an OLDER mtime (an
+    /// mtime-preserving sync tool, a backup restore) is re-indexed too.
+    #[tokio::test]
+    async fn reconcile_reindexes_a_newer_text_with_an_older_mtime() {
+        use crate::db::search_db::SearchDb;
+
+        let roost = TempDir::new().unwrap();
+        let root = roost.path().to_string_lossy().to_string();
+        let note = roost.path().join("a.md");
+        fs::write(&note, "firstword").unwrap();
+        let abs = note.to_string_lossy().to_string();
+        let db_dir = TempDir::new().unwrap();
+        let db = SearchDb::init(db_dir.path()).unwrap();
+        db.upsert_note(&abs, "a", "firstword").unwrap();
+
+        fs::write(&note, "secondword").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .unwrap();
+
+        let backend = NativeFs::new(roost.path());
+        let db = reconcile_search_against_disk(db, &backend, &root).await;
+        assert!(!db.search("secondword").unwrap().is_empty());
+        assert!(db.search("firstword").unwrap().is_empty());
+        assert_eq!(db.note_count().unwrap(), 1);
     }
 
     /// An unchanged note (disk mtime within the epsilon of the stored mtime) is

@@ -69,6 +69,10 @@ pub enum LocalChange {
     /// on SAF), and read-by-path via `std::fs` would fail anyway.
     ModifiedWithContent { path: NotePath, content: String },
     /// A markdown file was deleted. Engine should tombstone the CRDT.
+    ///
+    /// `path` is the name exactly as the OS spelled it, NOT folded to the note
+    /// identity (see [`LocalChange::into_identity`]); every other variant carries
+    /// the canonical path.
     Removed { path: NotePath },
     /// A directory (or other non-markdown path) under the roost was removed.
     /// For a recursive folder delete the OS sometimes reports only this single
@@ -76,8 +80,27 @@ pub enum LocalChange {
     /// relies on (notably macOS FSEvents; also the case when `is_watchable`
     /// would have dropped the children). The engine resolves it against its
     /// docstore: every tracked note at, or nested under, `prefix` is
-    /// tombstoned. `prefix` is roost-relative, `/`-separated, no trailing slash.
+    /// tombstoned. `prefix` is roost-relative, `/`-separated, no trailing slash,
+    /// and (like `Removed::path`) the exact on-disk spelling.
     RemovedPrefix { prefix: NotePath },
+}
+
+impl LocalChange {
+    /// The same change with every name folded to the note identity (the
+    /// canonical path). The watcher reports a removal under the exact name the
+    /// OS used; whoever keys a lock, document, journal or tombstone by it calls
+    /// this first, because the stores refuse a non-canonical path.
+    pub(super) fn into_identity(self) -> LocalChange {
+        match self {
+            LocalChange::Removed { path } => LocalChange::Removed {
+                path: path.into_canonical(),
+            },
+            LocalChange::RemovedPrefix { prefix } => LocalChange::RemovedPrefix {
+                prefix: prefix.into_canonical(),
+            },
+            other => other,
+        }
+    }
 }
 
 /// Debounce window for filesystem events. 250 ms is long enough to coalesce
@@ -481,12 +504,18 @@ fn removed_rel(roost: &Path, path: &Path) -> Option<String> {
     Some(s)
 }
 
+/// A removal carries the name EXACTLY as the OS reported it (audit GB-2): a
+/// removed file has no `abs` left to ask, and the index watcher keys its graph /
+/// search purge and the UI's tab and tree lookups by the on-disk name. The note
+/// IDENTITY is the canonical form; the sync engine folds it where it consumes
+/// the event (`engine.rs`, the watcher loop — [`LocalChange::into_identity`]).
 fn make_removed(roost: &Path, path: &Path) -> Option<LocalChange> {
     Some(LocalChange::Removed {
         path: NotePath(removed_rel(roost, path)?),
     })
 }
 
+/// See [`make_removed`]: the exact name, folded by the engine.
 pub(super) fn make_removed_prefix(roost: &Path, path: &Path) -> Option<LocalChange> {
     Some(LocalChange::RemovedPrefix {
         prefix: NotePath(removed_rel(roost, path)?),
@@ -925,5 +954,114 @@ mod tests {
             }
         }
         assert!(saw_real, "watcher never observed the real.md write");
+    }
+
+    /// F3: a watcher event for the DECOMPOSED spelling of a name maps to the
+    /// canonical note key (the one lock, journal and document key), while the
+    /// event still carries the exact path the file has. Runs on any filesystem:
+    /// the file is created under the decomposed spelling, whatever the volume
+    /// then makes of it.
+    #[test]
+    fn f3_watcher_event_for_the_decomposed_spelling_maps_to_the_canonical_key() {
+        let root = tempdir().unwrap();
+        let roost = root.path().canonicalize().unwrap();
+        let nfd = roost.join("cafe\u{301}.md");
+        std::fs::write(&nfd, "x").unwrap();
+        let created = notify::EventKind::Create(notify::event::CreateKind::File);
+        match classify(&roost, &nfd, &created) {
+            Some(LocalChange::Modified { path, abs }) => {
+                assert_eq!(path, NotePath("caf\u{e9}.md".into()));
+                assert!(path.is_canonical());
+                assert_eq!(abs, nfd, "the event keeps the exact path");
+            }
+            other => panic!("expected a Modified for the canonical key, got {other:?}"),
+        }
+
+        // A removal under either spelling is the same note too, once the engine
+        // folds it (`into_identity`). The event itself keeps the exact name the
+        // OS used (audit GB-2: the index watcher needs it; see
+        // `gb_a_removal_keeps_the_exact_name_the_os_used`).
+        let removed = notify::EventKind::Remove(notify::event::RemoveKind::File);
+        for spelling in ["cafe\u{301}.md", "caf\u{e9}.md"] {
+            match classify(&roost, &roost.join(spelling), &removed).map(LocalChange::into_identity)
+            {
+                Some(LocalChange::Removed { path }) => {
+                    assert_eq!(path, NotePath("caf\u{e9}.md".into()));
+                }
+                other => panic!("expected a Removed for the canonical key, got {other:?}"),
+            }
+        }
+        // ...and so is the removal of a FOLDER spelled the other way.
+        match make_removed_prefix(&roost, &roost.join("cafe\u{301}"))
+            .map(LocalChange::into_identity)
+        {
+            Some(LocalChange::RemovedPrefix { prefix }) => {
+                assert_eq!(prefix, NotePath("caf\u{e9}".into()));
+            }
+            other => panic!("expected a RemovedPrefix for the canonical folder, got {other:?}"),
+        }
+    }
+
+    /// GB-2: a removal carries the name EXACTLY as the OS reported it, in every
+    /// shape that makes one (a `Remove` of a file or a folder, a `Modify` of a
+    /// path that is already gone), because the index watcher purges the graph
+    /// and the search index by the on-disk name. A removal of the canonical
+    /// spelling is unchanged. `into_identity` is what folds, and it touches
+    /// nothing but removals.
+    #[test]
+    fn gb_a_removal_keeps_the_exact_name_the_os_used() {
+        let root = tempdir().unwrap();
+        let roost = root.path().canonicalize().unwrap();
+        let nfd_file = "cafe\u{301}.md";
+        let nfd_dir = "cafe\u{301}";
+        let remove_file = notify::EventKind::Remove(notify::event::RemoveKind::File);
+        let remove_any = notify::EventKind::Remove(notify::event::RemoveKind::Any);
+        let modify = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+
+        for kind in [&remove_file, &modify] {
+            match classify(&roost, &roost.join(nfd_file), kind) {
+                Some(LocalChange::Removed { path }) => assert_eq!(path.0, nfd_file),
+                other => panic!("expected the exact-name Removed, got {other:?}"),
+            }
+        }
+        match classify(&roost, &roost.join("sub").join(nfd_file), &remove_file) {
+            Some(LocalChange::Removed { path }) => {
+                assert_eq!(path.0, format!("sub/{nfd_file}"));
+            }
+            other => panic!("expected the exact-name Removed, got {other:?}"),
+        }
+        match classify(&roost, &roost.join(nfd_dir), &remove_any) {
+            Some(LocalChange::RemovedPrefix { prefix }) => assert_eq!(prefix.0, nfd_dir),
+            other => panic!("expected the exact-name RemovedPrefix, got {other:?}"),
+        }
+        match make_removed_prefix(&roost, &roost.join(nfd_dir).join("inner")) {
+            Some(LocalChange::RemovedPrefix { prefix }) => {
+                assert_eq!(prefix.0, format!("{nfd_dir}/inner"));
+            }
+            other => panic!("expected the exact-name RemovedPrefix, got {other:?}"),
+        }
+        // The canonical spelling is reported as it is.
+        match classify(&roost, &roost.join("caf\u{e9}.md"), &remove_file) {
+            Some(LocalChange::Removed { path }) => assert_eq!(path.0, "caf\u{e9}.md"),
+            other => panic!("expected Removed, got {other:?}"),
+        }
+
+        // Folding: removals only, and it is idempotent.
+        let folded = classify(&roost, &roost.join(nfd_file), &remove_file)
+            .unwrap()
+            .into_identity();
+        assert!(matches!(&folded, LocalChange::Removed { path } if path.is_canonical()));
+        assert!(matches!(
+            folded.clone().into_identity(),
+            LocalChange::Removed { path } if path.0 == "caf\u{e9}.md"
+        ));
+        let modified = LocalChange::Modified {
+            path: NotePath("caf\u{e9}.md".into()),
+            abs: roost.join(nfd_file),
+        };
+        assert!(
+            matches!(modified.into_identity(), LocalChange::Modified { abs, .. } if abs == roost.join(nfd_file)),
+            "a modification keeps its exact absolute path"
+        );
     }
 }

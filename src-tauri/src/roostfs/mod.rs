@@ -20,6 +20,7 @@ use thiserror::Error;
 pub(crate) mod atomic;
 pub mod native;
 pub(crate) mod observe;
+pub(crate) mod swap;
 pub mod trash;
 pub mod validated;
 pub mod walk;
@@ -31,6 +32,25 @@ pub mod lock;
 
 #[cfg(target_os = "android")]
 pub mod saf;
+
+/// What [`RoostFs::write_atomic_if_unchanged`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasWrite {
+    /// Written. The file held what the caller expected until the write.
+    Written,
+    /// Nothing written: the file no longer holds what the caller expected.
+    Refused,
+    /// Written, but another program wrote the file in the instant before the
+    /// replace; `bytes` is what was replaced. Undoing the write isn't safe, so
+    /// those bytes are kept as the note's conflict copy: `kept_as` names it
+    /// when the backend already moved the replaced file there; `None` = the
+    /// caller must write the copy itself. Only backends that swap atomically
+    /// can see this (S8, `roostfs/swap.rs`).
+    ReplacedOther {
+        bytes: Vec<u8>,
+        kept_as: Option<String>,
+    },
+}
 
 /// A single roost entry, as returned by [`RoostFs::list`].
 ///
@@ -64,6 +84,11 @@ pub enum RoostError {
     InvalidName(String),
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    /// Two or more entries are the same name written in different Unicode
+    /// forms (F3): a note path cannot be mapped to ONE of them. The message is
+    /// the user-facing sentence naming them. Never guessed, never overwritten.
+    #[error("{0}")]
+    NameCollision(String),
     #[error("{0}")]
     Io(String),
 }
@@ -117,6 +142,42 @@ pub trait RoostFs: Send + Sync {
     /// Write is atomic: failure leaves any existing file intact.
     async fn write_atomic(&self, rel: &str, bytes: &[u8]) -> Result<(), RoostError>;
 
+    /// [`Self::write_atomic`], but only if the file still holds `expected`
+    /// (`None` = still absent). `Ok(false)`: it changed (another program
+    /// wrote it), nothing was written — re-read and decide again. Sync uses
+    /// this so it never overwrites an edit made between its read and its
+    /// write (sync simulation, 2026-12-12). The default checks just before
+    /// writing; a backend that can re-check right before its final rename
+    /// overrides it to shrink the window further.
+    async fn write_atomic_if_unchanged(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<CasWrite, RoostError> {
+        // When expecting absence (create-only), route directly to `create`
+        // (exclusive create — `SafPlugin.kt` checks `createNew` + pre-create
+        // snapshot + post-create settle) instead of read-then-overwrite, so a
+        // file created concurrently by another app is never silently replaced.
+        if expected.is_none() {
+            return match self.create(rel, bytes).await {
+                Ok(()) => Ok(CasWrite::Written),
+                Err(RoostError::AlreadyExists(_)) => Ok(CasWrite::Refused),
+                Err(e) => Err(e),
+            };
+        }
+        let current = match self.read(rel).await {
+            Ok(current) => Some(current),
+            Err(RoostError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        if current.as_deref() != expected {
+            return Ok(CasWrite::Refused);
+        }
+        self.write_atomic(rel, bytes).await?;
+        Ok(CasWrite::Written)
+    }
+
     /// Create a new file with initial contents. Fails if it already exists.
     async fn create(&self, rel: &str, initial: &[u8]) -> Result<(), RoostError>;
 
@@ -151,6 +212,17 @@ pub trait RoostFs: Send + Sync {
     async fn rmdir(&self, rel_dir: &str) -> Result<(), RoostError>;
 
     async fn exists(&self, rel: &str) -> Result<bool, RoostError>;
+
+    /// Is [`exists`](Self::exists) a plain metadata lookup, as cheap for a miss
+    /// as for a hit and independent of how many entries the folder holds? Sync
+    /// (`sync/engine/note_name.rs`) uses it to decide whether a handful of
+    /// exact-name probes beats listing a whole folder. `false` (the default) is
+    /// always safe: it only means "list instead". The Android SAF backend must
+    /// stay `false`: its `exists` answers a miss only after a verified listing
+    /// of the parent, so probing would cost MORE listings, not fewer.
+    fn exists_is_cheap(&self) -> bool {
+        false
+    }
 
     /// Human-readable identifier — for UI, logs, and settings display only.
     /// Not a path consumers may join onto.
@@ -616,6 +688,98 @@ mod list_recursive_refusal_tests {
         let got = paths(&out);
         assert_eq!(got, vec!["Notes", "Notes/b.md", "a.md"], "{got:?}");
     }
+
+    /// Task 5 (Android SAF concurrent-write hardening): the default
+    /// `write_atomic_if_unchanged` (used by `SafFs`) must route `expected = None`
+    /// straight to `create` (`createNew = true`) instead of `read` + `write_atomic`,
+    /// so a file created concurrently by another app is refused (`CasWrite::Refused`)
+    /// rather than silently overwritten.
+    #[tokio::test]
+    async fn default_write_atomic_if_unchanged_uses_exclusive_create_when_absent() {
+        struct SafLikeFs {
+            files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+            writes: std::sync::atomic::AtomicUsize,
+            creates: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl RoostFs for SafLikeFs {
+            async fn list(&self, _: &str) -> Result<Vec<Entry>, RoostError> {
+                Ok(vec![])
+            }
+            async fn read(&self, rel: &str) -> Result<Vec<u8>, RoostError> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(rel)
+                    .cloned()
+                    .ok_or_else(|| RoostError::NotFound(rel.into()))
+            }
+            async fn write_atomic(&self, rel: &str, bytes: &[u8]) -> Result<(), RoostError> {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(rel.into(), bytes.to_vec());
+                Ok(())
+            }
+            async fn create(&self, rel: &str, initial: &[u8]) -> Result<(), RoostError> {
+                self.creates
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut map = self.files.lock().unwrap();
+                if map.contains_key(rel) {
+                    return Err(RoostError::AlreadyExists(rel.into()));
+                }
+                map.insert(rel.into(), initial.to_vec());
+                Ok(())
+            }
+            async fn trash(&self, _: &str) -> Result<(), RoostError> {
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), RoostError> {
+                Ok(())
+            }
+            async fn mkdir(&self, _: &str) -> Result<(), RoostError> {
+                Ok(())
+            }
+            async fn rmdir(&self, _: &str) -> Result<(), RoostError> {
+                Ok(())
+            }
+            async fn exists(&self, rel: &str) -> Result<bool, RoostError> {
+                Ok(self.files.lock().unwrap().contains_key(rel))
+            }
+            fn display_root(&self) -> &str {
+                "saf-mock"
+            }
+            fn root_id(&self) -> String {
+                "saf-mock".into()
+            }
+        }
+
+        let fs = SafLikeFs {
+            files: std::sync::Mutex::new(HashMap::new()),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+            creates: std::sync::atomic::AtomicUsize::new(0),
+        };
+        // Absent -> routes to `create` (0 `write_atomic` calls).
+        let r = fs
+            .write_atomic_if_unchanged("new.md", b"first", None)
+            .await
+            .unwrap();
+        assert!(matches!(r, CasWrite::Written));
+        assert_eq!(fs.creates.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fs.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Already exists -> `create` returns AlreadyExists -> `CasWrite::Refused`
+        // and the existing file is untouched!
+        let r2 = fs
+            .write_atomic_if_unchanged("new.md", b"overwrite", None)
+            .await
+            .unwrap();
+        assert!(matches!(r2, CasWrite::Refused));
+        assert_eq!(fs.read("new.md").await.unwrap(), b"first");
+        assert_eq!(fs.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(test)]
@@ -858,6 +1022,12 @@ pub(crate) mod test_support {
         /// failure used to look like). Shared-state knobs, so a test can flip
         /// them after the engine has taken its `Arc`.
         pub exists_lie_missing_once: Mutex<HashSet<String>>,
+        /// `exists(path)` ignores ASCII case, like NTFS and default APFS: a
+        /// file at `note.md` answers `true` for `Note.md`.
+        pub case_insensitive_exists: bool,
+        /// `list(path)` of a FILE answers `NotFound` instead of `NotDir` (how
+        /// Android SAF words some provider errors).
+        pub list_of_a_file_is_not_found: bool,
         /// The `expected` list the last `trash_expecting` call received.
         pub trash_expected_seen: Mutex<Option<Vec<String>>>,
         raw_calls: AtomicUsize,
@@ -876,6 +1046,8 @@ pub(crate) mod test_support {
                 omit_all_raw: false,
                 exists_err_once: Mutex::new(HashSet::new()),
                 exists_lie_missing_once: Mutex::new(HashSet::new()),
+                case_insensitive_exists: false,
+                list_of_a_file_is_not_found: false,
                 trash_expected_seen: Mutex::new(None),
                 raw_calls: AtomicUsize::new(0),
             }
@@ -926,7 +1098,14 @@ pub(crate) mod test_support {
                     "{INCOMPLETE_LISTING_PREFIX}: injected ('{rel_dir}')"
                 )));
             }
-            self.inner.list(rel_dir).await
+            match self.inner.list(rel_dir).await {
+                Err(RoostError::NotDir(why))
+                    if self.list_of_a_file_is_not_found && self.root.join(rel_dir).is_file() =>
+                {
+                    Err(RoostError::NotFound(why))
+                }
+                other => other,
+            }
         }
         async fn read(&self, rel: &str) -> Result<Vec<u8>, RoostError> {
             self.inner.read(rel).await
@@ -963,7 +1142,16 @@ pub(crate) mod test_support {
             if self.exists_lie_missing_once.lock().unwrap().remove(&key) {
                 return Ok(false);
             }
-            self.inner.exists(rel).await
+            let found = self.inner.exists(rel).await?;
+            if !found && self.case_insensitive_exists {
+                let (dir, name) = key.rsplit_once('/').unwrap_or(("", key.as_str()));
+                if let Ok(entries) = std::fs::read_dir(self.root.join(dir)) {
+                    return Ok(entries
+                        .flatten()
+                        .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)));
+                }
+            }
+            Ok(found)
         }
         fn display_root(&self) -> &str {
             self.inner.display_root()
@@ -1021,6 +1209,70 @@ pub(crate) mod test_support {
             } else {
                 std::fs::remove_file(&p)
             };
+        }
+    }
+
+    /// A native roost where reading `target` returns the file's text and then
+    /// — before the read returns — another program replaces it with `next`
+    /// and an mtime five minutes later: the "file written while we read it"
+    /// race the index heals must not stamp as current (F3, 2026-12-13).
+    pub(crate) struct WrittenDuringRead {
+        pub inner: NativeFs,
+        pub root: std::path::PathBuf,
+        pub target: String,
+        pub next: String,
+    }
+
+    #[async_trait]
+    impl RoostFs for WrittenDuringRead {
+        async fn list(&self, rel_dir: &str) -> Result<Vec<Entry>, RoostError> {
+            self.inner.list(rel_dir).await
+        }
+        async fn list_recursive(&self, rel_dir: &str) -> Result<Vec<Entry>, RoostError> {
+            self.inner.list_recursive(rel_dir).await
+        }
+        async fn read(&self, rel: &str) -> Result<Vec<u8>, RoostError> {
+            let bytes = self.inner.read(rel).await?;
+            if rel == self.target {
+                let abs = self.root.join(rel);
+                std::fs::write(&abs, &self.next).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&abs)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(300),
+                    )
+                    .unwrap();
+            }
+            Ok(bytes)
+        }
+        async fn write_atomic(&self, rel: &str, bytes: &[u8]) -> Result<(), RoostError> {
+            self.inner.write_atomic(rel, bytes).await
+        }
+        async fn create(&self, rel: &str, initial: &[u8]) -> Result<(), RoostError> {
+            self.inner.create(rel, initial).await
+        }
+        async fn trash(&self, rel: &str) -> Result<(), RoostError> {
+            self.inner.trash(rel).await
+        }
+        async fn rename(&self, from_rel: &str, to_rel: &str) -> Result<(), RoostError> {
+            self.inner.rename(from_rel, to_rel).await
+        }
+        async fn mkdir(&self, rel_dir: &str) -> Result<(), RoostError> {
+            self.inner.mkdir(rel_dir).await
+        }
+        async fn rmdir(&self, rel_dir: &str) -> Result<(), RoostError> {
+            self.inner.rmdir(rel_dir).await
+        }
+        async fn exists(&self, rel: &str) -> Result<bool, RoostError> {
+            self.inner.exists(rel).await
+        }
+        fn display_root(&self) -> &str {
+            self.inner.display_root()
+        }
+        fn root_id(&self) -> String {
+            self.inner.root_id()
         }
     }
 }

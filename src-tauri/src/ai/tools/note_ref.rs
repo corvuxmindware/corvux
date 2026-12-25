@@ -431,7 +431,7 @@ fn strip_wiki_markers(s: &str) -> &str {
 /// the user-facing display form: roost-relative, forward slashes, no `.md`
 /// extension. Used by [`sanitize_for_llm`] to rewrite tool results before
 /// they re-enter the LLM context so the agent never quotes
-/// `W:\Xidean-test-roost\Brain-Dump\Foo.md` back to the user — it sees
+/// `W:\Roost\Brain-Dump\Foo.md` back to the user — it sees
 /// `Brain-Dump/Foo` instead and naturally refers to it that way.
 ///
 /// Case-insensitive on the roost prefix so Windows drive-letter casing
@@ -716,12 +716,11 @@ mod path_scrub_tests {
 
     #[test]
     fn strips_absolute_roost_prefix_from_error_text() {
-        let roost = r"W:\Project_Technoo\Roost";
-        let msg =
-            r"note not found: 'W:\Project_Technoo\Roost\Brain-Dump\Foo.md'. Use roost_search.";
+        let roost = r"W:\Projects\Roost";
+        let msg = r"note not found: 'W:\Projects\Roost\Brain-Dump\Foo.md'. Use roost_search.";
         let out = scrub_roost_paths(msg, Some(roost));
         assert!(
-            !out.to_lowercase().contains("project_technoo/roost"),
+            !out.to_lowercase().contains("projects/roost"),
             "absolute prefix must be gone: {out}"
         );
         assert!(

@@ -95,9 +95,8 @@ impl SearchDb {
         } else {
             tracing::warn!(
                 "search: FTS5 not available — falling back to LIKE search. \
-                 Bundled SQLite was compiled without FTS5; set SQLITE_ENABLE_FTS5=1 \
-                 in src-tauri/.cargo/config.toml and `cargo clean -p sqlite3-src` \
-                 to rebuild with FTS5."
+                 Bundled SQLite was compiled without FTS5: the build did not read \
+                 .cargo/config.toml."
             );
             // Fallback: regular table with content for LIKE search
             conn.execute(
@@ -110,7 +109,35 @@ impl SearchDb {
             .map_err(|e| format!("Failed to create fallback table: {e}"))?;
         }
 
-        Ok(Self { conn, has_fts5 })
+        let db = Self { conn, has_fts5 };
+        if has_fts5 {
+            db.drop_like_only_index()?;
+        }
+        Ok(db)
+    }
+
+    /// Remove the table an earlier build without FTS5 searched (Android and
+    /// possibly iPhone, up to 0.2.11). Nothing reads it once FTS5 is there, and
+    /// it holds the full text of every note. The completion marker described
+    /// THAT table, so it is cleared first: a crash in between repeats this.
+    fn drop_like_only_index(&self) -> Result<(), String> {
+        let exists = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_content'",
+                )
+                .map_err(|e| format!("fallback table check: {e}"))?;
+            matches!(stmt.next(), Ok(State::Row))
+        };
+        if !exists {
+            return Ok(());
+        }
+        tracing::info!("search: replacing the index of a build without FTS5");
+        self.clear_index_complete()?;
+        self.conn
+            .execute("DROP TABLE notes_content;")
+            .map_err(|e| format!("fallback table drop: {e}"))
     }
 
     /// Read a `meta` value by key, or `None` if absent/unreadable.
@@ -166,16 +193,36 @@ impl SearchDb {
     /// completion marker) or a crash rolls back to empty and the next launch
     /// re-indexes. `files` is `(abs_path, content)`; the title is derived here.
     pub fn bulk_upsert(&self, files: &[(String, String)]) -> Result<(), String> {
+        let stamped: Vec<(&str, &str, Option<f64>)> = files
+            .iter()
+            .map(|(p, c)| {
+                (
+                    p.as_str(),
+                    c.as_str(),
+                    crate::db::queries::file_mtime_secs(p),
+                )
+            })
+            .collect();
+        self.bulk_upsert_at(&stamped)
+    }
+
+    /// [`Self::bulk_upsert`] stamping a caller-observed mtime per note instead
+    /// of re-reading each file's mtime now: `(abs_path, content, mtime when
+    /// the content was read)`. For a caller that read outside the lock (the
+    /// periodic heal): a write landing between that read and this stamp
+    /// leaves the row stamped OLDER than the file, so the next heal re-indexes
+    /// it, instead of the old text being stamped with the new write's mtime.
+    pub fn bulk_upsert_at(&self, files: &[(&str, &str, Option<f64>)]) -> Result<(), String> {
         self.conn
             .execute("BEGIN")
             .map_err(|e| format!("bulk begin: {e}"))?;
-        for (path, content) in files {
+        for &(path, content, mtime) in files {
             let title = Path::new(path)
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            if let Err(e) = self.upsert_note(path, &title, content) {
+            if let Err(e) = self.upsert_note_at(path, &title, content, mtime) {
                 let _ = self.conn.execute("ROLLBACK");
                 return Err(e);
             }
@@ -212,20 +259,38 @@ impl SearchDb {
     /// while the app was closed. Mirrors what the graph does in
     /// `index_note_pass1` (`updated_at = file_mtime_secs`).
     pub fn upsert_note(&self, path: &str, title: &str, content: &str) -> Result<(), String> {
+        self.upsert_note_at(
+            path,
+            title,
+            content,
+            crate::db::queries::file_mtime_secs(path),
+        )
+    }
+
+    /// [`Self::upsert_note`] with the mtime to stamp supplied by the caller
+    /// (see `commands::graph::stamp_for_indexed_text`).
+    pub fn upsert_note_at(
+        &self,
+        path: &str,
+        title: &str,
+        content: &str,
+        mtime: Option<f64>,
+    ) -> Result<(), String> {
         if self.has_fts5 {
             self.upsert_fts5(path, title, content)?;
         } else {
             self.upsert_plain(path, title, content)?;
         }
-        self.record_mtime(path)
+        self.record_mtime(path, mtime)
     }
 
-    /// Stamp `path`'s current filesystem mtime into `note_meta`. No-op (not an
-    /// error) when the path can't be stat'ed — SAF `content://` roosts return
-    /// `None`, exactly like the graph's mtime probe, so modify-while-closed
-    /// detection is simply skipped there rather than storing a bogus value.
-    fn record_mtime(&self, path: &str) -> Result<(), String> {
-        let Some(mtime) = crate::db::queries::file_mtime_secs(path) else {
+    /// Stamp `mtime` (the file's mtime when its content was read) into
+    /// `note_meta`. No-op (not an error) when there is none — SAF `content://`
+    /// roosts can't be stat'ed, exactly like the graph's mtime probe, so
+    /// modify-while-closed detection is simply skipped there rather than
+    /// storing a bogus value.
+    fn record_mtime(&self, path: &str, mtime: Option<f64>) -> Result<(), String> {
+        let Some(mtime) = mtime else {
             return Ok(());
         };
         let mut stmt = self
@@ -564,17 +629,67 @@ impl SearchDb {
         self.conn
             .execute("PRAGMA optimize;")
             .map_err(|e| format!("PRAGMA optimize failed: {e}"))?;
-        self.conn
-            .execute("VACUUM;")
-            .map_err(|e| format!("VACUUM failed: {e}"))?;
-        Ok(())
+        self.vacuum()
+    }
+
+    /// `VACUUM` through SQLite's temporary folder, or in memory if there is no
+    /// usable one. Android has none of the folders SQLite tries, so the first
+    /// attempt fails there as soon as the copy outgrows SQLite's cache.
+    fn vacuum(&self) -> Result<(), String> {
+        let Err(first) = self.conn.execute("VACUUM;") else {
+            return Ok(());
+        };
+        if !no_temp_folder(first.code) {
+            return Err(format!("VACUUM failed: {first}"));
+        }
+        self.vacuum_in_memory(MAX_IN_MEMORY_VACUUM_BYTES)
+            .map_err(|e| format!("VACUUM failed: {first}; in memory: {e}"))
+    }
+
+    /// The copy is as large as the live data, so an index above `max_bytes` is
+    /// left uncompacted rather than risk a phone's memory.
+    fn vacuum_in_memory(&self, max_bytes: i64) -> Result<(), String> {
+        let live_pages = self.pragma_i64("page_count")? - self.pragma_i64("freelist_count")?;
+        let live_bytes = live_pages.saturating_mul(self.pragma_i64("page_size")?);
+        if live_bytes > max_bytes {
+            return Err(format!("{live_bytes} bytes is over the limit"));
+        }
+        let retried = self
+            .conn
+            .execute("PRAGMA temp_store=MEMORY; VACUUM;")
+            .map_err(|e| e.to_string());
+        let restored = self
+            .conn
+            .execute("PRAGMA temp_store=DEFAULT;")
+            .map_err(|e| format!("PRAGMA temp_store failed: {e}"));
+        retried.and(restored)
+    }
+
+    fn pragma_i64(&self, name: &str) -> Result<i64, String> {
+        let read = || {
+            let mut stmt = self.conn.prepare(format!("PRAGMA {name};"))?;
+            stmt.next()?;
+            stmt.read::<i64, _>(0)
+        };
+        read().map_err(|e: sqlite::Error| format!("PRAGMA {name} failed: {e}"))
+    }
+
+    /// Run maintenance if it is due; returns whether it ran. The attempt is
+    /// stamped first, so one that fails, or that Android ends for using too
+    /// much memory, also waits a day instead of repeating at every launch.
+    pub fn run_maintenance_if_due(&self, now_unix: i64) -> Result<bool, String> {
+        if !self.maintenance_due(now_unix) {
+            return Ok(false);
+        }
+        self.mark_maintenance_attempted(now_unix)?;
+        self.run_maintenance().map(|()| true)
     }
 
     /// DB-5: has it been at least `MAINTENANCE_INTERVAL_SECS` since the last
-    /// `run_maintenance`? A missing marker (fresh DB) → due. Persisted in the
+    /// attempt? A missing marker (fresh DB) → due. Persisted in the
     /// `meta` table so the cadence survives restarts and multiple roost opens
     /// in one session don't each trigger a VACUUM.
-    pub fn maintenance_due(&self, now_unix: i64) -> bool {
+    fn maintenance_due(&self, now_unix: i64) -> bool {
         match self
             .get_meta("last_maintenance")
             .and_then(|s| s.parse::<i64>().ok())
@@ -585,7 +700,7 @@ impl SearchDb {
     }
 
     /// DB-5: stamp the last-maintenance time (unix seconds).
-    pub fn mark_maintenance_done(&self, now_unix: i64) -> Result<(), String> {
+    fn mark_maintenance_attempted(&self, now_unix: i64) -> Result<(), String> {
         self.set_meta("last_maintenance", &now_unix.to_string())
     }
 }
@@ -593,6 +708,15 @@ impl SearchDb {
 /// DB-5: run opportunistic maintenance at most this often (24h). Keeps the
 /// VACUUM off the common path when a user opens/switches roosts repeatedly.
 pub const MAINTENANCE_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// Largest index compacted in memory when there is no temporary folder.
+const MAX_IN_MEMORY_VACUUM_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Can this SQLite result code mean "no usable temporary folder"? 10 (I/O
+/// error) when none is found, 14 (can't open) when the chosen one is gone.
+fn no_temp_folder(code: Option<isize>) -> bool {
+    matches!(code, Some(10 | 14))
+}
 
 /// SRX-7: turn a raw user query into a safe FTS5 MATCH expression.
 ///
@@ -731,7 +855,7 @@ mod tests {
     //! on disk.
     //!
     //! These tests assume the bundled SQLite was built with FTS5 (set via
-    //! `SQLITE_ENABLE_FTS5=1` in `src-tauri/.cargo/config.toml`). On a build
+    //! `SQLITE_ENABLE_FTS5=1` in `.cargo/config.toml`). On a build
     //! without FTS5 the LIKE fallback path is exercised by the
     //! `*_falls_back_when_fts5_disabled`-style tests we don't have yet
     //! — out of scope for this migration.
@@ -773,6 +897,48 @@ mod tests {
         let db = fresh_db();
         assert!(db.has_fts5, "expected FTS5 in the bundled SQLite build");
         assert_eq!(db.note_count().unwrap(), 0);
+    }
+
+    /// Android up to 0.2.11 was built without FTS5 and kept a plain copy of
+    /// every note in `notes_content`. The first build with FTS5 must index the
+    /// roost again and must not leave that copy behind, unused and out of date.
+    #[test]
+    fn first_open_with_fts5_replaces_the_like_only_index() {
+        let dir = tempdir().unwrap();
+        {
+            let old = sqlite::open(dir.path().join("search.db")).unwrap();
+            old.execute(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('index_complete', '1');
+                 CREATE TABLE notes_content (
+                    path TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL
+                 );
+                 INSERT INTO notes_content VALUES ('a.md', 'a', 'old copy');",
+            )
+            .unwrap();
+        }
+        let db = SearchDb::init(dir.path()).unwrap();
+        assert!(db.has_fts5);
+        assert_eq!(db.note_count().unwrap(), 0);
+        assert!(
+            !db.index_complete(),
+            "the old index said it was complete; this one is still empty"
+        );
+        let mut left = db
+            .conn
+            .prepare("SELECT COUNT(*) FROM sqlite_master WHERE name = 'notes_content'")
+            .unwrap();
+        left.next().unwrap();
+        assert_eq!(left.read::<i64, _>(0).unwrap(), 0);
+        drop(left);
+
+        // A later open must not mistake the finished index for an old one.
+        db.upsert_note("a.md", "a", "new text").unwrap();
+        db.set_index_complete().unwrap();
+        drop(db);
+        let again = SearchDb::init(dir.path()).unwrap();
+        assert!(again.index_complete());
+        assert_eq!(again.note_count().unwrap(), 1);
     }
 
     #[test]
@@ -921,6 +1087,34 @@ mod tests {
     }
 
     #[test]
+    fn bulk_upsert_at_stamps_the_mtime_seen_at_read_time() {
+        // F3 (heal): the row is stamped with the mtime the caller observed
+        // when it read the text, not the file's mtime now — a write landing
+        // after the read must leave the row older than the file so the next
+        // heal re-indexes it. `None` (SAF: no stat) stamps nothing.
+        let db = fresh_db();
+        let dir = tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        std::fs::write(&note, "new text").unwrap();
+        let abs = note.to_string_lossy().to_string();
+        let now_on_disk = crate::db::queries::file_mtime_secs(&abs).unwrap();
+
+        db.bulk_upsert_at(&[
+            (abs.as_str(), "old text", Some(1_000_000.0)),
+            ("saf/unstatable.md", "body", None),
+        ])
+        .unwrap();
+
+        let mtimes: std::collections::HashMap<String, f64> =
+            db.all_note_mtimes().unwrap().into_iter().collect();
+        let stamped = mtimes.get(&abs).copied().expect("row stamped");
+        assert!((stamped - 1_000_000.0).abs() < 0.5, "got {stamped}");
+        assert!(stamped < now_on_disk);
+        assert!(!mtimes.contains_key("saf/unstatable.md"));
+        assert_eq!(db.note_count().unwrap(), 2);
+    }
+
+    #[test]
     fn init_self_heals_a_corrupt_db() {
         // SRX-2: a non-SQLite (corrupt) search.db is deleted and rebuilt rather
         // than surfacing a hard error — it's a pure derived cache, safe to nuke.
@@ -1005,12 +1199,47 @@ mod tests {
         db.run_maintenance().expect("second maintenance pass ok");
     }
 
+    /// The retry itself is proven in
+    /// `tests/search_compaction_without_temp_folder.rs`.
+    #[test]
+    fn in_memory_compaction_is_bounded_and_leaves_no_setting_behind() {
+        let db = fresh_db();
+        populate(&db);
+        assert!(db.vacuum_in_memory(0).is_err(), "over the limit");
+        db.vacuum_in_memory(MAX_IN_MEMORY_VACUUM_BYTES)
+            .expect("within the limit");
+        assert_eq!(db.pragma_i64("temp_store").unwrap(), 0, "back to default");
+        assert_eq!(db.note_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn only_a_missing_temp_folder_is_retried_in_memory() {
+        assert!(no_temp_folder(Some(10)), "Android: no folder found");
+        assert!(no_temp_folder(Some(14)), "the folder can't be opened");
+        // 1 = SQL error, 7 = out of memory, 13 = disk full.
+        for code in [None, Some(1), Some(7), Some(13)] {
+            assert!(!no_temp_folder(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_maintenance_run_also_waits_a_day() {
+        let db = fresh_db();
+        // VACUUM refuses to run inside a transaction.
+        db.conn.execute("BEGIN;").unwrap();
+        assert!(db.run_maintenance_if_due(1_000_000).is_err());
+        db.conn.execute("COMMIT;").unwrap();
+        assert_eq!(db.run_maintenance_if_due(1_000_001), Ok(false));
+        let next_day = 1_000_000 + MAINTENANCE_INTERVAL_SECS;
+        assert_eq!(db.run_maintenance_if_due(next_day), Ok(true));
+    }
+
     #[test]
     fn maintenance_due_respects_the_interval_marker() {
         let db = fresh_db();
         // Fresh DB has never run maintenance → always due.
         assert!(db.maintenance_due(1_000_000));
-        db.mark_maintenance_done(1_000_000).unwrap();
+        db.mark_maintenance_attempted(1_000_000).unwrap();
         // Immediately after, not due.
         assert!(!db.maintenance_due(1_000_000));
         assert!(!db.maintenance_due(1_000_000 + MAINTENANCE_INTERVAL_SECS - 1));

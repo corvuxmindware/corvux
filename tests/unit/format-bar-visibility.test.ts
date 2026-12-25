@@ -12,6 +12,7 @@ const parked = {
   readOnly: false,
   keyboardUp: false,
   chromeHidden: false,
+  noteCovered: false,
 };
 
 describe("shouldShowFormatBar", () => {
@@ -48,6 +49,15 @@ describe("shouldShowFormatBar", () => {
     expect(
       shouldShowFormatBar({ ...parked, keyboardUp: true, chromeHidden: true }),
     ).toBe(true);
+  });
+
+  it("stays away while the AI chat covers the note", () => {
+    // Field bug (OnePlus 7, 2026-12-22): the buttons were drawn on top of the
+    // chat, and while typing they would sit on the message box itself.
+    expect(shouldShowFormatBar({ ...parked, noteCovered: true })).toBe(false);
+    expect(
+      shouldShowFormatBar({ ...parked, noteCovered: true, keyboardUp: true }),
+    ).toBe(false);
   });
 
   it("read mode wins over every showing condition", () => {

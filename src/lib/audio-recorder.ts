@@ -17,6 +17,7 @@
  */
 import { createSignal } from "solid-js";
 import { log } from "./log";
+import { createMediaRequest } from "./media-request";
 import { createWavRecorder } from "./wav-recorder";
 
 export type RecorderState =
@@ -110,6 +111,7 @@ export function createAudioRecorder(): AudioRecorder {
     { equals: false },
   );
 
+  const microphone = createMediaRequest();
   let mediaRecorder: MediaRecorder | null = null;
   let stream: MediaStream | null = null;
   let chunks: Blob[] = [];
@@ -158,13 +160,15 @@ export function createAudioRecorder(): AudioRecorder {
     setState("requesting");
 
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      const opened = await microphone.open({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
       });
+      if (!opened) return; // cancelled while waiting
+      stream = opened;
     } catch (e) {
       cleanupStream();
       const msg = e instanceof Error ? e.message : String(e);
@@ -276,6 +280,11 @@ export function createAudioRecorder(): AudioRecorder {
 
   function cancel(): void {
     if (state() === "idle") return;
+    if (state() === "requesting") {
+      microphone.cancel();
+      setState("idle");
+      return;
+    }
     // Drop the buffer before stop() flushes it — onstop will see empty chunks
     // and resolve null. Same path keeps mic-track cleanup atomic.
     chunks = [];

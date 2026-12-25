@@ -20,6 +20,12 @@ where
     tokio::task::spawn_blocking(move || {
         let _note_guard = note_guard;
         let store = store.blocking_lock();
+        // A cancelled caller doesn't stop this closure. Once the engine has
+        // stopped, do nothing (`SyncEngine::stop` closes the store after
+        // waiting for any closure already running).
+        if store.is_closed() {
+            return Err(std::io::Error::other("sync has stopped").into());
+        }
         operation(&store)
     })
     .await
@@ -95,6 +101,7 @@ pub(super) fn clone_handle(handle: &PeerHandle) -> PeerHandle {
         established_at: handle.established_at,
         peer_reconnect: handle.peer_reconnect.clone(),
         resumption_token: handle.resumption_token.clone(),
+        session_stop: handle.session_stop.clone(),
     }
 }
 

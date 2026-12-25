@@ -28,7 +28,11 @@ use tracing::info;
 
 use crate::sync::crypto::fingerprint::Fingerprint;
 use crate::sync::crypto::pairing::{PairingSecret, Pin};
-use crate::sync::discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
+#[cfg(not(target_os = "ios"))]
+use crate::sync::discovery::Discovery;
+#[cfg(target_os = "ios")]
+use crate::sync::discovery::NativeDiscovery;
+use crate::sync::discovery::{DiscoveredPeer, DiscoveryEvent};
 use crate::sync::engine::{SyncEngine, SyncEvent, SyncStatus};
 use crate::sync::identity::{DeviceId, Identity};
 use crate::sync::transport::tcp_tls::TlsIdentity;
@@ -1416,6 +1420,39 @@ fn spawn_event_bridge(app: AppHandle, engine: &SyncEngine) {
     });
 }
 
+/// Platform LAN discovery handle: raw `mdns-sd` on desktop/Android/macOS,
+/// native Bonjour (`NWBrowser` + `NetService`) on iOS (I03).
+pub enum LanDiscovery {
+    #[cfg(not(target_os = "ios"))]
+    Mdns(Discovery),
+    #[cfg(target_os = "ios")]
+    Native(NativeDiscovery),
+}
+
+impl LanDiscovery {
+    pub async fn shutdown(&self) {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            LanDiscovery::Mdns(d) => d.shutdown().await,
+            #[cfg(target_os = "ios")]
+            LanDiscovery::Native(d) => d.shutdown().await,
+        }
+    }
+
+    /// Retire a discovery that a newer one has already REPLACED. On desktop
+    /// each `Discovery` owns its own daemon, so a full shutdown is safe. On
+    /// iOS the Bonjour plugin is one shared instance whose browse and advert
+    /// now belong to the replacement, so only the Rust side is closed.
+    pub async fn shutdown_superseded(&self) {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            LanDiscovery::Mdns(d) => d.shutdown().await,
+            #[cfg(target_os = "ios")]
+            LanDiscovery::Native(d) => d.close_superseded().await,
+        }
+    }
+}
+
 /// Tauri state: lazily-initialized engine + discovery.
 ///
 /// `engine` and `discovery` are both `Option`s because neither is ready
@@ -1424,15 +1461,9 @@ fn spawn_event_bridge(app: AppHandle, engine: &SyncEngine) {
 /// pointing at a dead engine.
 #[derive(Default)]
 pub struct SyncEngineState {
+    reopen_after_identity: Mutex<Option<u64>>,
     pub engine: Mutex<Option<SyncEngine>>,
-    pub discovery: Mutex<Option<Discovery>>,
-    /// Task that watches the bound iroh endpoint's direct-address changes
-    /// (`Endpoint::watch_addr`) and re-broadcasts fresh addrs over mDNS, so
-    /// the LAN fast path survives iroh discovering/changing its addresses
-    /// after the one-shot listen-time announce. Holds an `Endpoint` clone
-    /// (which pins the endpoint), so it's aborted explicitly on stop rather
-    /// than relying on the watcher stream ending.
-    pub reannounce_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pub discovery: Mutex<Option<LanDiscovery>>,
     /// Monotonic counter bumped on every roost switch (`stop_sync_for_roost_switch`).
     /// A cheap early-abort: `sync_init_inner` snapshots it at entry and re-checks
     /// it at commit, so a switch that bumped it after the snapshot is caught even
@@ -1498,52 +1529,6 @@ fn discover_release_lock(app: &AppHandle) {
 #[cfg(not(target_os = "android"))]
 fn discover_release_lock(_app: &AppHandle) {}
 
-/// Spawn (replacing any prior) the mDNS re-announce watcher. iroh discovers
-/// its own direct addresses asynchronously *after* bind, and they change when
-/// the device moves networks — so the one-shot announce at listen time can be
-/// empty or go stale, leaving the LAN fast path dark. This task watches the
-/// endpoint's address via `Endpoint::watch_addr` and re-announces the fresh
-/// `iroh_addrs` over mDNS whenever the set changes (skipping no-op churn).
-///
-/// The task holds an `Endpoint` clone, which keeps the endpoint alive, so the
-/// watcher stream never self-terminates — it is aborted explicitly on stop
-/// (`sync_stop` / `sync_shutdown_without_disabling`).
-async fn spawn_reannounce_task(
-    state: &SyncEngineState,
-    endpoint: iroh::Endpoint,
-    discovery: Discovery,
-    display_name: String,
-    roost_name: String,
-    port: u16,
-) {
-    let handle = tauri::async_runtime::spawn(async move {
-        use futures_util::StreamExt;
-        use iroh::Watcher as _;
-        let node_id = endpoint.id().to_string();
-        let mut last: Option<std::collections::BTreeSet<std::net::SocketAddr>> = None;
-        let mut stream = endpoint.watch_addr().stream();
-        while let Some(addr) = stream.next().await {
-            let addrs: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().collect();
-            let set: std::collections::BTreeSet<std::net::SocketAddr> =
-                addrs.iter().copied().collect();
-            // Skip re-registering identical data -- avoids churning mdns-sd.
-            if last.as_ref() == Some(&set) {
-                continue;
-            }
-            if let Err(e) = discovery
-                .announce(&display_name, &roost_name, port, &node_id, &addrs)
-                .await
-            {
-                tracing::debug!(error = %e, "sync: mDNS re-announce on addr change failed");
-            }
-            last = Some(set);
-        }
-    });
-    if let Some(prev) = state.reannounce_task.lock().await.replace(handle) {
-        prev.abort();
-    }
-}
-
 /// Bridge `DiscoveryEvent`s from the mDNS browser to the frontend as
 /// `sync://discovered` Tauri events, AND feed any iroh identity the peer
 /// advertised into the engine's LAN `MemoryLookup` so the outbound iroh
@@ -1551,6 +1536,48 @@ async fn spawn_reannounce_task(
 /// internet pkarr discovery (iroh 1.0.1 has no LAN/mDNS discovery of its
 /// own -- see `SyncEngine::feed_lan_endpoint`). Spawned once per
 /// `sync_init` call.
+///
+/// Automatic adverts no longer name the device or the roost (review #2).
+/// For a device we paired with the UI gets the name WE already store and
+/// our own roost name — local data, nothing new leaves the device — and
+/// "Unknown" for anyone else.
+async fn emit_discovery_event(app: &AppHandle, engine: &SyncEngine, ev: &DiscoveryEvent) {
+    let payload = match ev {
+        DiscoveryEvent::Found(peer) => {
+            // The engine gates (paired + NodeId/device binding),
+            // feeds the address lookup and, for an idle peer, starts
+            // one prompt dial. Address hint only: auth is unchanged.
+            // Shared with the tests: `SyncEngine::on_discovery_event`.
+            let _ = engine.on_discovery_event(ev).await;
+            let mut payload = DiscoveryEventPayload::from(peer);
+            if let DiscoveryEventPayload::Found {
+                display_name,
+                roost_name,
+                ..
+            } = &mut payload
+            {
+                let stored = engine
+                    .peer_store_lock()
+                    .await
+                    .get(peer.device_id)
+                    .map(|r| r.display_name.clone());
+                if let Some(name) = stored {
+                    *display_name = name;
+                    *roost_name = engine.roost_name().to_string();
+                }
+            }
+            payload
+        }
+        DiscoveryEvent::Lost { device_id } => DiscoveryEventPayload::Lost {
+            device_id: device_id.as_hex(),
+        },
+    };
+    if let Err(e) = crate::events::SyncDiscoveredEvent(payload).emit(app) {
+        tracing::warn!(error = %e, "sync: failed to emit discovery event");
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 fn spawn_discovery_bridge(
     app: AppHandle,
     engine: SyncEngine,
@@ -1558,75 +1585,135 @@ fn spawn_discovery_bridge(
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let payload = match &ev {
-                DiscoveryEvent::Found(peer) => {
-                    // Best-effort: an older peer, or one whose iroh listener
-                    // had not bound yet at announce time, simply carries no
-                    // hint here -- it still shows up in the UI via the event
-                    // below, just without the LAN-fed iroh fast path.
-                    if let Some(node_id_str) = peer.node_id.as_deref() {
-                        if !peer.iroh_addrs.is_empty() {
-                            match node_id_str.parse::<iroh::EndpointId>() {
-                                Ok(node_id) => {
-                                    // Gate the feed: only trust a LAN advertisement's
-                                    // (NodeId -> addr) hint for a peer we actually
-                                    // paired with AND whose advertised device_id is
-                                    // welded to the NodeId (AUDIT-081). This bounds
-                                    // the address lookup to real pairings and removes
-                                    // the rogue-advertiser injection / reflection
-                                    // surface. Address resolution only -- auth is
-                                    // unchanged (NodeId QUIC handshake + PIN/token).
-                                    if !engine.is_paired(peer.device_id).await {
-                                        tracing::debug!(
-                                            "sync: discovered peer is not paired -- skipping LAN address feed"
-                                        );
-                                    } else if crate::sync::transport::iroh::verify_node_device_binding(
-                                        peer.device_id,
-                                        node_id,
-                                    )
-                                    .is_err()
-                                    {
-                                        tracing::debug!(
-                                            "sync: discovered peer device_id/node_id binding mismatch -- skipping LAN address feed"
-                                        );
-                                    } else {
-                                        engine.feed_lan_endpoint(
-                                            node_id,
-                                            peer.iroh_addrs.iter().copied(),
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::debug!(error = %e, "sync: discovered peer's node_id did not parse -- skipping LAN address feed");
-                                }
-                            }
-                        }
-                    }
-                    DiscoveryEventPayload::from(peer)
-                }
-                DiscoveryEvent::Lost { device_id } => DiscoveryEventPayload::Lost {
-                    device_id: device_id.as_hex(),
-                },
-            };
-            if let Err(e) = crate::events::SyncDiscoveredEvent(payload).emit(&app) {
-                tracing::warn!(error = %e, "sync: failed to emit discovery event");
-            }
+            emit_discovery_event(&app, &engine, &ev).await;
         }
     });
 }
 
-/// iroh identity + direct UDP addresses to fold into the mDNS TXT record
-/// via `Discovery::announce`, or empty values when the iroh listener has
-/// not bound yet at announce time (e.g. this call races
-/// `start_listening_iroh`, or the user has not started iroh hosting this
-/// session). `Discovery::announce` treats an empty `node_id` as "omit the
-/// iroh TXT keys entirely", so older/still-starting peers degrade to the
-/// pre-iroh-LAN-lookup behaviour rather than advertising bogus data.
-async fn iroh_announce_fields(engine: &SyncEngine) -> (String, Vec<SocketAddr>) {
-    match engine.iroh_endpoint_addr().await {
-        Some((node_id, addrs)) => (node_id.to_string(), addrs),
-        None => (String::new(), Vec::new()),
+#[cfg(target_os = "ios")]
+struct AppNativeBonjourPlugin(AppHandle);
+
+#[cfg(target_os = "ios")]
+impl crate::sync::discovery::NativeBonjourPlugin for AppNativeBonjourPlugin {
+    fn register(
+        &self,
+        service: tauri_plugin_ios_bonjour::Service,
+    ) -> crate::sync::discovery::publish::BoxFut<'_, crate::sync::error::SyncResult<()>> {
+        Box::pin(async move {
+            use tauri_plugin_ios_bonjour::IosBonjourExt;
+            self.0
+                .ios_bonjour()
+                .registration()
+                .publish(service)
+                .await
+                .map_err(|e| {
+                    crate::sync::error::SyncError::Engine(
+                        crate::sync::error::EngineError::Discovery(e.to_string()),
+                    )
+                })
+        })
     }
+
+    fn deregister(
+        &self,
+    ) -> crate::sync::discovery::publish::BoxFut<'_, crate::sync::error::SyncResult<()>> {
+        Box::pin(async move {
+            use tauri_plugin_ios_bonjour::IosBonjourExt;
+            self.0
+                .ios_bonjour()
+                .registration()
+                .withdraw()
+                .await
+                .map_err(|e| {
+                    crate::sync::error::SyncError::Engine(
+                        crate::sync::error::EngineError::Discovery(e.to_string()),
+                    )
+                })
+        })
+    }
+
+    fn start_browse(
+        &self,
+        on_batch: crate::sync::discovery::native::RawBatchSink,
+    ) -> crate::sync::discovery::publish::BoxFut<'_, crate::sync::error::SyncResult<u64>> {
+        Box::pin(async move {
+            use tauri_plugin_ios_bonjour::IosBonjourExt;
+            self.0
+                .ios_bonjour()
+                .start_browse(on_batch)
+                .await
+                .map_err(|e| {
+                    crate::sync::error::SyncError::Engine(
+                        crate::sync::error::EngineError::Discovery(e.to_string()),
+                    )
+                })
+        })
+    }
+
+    fn stop_browse(
+        &self,
+    ) -> crate::sync::discovery::publish::BoxFut<'_, crate::sync::error::SyncResult<()>> {
+        Box::pin(async move {
+            use tauri_plugin_ios_bonjour::IosBonjourExt;
+            self.0.ios_bonjour().stop_browse().await.map_err(|e| {
+                crate::sync::error::SyncError::Engine(crate::sync::error::EngineError::Discovery(
+                    e.to_string(),
+                ))
+            })
+        })
+    }
+
+    fn refresh(
+        &self,
+    ) -> crate::sync::discovery::publish::BoxFut<
+        '_,
+        crate::sync::error::SyncResult<tauri_plugin_ios_bonjour::RefreshAck>,
+    > {
+        Box::pin(async move {
+            use tauri_plugin_ios_bonjour::IosBonjourExt;
+            self.0.ios_bonjour().refresh().await.map_err(|e| {
+                crate::sync::error::SyncError::Engine(crate::sync::error::EngineError::Discovery(
+                    e.to_string(),
+                ))
+            })
+        })
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn spawn_native_discovery_bridge(
+    app: AppHandle,
+    engine: SyncEngine,
+    native: NativeDiscovery,
+    mut rx: mpsc::Receiver<tauri_plugin_ios_bonjour::BonjourBatch>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut sweep = tokio::time::interval(std::time::Duration::from_secs(30));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = native.wait_closed() => break,
+                maybe_batch = rx.recv() => {
+                    let Some(batch) = maybe_batch else {
+                        break;
+                    };
+                    let outcome = native.handle_batch(batch).await;
+                    for ev in &outcome.events {
+                        emit_discovery_event(&app, &engine, ev).await;
+                    }
+                    if outcome.registration_stopped {
+                        engine.on_lan_registration_stopped();
+                    }
+                }
+                _ = sweep.tick() => {
+                    let expired = native.expire_stale().await;
+                    for ev in &expired {
+                        emit_discovery_event(&app, &engine, ev).await;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Install default TLS crypto provider once per process. `rustls` 0.23
@@ -1837,6 +1924,123 @@ mod sync_init_gate_tests {
     }
 
     #[tokio::test]
+    async fn stale_native_approval_does_not_apply_after_switching_roosts() {
+        struct Switch<'a>(&'a RoostFsState);
+        #[async_trait::async_trait]
+        impl super::super::native_confirm::NativeConfirm for Switch<'_> {
+            async fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
+                self.0.clear().await;
+                true
+            }
+        }
+        let data = TempDir::new().unwrap();
+        let original = TempDir::new().unwrap();
+        let copy = TempDir::new().unwrap();
+        let state = SyncEngineState::default();
+        let fs = state_with(&copy).await;
+        let key = path_str(&copy);
+        crate::paths::roost_db_dir_in(data.path(), &path_str(&original)).unwrap();
+        let id = std::fs::read(vault_id_path(original.path())).unwrap();
+        std::fs::create_dir_all(copy.path().join(".corvux")).unwrap();
+        std::fs::write(vault_id_path(copy.path()), &id).unwrap();
+        let result = handle_roost_identity(
+            data.path(),
+            &state,
+            &fs,
+            &key,
+            RoostIdentityAction::Independent,
+            &Switch(&fs),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), SYNC_INIT_NO_ROOST);
+        assert_eq!(std::fs::read(vault_id_path(copy.path())).unwrap(), id);
+        fs.install(Arc::new(NativeFs::new(copy.path()))).await;
+        assert_eq!(
+            handle_external_delete_limit(&state, &fs, &key, Some(20), &Switch(&fs))
+                .await
+                .unwrap_err(),
+            SYNC_INIT_NO_ROOST
+        );
+    }
+
+    #[tokio::test]
+    async fn ownership_requires_the_installed_folder_and_native_consent() {
+        use super::super::native_confirm::test_support::Scripted;
+        use RoostIdentityAction::*;
+        use RoostIdentityStatus::*;
+        let data = TempDir::new().unwrap();
+        let original = TempDir::new().unwrap();
+        let copy = TempDir::new().unwrap();
+        let state = SyncEngineState::default();
+        let fs = state_with(&copy).await;
+        let key = path_str(&copy);
+        let current = path_str(&original);
+        let owned = crate::paths::roost_db_dir_in(data.path(), &current).unwrap();
+        let id = std::fs::read(vault_id_path(original.path())).unwrap();
+        std::fs::create_dir_all(copy.path().join(".corvux")).unwrap();
+        std::fs::write(vault_id_path(copy.path()), &id).unwrap();
+        let allow = Scripted::allow();
+        let deny = Scripted::deny();
+        let request =
+            |action, dialog| handle_roost_identity(data.path(), &state, &fs, &key, action, dialog);
+        assert!(
+            handle_roost_identity(data.path(), &state, &fs, &current, Independent, &allow)
+                .await
+                .is_err()
+        );
+        assert_eq!(request(Inspect, &allow).await.unwrap(), Copy);
+        assert!(request(Restore, &allow).await.is_err());
+        assert_eq!(allow.times_asked(), 0);
+        assert_eq!(request(Independent, &deny).await.unwrap(), Copy);
+        assert_eq!(deny.times_asked(), 1);
+        assert_eq!(std::fs::read(vault_id_path(copy.path())).unwrap(), id);
+        assert_eq!(request(Independent, &allow).await.unwrap(), Reopen);
+        assert_eq!(allow.times_asked(), 1);
+        assert_ne!(std::fs::read(vault_id_path(copy.path())).unwrap(), id);
+        assert_eq!(std::fs::read(vault_id_path(original.path())).unwrap(), id);
+        assert_eq!(
+            crate::paths::roost_db_dir_in(data.path(), &current).unwrap(),
+            owned
+        );
+        assert_eq!(request(Inspect, &allow).await.unwrap(), Reopen);
+        fs.install(Arc::new(NativeFs::new(copy.path()))).await;
+        assert_eq!(request(Inspect, &allow).await.unwrap(), Ready);
+    }
+
+    #[tokio::test]
+    async fn ownership_restore_only_after_confirming_a_move() {
+        use super::super::native_confirm::test_support::Scripted;
+        use RoostIdentityAction::*;
+        use RoostIdentityStatus::*;
+        let data = TempDir::new().unwrap();
+        let original = TempDir::new().unwrap();
+        let moved = TempDir::new().unwrap();
+        let state = SyncEngineState::default();
+        let fs = state_with(&moved).await;
+        let key = path_str(&moved);
+        let prior = crate::paths::roost_db_dir_in(data.path(), &path_str(&original)).unwrap();
+        std::fs::create_dir_all(moved.path().join(".corvux")).unwrap();
+        std::fs::copy(vault_id_path(original.path()), vault_id_path(moved.path())).unwrap();
+        drop(original);
+        let allow = Scripted::allow();
+        let deny = Scripted::deny();
+        let request =
+            |action, dialog| handle_roost_identity(data.path(), &state, &fs, &key, action, dialog);
+        assert_eq!(request(Inspect, &allow).await.unwrap(), Unconfirmed);
+        assert_eq!(request(Restore, &deny).await.unwrap(), Unconfirmed);
+        assert_ne!(
+            crate::paths::roost_db_dir_in(data.path(), &key).unwrap(),
+            prior
+        );
+        assert_eq!(request(Restore, &allow).await.unwrap(), Reopen);
+        assert_eq!(allow.times_asked(), 1);
+        assert_eq!(
+            crate::paths::roost_db_dir_in(data.path(), &key).unwrap(),
+            prior
+        );
+    }
+
+    #[tokio::test]
     async fn closing_the_roost_revokes_sync_init() {
         // open → close: the same path that was accepted is refused once the
         // backend is cleared (what `close_roost` does).
@@ -1876,6 +2080,9 @@ async fn sync_init_inner(
     // same-roost double-fire returns the first engine's status without building a
     // second, and a different-roost race runs strictly after the first commits.
     let _init_guard = state.init.lock().await;
+    if *state.reopen_after_identity.lock().await == Some(roost_fs_state.generation()) {
+        return Err("Reopen the roost before starting sync with its new identity.".into());
+    }
 
     // RF-1 / R2 gate — FIRST, before anything touches `roost_path`. Sync may
     // only start for the roost whose backend `open_roost` installed (it runs
@@ -1894,7 +2101,7 @@ async fn sync_init_inner(
     // written through the gated backend (NativeFs on desktop, SafFs on
     // Android), never through a path-built fallback.
     let (roost_fs, state_dir) = gate_then_resolve_sync_state_dir(roost_fs_state, roost_path, |p| {
-        crate::paths::roost_db_dir(app, p)
+        crate::paths::sync_roost_db_dir(app, p)
     })
     .await?;
     tracing::info!(state_dir = %state_dir.display(), "sync_init: resolved state_dir");
@@ -2067,6 +2274,17 @@ async fn sync_init_inner(
                 tracing::warn!(error = %e, "sync_init: stopping superseded engine failed");
             }
         }
+        // The superseded engine's discovery goes with it — ENGINE FIRST, then
+        // discovery, the order `sync_stop` uses. Until now the install below
+        // silently overwrote `state.discovery`; the old daemon (and its browse
+        // task, which holds an `Arc` to it) never shut down, kept its socket on
+        // :5353 and kept answering for the service name the new one registers
+        // under — with the OLD roost's addresses (review 2026-12-20, #6). It
+        // is torn down here, BEFORE the new daemon binds.
+        if let Some(old) = state.discovery.lock().await.take() {
+            old.shutdown().await;
+            discover_release_lock(app);
+        }
         // Install under `lifecycle`. The brief engine-lock nests inside; the
         // live-backend read above already dropped its RoostFsState guard, so we
         // never hold engine + RoostFsState at once.
@@ -2082,34 +2300,266 @@ async fn sync_init_inner(
     // failure must not fail sync (manual IP pairing still works). Runs outside
     // the `lifecycle` block (so we don't hold it across the daemon-socket open)
     // but still under `_init_guard`, so no concurrent init can interleave.
+    #[cfg(not(target_os = "ios"))]
     {
-        let device_id = identity.device_id();
-        match Discovery::start(device_id) {
-            Ok(discovery) => {
-                // Acquire the Android MulticastLock before browsing; without it
-                // Android filters incoming multicast and we see zero peers.
-                // No-op stub on desktop / iOS.
-                discover_acquire_lock(app);
-                let (tx, rx) = mpsc::unbounded_channel();
-                // SY-6: tell the bounded advert cache which advertisers are
-                // paired peers, so a flood of fake LAN adverts can never
-                // push a paired peer out. Must run before the engine handle
-                // moves into the bridge below.
-                let paired = engine_for_discovery.paired_lookup();
-                if let Err(e) = discovery.browse_with_paired(tx, paired) {
-                    tracing::warn!(error = %e, "sync: mdns browse failed to start");
-                } else {
+        // Acquire the Android MulticastLock BEFORE browsing starts; without
+        // it Android filters incoming multicast and we see zero peers.
+        // No-op stub on desktop.
+        discover_acquire_lock(app);
+        match engine_for_discovery.start_lan_discovery().await {
+            Ok((discovery, rx)) => {
+                // `rx` is None when the mDNS browser failed (already warned):
+                // no bridge, but the discovery is still owned below.
+                if let Some(rx) = rx {
                     spawn_discovery_bridge(app.clone(), engine_for_discovery, rx);
                 }
-                *state.discovery.lock().await = Some(discovery);
+                // Install without ever overwriting a live discovery: the
+                // superseded one is shut down at the commit above, and this
+                // is the backstop for that (review 2026-12-20, #6).
+                let mut slot = state.discovery.lock().await;
+                if let Some(stale) = slot.replace(LanDiscovery::Mdns(discovery)) {
+                    tracing::warn!(
+                        "sync: a previous discovery was still installed — shutting it down"
+                    );
+                    stale.shutdown_superseded().await;
+                }
+                drop(slot);
             }
             Err(e) => {
+                discover_release_lock(app);
                 tracing::warn!(error = %e, "sync: mdns unavailable — falling back to manual IP pairing");
+            }
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        // I03: iOS uses native Bonjour only (no raw mdns-sd socket on :5353).
+        //
+        // The Swift plugin is ONE shared instance, so any discovery still
+        // installed must be fully shut down BEFORE the new browse and advert
+        // start; afterwards its `stop_browse` / `deregister` would stop the
+        // new ones. The commit above already emptied the slot under
+        // `state.init`; this is the backstop, in the only safe order.
+        if let Some(stale) = state.discovery.lock().await.take() {
+            tracing::warn!("sync: a previous discovery was still installed — shutting it down");
+            stale.shutdown().await;
+            discover_release_lock(app);
+        }
+        let plugin: Arc<dyn crate::sync::discovery::NativeBonjourPlugin> =
+            Arc::new(AppNativeBonjourPlugin(app.clone()));
+        match engine_for_discovery
+            .start_native_lan_discovery(plugin)
+            .await
+        {
+            Ok((discovery, rx)) => {
+                if let Some(rx) = rx {
+                    spawn_native_discovery_bridge(
+                        app.clone(),
+                        engine_for_discovery,
+                        discovery.clone(),
+                        rx,
+                    );
+                }
+                let mut slot = state.discovery.lock().await;
+                if let Some(stale) = slot.replace(LanDiscovery::Native(discovery)) {
+                    // Unreachable while every slot writer holds `state.init`.
+                    // The new browse already owns the shared plugin, so the
+                    // replaced handle is closed on the Rust side only.
+                    tracing::warn!(
+                        "sync: a discovery was installed during start — closing the replaced one"
+                    );
+                    stale.shutdown_superseded().await;
+                }
+                drop(slot);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "sync: native bonjour unavailable — falling back to manual IP pairing");
             }
         }
     }
     info!(device = %status.our_device_id, "sync engine initialized");
     Ok(status)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RoostIdentityAction {
+    Inspect,
+    Restore,
+    Independent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RoostIdentityStatus {
+    Ready,
+    Copy,
+    Unconfirmed,
+    Reopen,
+}
+
+/// A limit belongs to the currently installed roost on this device. A
+/// renderer cannot silently raise it or carry consent across a roost switch.
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_external_delete_limit(
+    app: tauri::AppHandle,
+    state: State<'_, SyncEngineState>,
+    roost_fs_state: State<'_, crate::commands::files::RoostFsState>,
+    roost_path: String,
+    limit: Option<u32>,
+) -> Result<u32, String> {
+    handle_external_delete_limit(
+        &state,
+        &roost_fs_state,
+        &roost_path,
+        limit,
+        &super::native_confirm::OsDialog(app),
+    )
+    .await
+}
+
+async fn handle_external_delete_limit(
+    state: &SyncEngineState,
+    fs_state: &crate::commands::files::RoostFsState,
+    requested: &str,
+    limit: Option<u32>,
+    dialog: &impl super::native_confirm::NativeConfirm,
+) -> Result<u32, String> {
+    let (backend, generation) = fs_state
+        .current_with_generation()
+        .await
+        .ok_or(SYNC_INIT_NO_ROOST)?;
+    check_sync_roost_backend(Some(backend.as_ref()), requested)?;
+    let key = backend.root_id();
+    drop(backend);
+    let mut approved = None;
+    if let Some(limit) = limit {
+        if !crate::sync::store::daily_deletes::DailyDeletes::valid_limit(limit) {
+            return Err("Choose a daily limit of 20, 100 or 500 notes.".into());
+        }
+        let folder = super::native_confirm::dialog_safe(&key, 320);
+        let body = format!("Allow up to {limit} notes that disappear outside Corvux to be deleted on other devices in any 24 hours?\n\n{folder}\n\nA higher limit can spread more accidental deletions. Changing the limit keeps the previous 24 hours of history.");
+        if dialog
+            .confirm("Change external deletion limit?", &body, "Change limit")
+            .await
+        {
+            approved = Some(limit);
+        }
+    }
+    let _transition = fs_state.transition.lock().await;
+    let _lifecycle = state.lifecycle.lock().await;
+    let current = gated_sync_roost_backend(fs_state, &key).await?;
+    if fs_state.generation() != generation || current.root_id() != key {
+        return Err(SYNC_INIT_ROOST_CHANGED.into());
+    }
+    let guard = state.engine.lock().await;
+    let engine = guard
+        .as_ref()
+        .ok_or("Start sync to manage the external deletion limit.")?;
+    if !same_sync_roost(&engine.roost_path(), &key) {
+        return Err(SYNC_INIT_ROOST_CHANGED.into());
+    }
+    engine.external_delete_limit(approved)
+}
+
+/// Resolve ownership only for the installed folder. A renderer can ask for
+/// the dialog, but cannot grant consent or name an arbitrary folder to edit.
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_roost_identity(
+    app: tauri::AppHandle,
+    state: State<'_, SyncEngineState>,
+    roost_fs_state: State<'_, crate::commands::files::RoostFsState>,
+    roost_path: String,
+    action: RoostIdentityAction,
+) -> Result<RoostIdentityStatus, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    handle_roost_identity(
+        &data,
+        &state,
+        &roost_fs_state,
+        &roost_path,
+        action,
+        &super::native_confirm::OsDialog(app),
+    )
+    .await
+}
+
+async fn handle_roost_identity(
+    data: &std::path::Path,
+    state: &SyncEngineState,
+    fs_state: &crate::commands::files::RoostFsState,
+    requested: &str,
+    action: RoostIdentityAction,
+    dialog: &impl super::native_confirm::NativeConfirm,
+) -> Result<RoostIdentityStatus, String> {
+    use super::native_confirm::dialog_safe;
+    use RoostIdentityStatus::*;
+    let (backend, generation) = fs_state
+        .current_with_generation()
+        .await
+        .ok_or(SYNC_INIT_NO_ROOST)?;
+    check_sync_roost_backend(Some(backend.as_ref()), requested)?;
+    let key = backend.root_id();
+    drop(backend);
+    if *state.reopen_after_identity.lock().await == Some(generation) {
+        return Ok(Reopen);
+    }
+    let Some(conflict) = crate::paths::inspect_roost_identity(data, &key)? else {
+        return Ok(Ready);
+    };
+    let status = if conflict.can_restore {
+        Unconfirmed
+    } else {
+        Copy
+    };
+    let folder = dialog_safe(&key, 320);
+    let (title, body, label) = match action {
+        RoostIdentityAction::Inspect => return Ok(status),
+        RoostIdentityAction::Restore if !conflict.can_restore => {
+            return Err("The original folder is still present. Keep this copy separate.".into());
+        }
+        RoostIdentityAction::Restore => {
+            let old = dialog_safe(conflict.owner().unwrap_or("Previous location unavailable"), 320);
+            (
+                "Restore this roost?",
+                format!("Use the previous pairings, history and pending uploads with this folder?\n\n{folder}\n\nPrevious location\n{old}\n\nOnly continue if you moved or restored the original. If the original is on a disconnected drive, cancel and reconnect it."),
+                "Restore original",
+            )
+        }
+        RoostIdentityAction::Independent => (
+            "Give this folder a separate identity?",
+            format!("Create a new sync identity in this folder?\n\n{folder}\n\nIts notes stay in place. It will need its own pairings. The original folder keeps its sync history and devices."),
+            "Make independent",
+        ),
+    };
+    if !dialog.confirm(title, &body, label).await {
+        return Ok(status);
+    }
+
+    // No locks during human interaction. Revalidate the generation, the
+    // physical backend and the saved ownership evidence after the dialog.
+    let _transition = fs_state.transition.lock().await;
+    let _init = state.init.lock().await;
+    let _lifecycle = state.lifecycle.lock().await;
+    let current = gated_sync_roost_backend(fs_state, &key).await?;
+    if fs_state.generation() != generation || current.root_id() != key {
+        return Err(SYNC_INIT_ROOST_CHANGED.into());
+    }
+    if state.engine.lock().await.is_some() {
+        return Err("Stop sync before changing folder ownership.".into());
+    }
+    crate::paths::resolve_roost_identity(
+        data,
+        &key,
+        &conflict,
+        action == RoostIdentityAction::Restore,
+    )?;
+    // Open graph and search handles still belong to the local-only index.
+    // A real reopen drains those handles before this identity may sync.
+    *state.reopen_after_identity.lock().await = Some(generation);
+    Ok(Reopen)
 }
 
 /// Initialize the engine for an already-opened roost. Loads or generates
@@ -2260,28 +2710,19 @@ pub async fn sync_try_autostart(
             None
         }
     };
-    if let Some(iroh_pin) = pins.as_ref().and_then(|p| Pin::parse(&p.iroh_hosting_pin)) {
-        let guard = state.engine.lock().await;
-        if let Some(engine) = guard.as_ref() {
-            if let Err(e) = engine.start_listening_iroh(iroh_pin).await {
-                tracing::warn!(error = %e, "sync_try_autostart: iroh listener resume failed");
-            }
-        }
-    } else {
-        tracing::debug!("sync_try_autostart: no iroh hosting PIN available — outbound-only iroh");
-    }
+    let iroh_pin = pins.as_ref().and_then(|p| Pin::parse(&p.iroh_hosting_pin));
 
     // Kick off active dial for every known peer that has an address +
     // PIN stored in peer_store. The engine handles the state-machine
     // and event emission; this command returns immediately with the
     // current (pre-dial) status — the dial results flow through
-    // PeerStatusChanged events. No more "engine is up but sitting idle
-    // waiting for mDNS" — reconnection is the backend's default now.
-    {
-        let guard = state.engine.lock().await;
-        if let Some(engine) = guard.as_ref() {
-            engine.reconnect_all_known_peers().await;
-        }
+    // PeerStatusChanged events. Reconnection is the backend's default.
+    // `resume_after_init` is the shared production path (the tests call it
+    // too). Clone the engine out and DROP the guard first: listening and
+    // redialing are network I/O and must not run under the global mutex.
+    let engine = state.engine.lock().await.clone();
+    if let Some(engine) = engine {
+        engine.resume_after_init(iroh_pin).await;
     }
 
     // The legacy TCP-TLS listener is a dead path: TCP first-pair is not
@@ -2315,42 +2756,14 @@ pub async fn sync_try_autostart(
             return Err("sync engine vanished between init and listen".into());
         };
         match engine.start_listening(port, pin).await {
-            Ok(bound) => Some((
-                bound,
-                engine.roost_name().to_string(),
-                engine.display_name().to_string(),
-                engine.clone(),
-            )),
+            Ok(bound) => Some(bound),
             Err(e) => {
                 tracing::warn!(error = %e, port, "sync_try_autostart: start_listening failed — engine is up, listener isn't");
                 None
             }
         }
     };
-    if let Some((bound, roost_name, display_name, engine)) = bound {
-        let disco = state.discovery.lock().await.as_ref().cloned();
-        if let Some(discovery) = disco {
-            let (node_id, iroh_addrs) = iroh_announce_fields(&engine).await;
-            if let Err(e) = discovery
-                .announce(&display_name, &roost_name, bound, &node_id, &iroh_addrs)
-                .await
-            {
-                tracing::warn!(error = %e, "sync_try_autostart: mdns announce failed");
-            }
-            // Keep the advertised iroh addrs fresh as the endpoint discovers /
-            // changes them post-bind (the announce above is one-shot).
-            if let Some(ep) = engine.iroh_endpoint().await {
-                spawn_reannounce_task(
-                    &state,
-                    ep,
-                    discovery,
-                    display_name.clone(),
-                    roost_name.clone(),
-                    bound,
-                )
-                .await;
-            }
-        }
+    if let Some(bound) = bound {
         // Refresh prefs so a port that was chosen by the OS (port=0) gets
         // remembered. Keep enabled=true.
         let mut refreshed = (*prefs).clone();
@@ -2374,7 +2787,7 @@ fn normalize_roost_key(s: &str) -> String {
     }
 }
 
-fn same_sync_roost(a: &str, b: &str) -> bool {
+pub(crate) fn same_sync_roost(a: &str, b: &str) -> bool {
     let normalize = |s: &str| -> String {
         let cleaned = s.replace('\\', "/").trim_end_matches('/').to_string();
         if cfg!(any(target_os = "windows", target_os = "macos")) {
@@ -2484,41 +2897,11 @@ pub async fn sync_start_listening(
         }
     };
 
-    // mDNS announcement pairs with the listener: peers only see us when
-    // we're actually accepting connections. We hold the engine guard long
-    // enough to read roost+device names (and any already-bound iroh
-    // identity), then drop before touching the discovery lock to avoid
-    // nested-lock surprises.
-    let roost_name = engine.roost_name().to_string();
+    // LAN publishing is owned by the engine (it follows the iroh endpoint, not
+    // this legacy TCP listener). Read the names under the guard, then drop it.
     let display_name = engine.display_name().to_string();
     let roost_path = engine.roost_path().to_string();
-    let (node_id, iroh_addrs) = iroh_announce_fields(engine).await;
-    // Grab the endpoint before dropping the engine guard so the re-announce
-    // task can watch it for address changes.
-    let iroh_ep = engine.iroh_endpoint().await;
     drop(guard);
-    let disco = state.discovery.lock().await.as_ref().cloned();
-    if let Some(discovery) = disco {
-        if let Err(e) = discovery
-            .announce(&display_name, &roost_name, bound, &node_id, &iroh_addrs)
-            .await
-        {
-            tracing::warn!(error = %e, "sync: mdns announce failed — peers won't auto-discover us");
-        }
-        // Keep the advertised iroh addrs fresh as the endpoint discovers /
-        // changes them post-bind (the announce above is one-shot).
-        if let Some(ep) = iroh_ep {
-            spawn_reannounce_task(
-                &state,
-                ep,
-                discovery,
-                display_name.clone(),
-                roost_name.clone(),
-                bound,
-            )
-            .await;
-        }
-    }
 
     // Persist so the next app launch can auto-resume without user action.
     // Any failure here is non-fatal — user can still retry manually.
@@ -3101,12 +3484,42 @@ pub async fn sync_connect_iroh(
     // that only has the public NodeId (never the ticket) can't forge a pair.
     // Absent on a bare-NodeId or legacy ticket → PIN-only fallback.
     let ticket_secret = crate::sync::transport::iroh::decode_ticket_secret(&ticket);
-    let device_id = engine
+    let dialed_node = peer.id;
+    let device_id = match engine
         // First pair → no resumption token yet; authenticate with the PIN
         // (folded with the ticket secret) and derive+store the token on success.
-        .connect_peer_via_iroh(peer, pin_parsed, my_offer, None, ticket_secret)
+        // A background redial of the same device does not swallow the scanned
+        // code: it is tried once that dial ends (code review 2026-12-20, #4).
+        .connect_peer_for_user(peer, pin_parsed, my_offer, ticket_secret)
         .await
-        .map_err(|e| connect_error_message("connect via iroh failed", &e))?;
+    {
+        Ok(d) => d,
+        Err(crate::sync::error::SyncError::Engine(
+            crate::sync::error::EngineError::AlreadyConnected,
+        )) => {
+            // A session with this device is already live, so this call dialed
+            // and verified NOTHING. Tell the UI the truth — it IS connected —
+            // but do NOT run the block below: storing the ticket the user just
+            // pasted would replace the verified address with an unverified one
+            // (review 2026-12-20, #5).
+            let existing = crate::sync::transport::iroh::device_id_from_node_id(dialed_node)
+                .map_err(|e| e.to_string())?;
+            info!(device = %existing.as_hex(), "sync_connect_iroh: already connected — stored ticket kept");
+            return Ok(existing.as_hex());
+        }
+        Err(crate::sync::error::SyncError::Engine(
+            crate::sync::error::EngineError::DialInProgress,
+        )) => {
+            // Still busy after waiting a full dial: say so plainly instead of
+            // "not connected". Nothing was dialled with this code and nothing
+            // is stored.
+            return Err(
+                "Corvux is still trying to reach this device. Wait a few seconds, then scan the code again."
+                    .into(),
+            );
+        }
+        Err(e) => return Err(connect_error_message("connect via iroh failed", &e)),
+    };
     info!(device = %device_id.as_hex(), "sync_connect_iroh ok");
 
     // Persist the ticket + PIN against this peer so the engine can dial
@@ -3237,8 +3650,16 @@ pub async fn sync_reset_docstore(state: State<'_, SyncEngineState>) -> Result<()
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_reconnect_all(state: State<'_, SyncEngineState>) -> Result<(), String> {
-    let guard = state.engine.lock().await;
-    let engine = guard.as_ref().ok_or("sync engine not initialized")?;
+    // Clone the engine out and release the mutex before any network work: every
+    // save and sync IPC takes `state.engine` (audit 2026-12-14, F4). Safe because
+    // the queue pull inside `force_reconnect_all` is a tracked task that `stop()`
+    // cancels (`queue_pull_now`), and dials refuse on a stopped engine.
+    let engine = state
+        .engine
+        .lock()
+        .await
+        .clone()
+        .ok_or("sync engine not initialized")?;
     // force_* resets per-peer backoff first: an explicit reconnect (button
     // tap or app-foreground) should dial now, not wait out a backoff window
     // that accrued while disconnected/suspended.
@@ -3269,18 +3690,22 @@ pub async fn sync_stop(
     // makes stop and init mutually exclusive: whichever the user triggered
     // second runs strictly after the first completes.
     let _init = state.init.lock().await;
-    if let Some(t) = state.reannounce_task.lock().await.take() {
-        t.abort();
-    }
+    // ENGINE first, then discovery (review 2026-12-20, #6). The engine owns
+    // the LAN publish loop; it is aborted by `stop()`. Shutting discovery down
+    // while that loop is still alive left a window in which it re-registered
+    // the advert AFTER `unannounce()` had removed it, on a daemon about to
+    // die — a stale record for a service that no longer exists.
+    let stopped = {
+        let mut guard = state.engine.lock().await;
+        match guard.take() {
+            Some(engine) => engine.stop().await.map_err(|e| format!("stop: {e}")),
+            None => Ok(()),
+        }
+    };
     if let Some(discovery) = state.discovery.lock().await.take() {
         discovery.shutdown().await;
         discover_release_lock(&app);
     }
-    let mut guard = state.engine.lock().await;
-    let stopped = match guard.take() {
-        Some(engine) => engine.stop().await.map_err(|e| format!("stop: {e}")),
-        None => Ok(()),
-    };
     // User asked to forget — clear the auto-resume flag but keep the rest
     // of prefs so if they re-enable we can pre-fill device name, etc.
     //
@@ -3319,17 +3744,16 @@ pub(crate) async fn sync_shutdown_without_disabling_init_locked(
     app: &tauri::AppHandle,
     state: &SyncEngineState,
 ) {
-    if let Some(t) = state.reannounce_task.lock().await.take() {
-        t.abort();
-    }
-    if let Some(discovery) = state.discovery.lock().await.take() {
-        discovery.shutdown().await;
-        discover_release_lock(app);
-    }
+    // Engine first, then discovery — the order `sync_stop` uses and why
+    // (review 2026-12-20, #6).
     if let Some(engine) = state.engine.lock().await.take() {
         if let Err(e) = engine.stop().await {
             tracing::warn!(error = %e, "window-close sync shutdown: engine.stop failed");
         }
+    }
+    if let Some(discovery) = state.discovery.lock().await.take() {
+        discovery.shutdown().await;
+        discover_release_lock(app);
     }
 }
 
@@ -3570,51 +3994,9 @@ pub async fn sync_set_strict_p2p_only(
     if let Some(engine) = engine {
         engine.set_relay_disabled(enabled);
         match engine.rebind_iroh_listener().await {
-            Ok(()) => {
-                // The rebind closed the old endpoint and bound a fresh one. The
-                // mDNS re-announce task lives in `SyncEngineState` — a layer the
-                // engine method can't reach — so it's still holding and watching
-                // the CLOSED old endpoint (its `Endpoint` clone pins it, so the
-                // watch stream won't self-terminate). Left alone it would keep
-                // re-broadcasting the dead endpoint's addresses — worst exactly
-                // here, where the relay was just disabled and mDNS is the only
-                // discovery path left. So the task must be dealt with, but ONLY
-                // if it existed: we must not START advertising just because of a
-                // toggle.
-                let had_reannounce = state.reannounce_task.lock().await.is_some();
-                if had_reannounce {
-                    let disco = state.discovery.lock().await.as_ref().cloned();
-                    let ep = engine.iroh_endpoint().await;
-                    // Re-point at the new endpoint only when we can announce a
-                    // valid record: discovery live, a fresh endpoint bound, and a
-                    // real (non-zero) service port. `hosting_port` can be 0 for an
-                    // iroh-only session that never started the legacy listener —
-                    // re-announcing port 0 would publish a bogus record.
-                    // `spawn_reannounce_task` aborts the stale task before it
-                    // installs the replacement.
-                    match (disco, ep) {
-                        (Some(discovery), Some(ep)) if prefs.hosting_port != 0 => {
-                            spawn_reannounce_task(
-                                &state,
-                                ep,
-                                discovery,
-                                engine.display_name().to_string(),
-                                engine.roost_name().to_string(),
-                                prefs.hosting_port,
-                            )
-                            .await;
-                        }
-                        // Can't re-announce cleanly — at minimum abort the stale
-                        // task so it stops watching (and re-broadcasting) the dead
-                        // endpoint.
-                        _ => {
-                            if let Some(t) = state.reannounce_task.lock().await.take() {
-                                t.abort();
-                            }
-                        }
-                    }
-                }
-            }
+            // The engine's publish loop is tied to the endpoint, so the rebind
+            // re-publishes the new endpoint's addresses on its own.
+            Ok(()) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "sync_set_strict_p2p_only: iroh listener rebind failed");
             }
@@ -3628,10 +4010,17 @@ pub async fn sync_set_strict_p2p_only(
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_pull_queue_now(state: State<'_, SyncEngineState>) -> Result<u32, String> {
-    let guard = state.engine.lock().await;
-    let engine = guard.as_ref().ok_or("sync engine not initialized")?;
+    // Clone the engine out and release the mutex: the pull is network work and
+    // every save and sync IPC takes `state.engine`. The tracked pull is what
+    // makes that safe (`stop()` cancels it). Audit 2026-12-14, N2.
+    let engine = state
+        .engine
+        .lock()
+        .await
+        .clone()
+        .ok_or("sync engine not initialized")?;
     engine
-        .try_queue_pull_all()
+        .queue_pull_tracked()
         .await
         .map(|n| n as u32)
         .map_err(|e| format!("queue pull: {e}"))

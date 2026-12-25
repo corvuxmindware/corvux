@@ -31,6 +31,11 @@ const DEFAULT_MODEL = "gemini-3.8-flash";
  *  and `gemini-3.1-flash` was never a model id, so none of those are here. */
 const CHAT_MODELS: { id: string; label: string; hint: string }[] = [
   {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen",
+    hint: "Google's recommended newest model — always thinks, slower",
+  },
+  {
     id: "gemini-3.8-flash",
     label: "Gemini 3.8 Flash",
     hint: "Latest stable Flash — balanced default",
@@ -51,6 +56,25 @@ const CHAT_MODELS: { id: string; label: string; hint: string }[] = [
     hint: "Highest quality — preview, slower, more expensive",
   },
 ];
+
+/** Models Google has shut down (deprecations page, 2026-12). Some are
+ *  silently answered by a different model; the rest fail. A saved one is
+ *  kept as-is (migration-safe), so the panel says what is happening. */
+export const RETIRED_GEMINI: Record<string, string> = {
+  "gemini-2.5-flash": "Google shut it down on 1 Dec 2026 and now answers with Gemini 3.5 Flash Lite instead.",
+  "gemini-2.5-pro": "Google shut it down on 1 Dec 2026 and now answers with Gemini 3.8 Flash instead.",
+  "gemini-4-argon": "Google retires it on 15 Dec 2026; after that Gemini 4 Carbon answers instead.",
+  "gemini-2.0-flash": "Google shut it down in June 2026 — chat will fail.",
+  "gemini-2.0-flash-lite": "Google shut it down in June 2026 — chat will fail.",
+  "gemini-3-pro-preview": "Google shut it down in March 2026 — chat will fail.",
+  "gemini-3.1-flash-lite-preview": "Google shut it down in May 2026 — chat will fail.",
+};
+
+/** The retirement note for a saved model id, if any. */
+export function retiredGeminiNote(model: string): string | undefined {
+  const id = model.trim().toLowerCase().replace(/^models\//, "");
+  return RETIRED_GEMINI[id] ?? RETIRED_GEMINI[id.replace(/-0\d\d$/, "")];
+}
 
 export default function GeminiProvider() {
   const [apiKeyInput, setApiKeyInput] = createSignal("");
@@ -338,6 +362,13 @@ export default function GeminiProvider() {
         </div>
         <div class="text-xs text-text-muted mt-1">
           Active: <span class="font-mono text-text-secondary">{settingsStore.settings().model}</span>
+          <Show when={retiredGeminiNote(settingsStore.settings().model)}>
+            {(note) => (
+              <div class="mt-1 text-amber-400" role="note">
+                {note()} Pick a current model above.
+              </div>
+            )}
+          </Show>
         </div>
       </div>
     </>

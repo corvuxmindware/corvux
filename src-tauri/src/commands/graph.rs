@@ -69,6 +69,11 @@ pub struct GraphDb {
     pub last_heal_added: AtomicU64,
     pub last_heal_modified: AtomicU64,
     pub last_heal_purged: AtomicU64,
+    /// F3 (2026-12-13): notes the periodic heal had to index this session
+    /// because the live path (sync's `NoteWritten` → frontend) missed them.
+    /// Shown in the diagnostic report: a number that keeps growing means
+    /// index events are being lost.
+    pub periodic_heal_fixed: AtomicU64,
     /// NEW-S2: cached post-index snapshot of the O(roost) graph stats + full
     /// task list. Populated at the end of every real re-index
     /// (`index_note_internal_locked`); consumed by the EDT-2 unchanged-save
@@ -132,6 +137,7 @@ impl GraphDb {
             last_heal_added: AtomicU64::new(0),
             last_heal_modified: AtomicU64::new(0),
             last_heal_purged: AtomicU64::new(0),
+            periodic_heal_fixed: AtomicU64::new(0),
             stats_cache: Mutex::new(None),
         }
     }
@@ -145,6 +151,11 @@ impl GraphDb {
         self.last_heal_modified.store(modified, Ordering::Relaxed);
         self.last_heal_purged.store(purged, Ordering::Relaxed);
         self.last_heal_ran.store(true, Ordering::Relaxed);
+    }
+
+    /// Count notes a periodic heal (F3) had to index.
+    pub fn record_periodic_fix(&self, notes: u64) {
+        self.periodic_heal_fixed.fetch_add(notes, Ordering::Relaxed);
     }
 
     /// Drop the cached resolver. The next `index_note` call will rebuild
@@ -196,6 +207,25 @@ impl GraphDb {
         abs_path: &str,
         content: &str,
     ) -> Result<queries::NoteIndexOutcome, String> {
+        self.index_note_core_at(
+            db,
+            roost_root,
+            abs_path,
+            content,
+            queries::file_mtime_secs(abs_path),
+        )
+    }
+
+    /// [`Self::index_note_core`] stamping `mtime` (see
+    /// [`stamp_for_indexed_text`]) instead of the file's mtime now.
+    pub fn index_note_core_at(
+        &self,
+        db: &DbInstance,
+        roost_root: &str,
+        abs_path: &str,
+        content: &str,
+        mtime: Option<f64>,
+    ) -> Result<queries::NoteIndexOutcome, String> {
         let indexed = (|| {
             let mut resolver_guard = self
                 .link_resolver
@@ -205,7 +235,7 @@ impl GraphDb {
                 *resolver_guard = Some(LinkResolver::build(db)?);
             }
             let resolver = resolver_guard.as_mut().expect("resolver populated above");
-            queries::index_note_full_with_resolver(db, roost_root, abs_path, content, resolver)
+            queries::index_note_full_at_mtime(db, roost_root, abs_path, content, resolver, mtime)
         })();
         let outcome = match indexed {
             Ok(outcome) => outcome,
@@ -428,6 +458,8 @@ impl GraphDb {
         }
         self.algo_cache_dirty.store(false, Ordering::Release);
         self.last_heal_ran.store(false, Ordering::Release);
+        // Index health reports the periodic fixes of the OPEN roost only.
+        self.periodic_heal_fixed.store(0, Ordering::Relaxed);
     }
 }
 
@@ -632,7 +664,11 @@ pub async fn init_graph(
         tracing::info!("graph: init_graph complete (warm), DB stored in state");
 
         drop(_transition);
-        spawn_warm_heal(app.clone(), roost_path, backend.clone());
+        // Desktop reminders are armed at the END of the warm heal (after it
+        // has purged notes deleted off-app), see `spawn_warm_heal`.
+        spawn_warm_heal(app.clone(), roost_path.clone(), backend.clone());
+        #[cfg(desktop)]
+        spawn_periodic_heal(app.clone(), roost_path);
         // DB-5: schedule the day-gated, delayed graph-DB compaction pass.
         spawn_graph_maintenance(app.clone());
         return Ok(result);
@@ -647,12 +683,13 @@ pub async fn init_graph(
     // Cached walk so a follow-up `init_search` on the same roost skips a
     // full SAF re-walk. The cache is short-TTL and invalidated on roost
     // switch — see `roostfs::walk::invalidate_walk_cache`.
-    let files = crate::roostfs::walk::collect_markdown_cached(backend.as_ref(), &roost_path)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "graph: roost walk failed");
-            e
-        })?;
+    let (files, read_mtimes) =
+        crate::roostfs::walk::collect_markdown_cached_with_mtimes(backend.as_ref(), &roost_path)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "graph: roost walk failed");
+                e
+            })?;
     tracing::info!(files = files.len(), "graph: walked markdown files");
 
     // Bulk pass 1 inserts all notes + tags in 3 transactions total (notes,
@@ -661,7 +698,11 @@ pub async fn init_graph(
     // previous per-note loop that emitted 5+ SQLite commits per note, which
     // held the DB mutex for 5–10s and caused SQLITE_BUSY errors whenever
     // auto-save called `index_note` during init.
-    queries::bulk_index_pass1(&db, &roost_path, &files)?;
+    // Stamp a note that changed after the walk read it older than its file,
+    // so the next heal re-indexes the text on disk (`stamp_for_walked_text`).
+    queries::bulk_index_pass1_at(&db, &roost_path, &files, |abs| {
+        stamp_for_walked_text(queries::file_mtime_secs(abs), read_mtimes.get(abs).copied())
+    })?;
     let resolver = queries::LinkResolver::build(&db)?;
     queries::bulk_index_pass2(&db, &roost_path, &files, &resolver)?;
 
@@ -694,7 +735,7 @@ pub async fn init_graph(
     *db_state
         .roost_path
         .lock()
-        .map_err(|e| format!("Lock error: {e}"))? = Some(roost_path);
+        .map_err(|e| format!("Lock error: {e}"))? = Some(roost_path.clone());
     // Reuse the resolver we just built for pass2 — its id_set already
     // matches the post-init notes relation.
     *db_state
@@ -716,6 +757,8 @@ pub async fn init_graph(
 
     // DB-5: schedule the day-gated, delayed graph-DB compaction pass.
     spawn_graph_maintenance(app.clone());
+    #[cfg(desktop)]
+    spawn_periodic_heal(app.clone(), roost_path);
 
     tracing::info!("graph: init_graph complete (cold), DB stored in state");
     Ok(result)
@@ -911,7 +954,6 @@ fn spawn_warm_heal(
                     crate::commands::edit_history::spawn_history_maintenance(
                         app.clone(),
                         roost_path.clone(),
-                        backend.clone(),
                         disk_abs,
                     );
                 }
@@ -938,6 +980,18 @@ fn spawn_warm_heal(
                         if let Err(e) = crate::db::schema::set_kv(db, "graph_index_complete", "1") {
                             tracing::warn!(error = %e, "graph: failed to stamp warm index-complete marker");
                         }
+                        // Desktop: arm reminders now, from rows the heal has
+                        // already purged of notes deleted off-app (arming
+                        // before it left their timers to fire as phantoms).
+                        // Desktop timers live in this process, so without this
+                        // no reminder fired after a restart unless its note
+                        // was saved or re-indexed (2026-12-13 re-review).
+                        // Mobile keeps its OS-held alarms across launches and
+                        // is unchanged: arming there on every warm launch
+                        // re-showed already-fired reminders as "[Missed]" and
+                        // cancelled other roosts' alarms.
+                        #[cfg(desktop)]
+                        state.notification_scheduler.reschedule_all(db);
                     }
                 }
             };
@@ -960,42 +1014,7 @@ fn spawn_warm_heal(
                 .unwrap_or(false);
             if still_active {
                 state.record_heal(elapsed_ms, added as u64, modified as u64, purged as u64);
-                // NEW-S2: the heal may have added/modified/purged notes off-app,
-                // shifting note/link/tag counts and the task list. Drop the
-                // cached stats snapshot so the unchanged-save fast path recomputes.
-                if added + modified + purged > 0 {
-                    state.invalidate_stats_cache();
-                    use tauri_specta::Event;
-                    if let Err(e) = (crate::events::GraphChanged {
-                        added: added.min(u32::MAX as usize) as u32,
-                        modified: modified.min(u32::MAX as usize) as u32,
-                        purged: purged.min(u32::MAX as usize) as u32,
-                    })
-                    .emit(&app)
-                    {
-                        tracing::warn!(error = %e, "graph: failed to emit warm-heal change event");
-                    }
-                }
-                let resolver_result = state
-                    .db
-                    .lock()
-                    .map_err(|e| format!("Lock error: {e}"))
-                    .and_then(|guard| {
-                        let db = guard
-                            .as_ref()
-                            .ok_or("Graph DB not initialized".to_string())?;
-                        LinkResolver::build(db)
-                    });
-                match resolver_result {
-                    Ok(resolver) => {
-                        if let Ok(mut lr) = state.link_resolver.lock() {
-                            *lr = Some(resolver);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "graph: post-heal resolver rebuild failed — save-path cache may lag until next open");
-                    }
-                }
+                publish_heal(&app, &state, added, modified, purged);
             }
         }
 
@@ -1015,6 +1034,155 @@ fn spawn_warm_heal(
     });
 }
 
+/// After a heal of the ACTIVE roost: when it changed notes, drop the cached
+/// stats snapshot (NEW-S2 — counts and the task list moved) and tell the
+/// frontend (`GraphChanged`); then republish the link resolver from the DB so
+/// saves resolve links against the healed notes. Shared by the warm heal and
+/// the periodic heal.
+fn publish_heal(app: &AppHandle, state: &GraphDb, added: usize, modified: usize, purged: usize) {
+    if added + modified + purged > 0 {
+        state.invalidate_stats_cache();
+        use tauri_specta::Event;
+        if let Err(e) = (crate::events::GraphChanged {
+            added: added.min(u32::MAX as usize) as u32,
+            modified: modified.min(u32::MAX as usize) as u32,
+            purged: purged.min(u32::MAX as usize) as u32,
+        })
+        .emit(app)
+        {
+            tracing::warn!(error = %e, "graph: failed to emit heal change event");
+        }
+    }
+    let resolver_result = state
+        .db
+        .lock()
+        .map_err(|e| format!("Lock error: {e}"))
+        .and_then(|guard| {
+            let db = guard
+                .as_ref()
+                .ok_or("Graph DB not initialized".to_string())?;
+            LinkResolver::build(db)
+        });
+    match resolver_result {
+        Ok(resolver) => {
+            if let Ok(mut lr) = state.link_resolver.lock() {
+                *lr = Some(resolver);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "graph: post-heal resolver rebuild failed — save-path cache may lag until next open");
+        }
+    }
+}
+
+/// F3 (2026-12-13): how often an open roost's index is re-checked against
+/// the files on disk while the app stays open.
+#[cfg(desktop)]
+const PERIODIC_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// F3 (2026-12-13): keep the graph and search index in step with disk while
+/// the app stays open.
+///
+/// Notes written by sync reach the index through an event the frontend acts
+/// on (`NoteWritten` → `indexNote`), and the warm heal runs only when a roost
+/// opens. A lost event therefore left a note out of graph and search until
+/// the next launch — a desktop that stays open for days showed 9 notes on
+/// disk the index didn't know and 5 indexed with old text. This re-runs the
+/// ADDITIVE half of the warm heal (added + modified notes; both re-check under
+/// the lock and skip anything a save got to first) every
+/// [`PERIODIC_HEAL_INTERVAL`]. It never purges: a purge from a listing taken
+/// before a note was created could drop that new note, and in-app/sync
+/// deletes already purge directly; the warm heal purges at the next open.
+///
+/// One loop per open: a newer `init_graph` (re-open, roost switch) bumps the
+/// epoch and the older loop exits at its next tick, as it does once its roost
+/// is no longer the active one. Desktop only: mobile apps are relaunched far
+/// more often (each launch runs the warm heal), and a timed walk of an
+/// Android SAF tree costs battery.
+///
+/// The loop never holds the roost backend across its sleep: on desktop the
+/// backend (`NativeFs`) owns the roost's OS lock, so a clone kept alive for
+/// ten minutes would make "switch back to this roost" or "close and reopen"
+/// fail with "already open in another Corvux instance". Each tick fetches the
+/// CURRENT backend for this roost and drops it before sleeping again.
+#[cfg(desktop)]
+fn spawn_periodic_heal(app: AppHandle, roost_path: String) {
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let mine = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(PERIODIC_HEAL_INTERVAL).await;
+            if EPOCH.load(Ordering::SeqCst) != mine
+                || !roost_is_active(&app.state::<GraphDb>(), &roost_path)
+            {
+                return;
+            }
+            let Some(backend) = app
+                .state::<crate::commands::files::RoostFsState>()
+                .current_for(&roost_path)
+                .await
+            else {
+                return;
+            };
+            periodic_heal_once(&app, &roost_path, backend.as_ref()).await;
+            drop(backend);
+        }
+    });
+}
+
+/// Whether `roost_path` is still the roost the graph state serves.
+#[cfg(desktop)]
+fn roost_is_active(state: &GraphDb, roost_path: &str) -> bool {
+    state
+        .roost_path
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_deref() == Some(roost_path))
+}
+
+/// One periodic pass (see [`spawn_periodic_heal`]): graph, then search, from
+/// one path-only listing. Returns `(graph added+modified, search added+modified)`.
+#[cfg(desktop)]
+async fn periodic_heal_once(
+    app: &AppHandle,
+    roost_path: &str,
+    backend: &dyn crate::roostfs::RoostFs,
+) -> (usize, usize) {
+    let pairs = match crate::roostfs::walk::list_markdown_path_pairs(backend).await {
+        Ok(pairs) => pairs,
+        Err(e) => {
+            tracing::debug!(error = %e, "graph: periodic heal listing failed; next tick retries");
+            return (0, 0);
+        }
+    };
+    let state = app.state::<GraphDb>();
+    let (added, modified) = reconcile_notes(&state, roost_path, backend, &pairs, false).await;
+    // The roost may have been switched while the walk ran: the rows went to
+    // this roost's DB (the reconcile re-checks under the lock), but the
+    // GraphChanged event and resolver rebuild belong to whatever is open now.
+    if added + modified > 0 && roost_is_active(&state, roost_path) {
+        state.record_periodic_fix((added + modified) as u64);
+        publish_heal(app, &state, added, modified, 0);
+        tracing::info!(
+            added,
+            modified,
+            "graph: periodic heal indexed notes the live path missed"
+        );
+    }
+    let search_state = app.state::<crate::commands::search::SearchState>();
+    let (s_added, s_modified) =
+        crate::commands::search::heal_search_additive(&search_state, roost_path, backend, &pairs)
+            .await;
+    if s_added + s_modified > 0 {
+        tracing::info!(
+            added = s_added,
+            modified = s_modified,
+            "search: periodic heal indexed notes the live path missed"
+        );
+    }
+    (added + modified, s_added + s_modified)
+}
+
 /// Minimum mtime advance (seconds) that counts as "modified while closed".
 /// A small epsilon absorbs filesystem timestamp rounding (FAT is 2s-granular)
 /// so an unchanged file — whose stored `updated_at` is its own last-indexed
@@ -1026,6 +1194,17 @@ fn spawn_warm_heal(
 /// (`commands::search`) aliases this so graph and search can't drift on what
 /// counts as an external edit.
 pub(crate) const MODIFIED_MTIME_EPSILON: f64 = 2.0;
+
+/// Is the file at `disk` mtime a different version from the one indexed at
+/// `stored`? Either direction counts (2026-12-13): sync tools that keep the
+/// source device's modified time (iCloud, Syncthing, Dropbox) can write a
+/// newer text with an OLDER mtime, and a restore from backup does the same.
+/// Only "disk newer" used to count, so such a write was never re-indexed.
+/// Every row is stamped with an mtime the file actually had (or a deliberate
+/// stale stamp), so an unchanged file still compares equal — no re-index loop.
+pub(crate) fn mtime_differs(disk: f64, stored: f64) -> bool {
+    (disk - stored).abs() > MODIFIED_MTIME_EPSILON
+}
 
 /// IP-2 + IP-A1: index notes ADDED to disk while closed (no graph node yet)
 /// and re-index notes MODIFIED while closed (disk mtime advanced past the
@@ -1049,6 +1228,21 @@ async fn reconcile_added_and_modified_notes(
     roost_path: &str,
     backend: &dyn crate::roostfs::RoostFs,
     disk_pairs: &[(String, String)],
+) -> (usize, usize) {
+    reconcile_notes(db_state, roost_path, backend, disk_pairs, true).await
+}
+
+/// [`reconcile_added_and_modified_notes`] with the per-note read problems
+/// (unreadable / not UTF-8) logged at warn only when `loud`. The periodic heal
+/// passes `false`: the same broken file would otherwise warn every ten
+/// minutes for as long as the app stays open; the warm heal at open still
+/// reports it once per launch.
+async fn reconcile_notes(
+    db_state: &GraphDb,
+    roost_path: &str,
+    backend: &dyn crate::roostfs::RoostFs,
+    disk_pairs: &[(String, String)],
+    loud: bool,
 ) -> (usize, usize) {
     let stored = match db_state
         .db
@@ -1076,25 +1270,37 @@ async fn reconcile_added_and_modified_notes(
             None => (true, false),
             Some(&prev) => (
                 false,
-                matches!(queries::file_mtime_secs(abs), Some(m) if m > prev + MODIFIED_MTIME_EPSILON),
+                matches!(queries::file_mtime_secs(abs), Some(m) if mtime_differs(m, prev)),
             ),
         };
         if !is_added && !is_modified {
             continue;
         }
+        // F3: a file written while we read it may hand us its old text with
+        // its new mtime — which would stamp the old text as current. Leave a
+        // file whose mtime moved during the read to the next heal.
+        let mtime_before = queries::file_mtime_secs(abs);
         match backend.read(rel).await {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(content) => {
-                    affected.push((
-                        abs.clone(),
-                        content,
-                        is_added,
-                        queries::file_mtime_secs(abs),
-                    ));
+                    let mtime_after = queries::file_mtime_secs(abs);
+                    if mtime_before != mtime_after {
+                        tracing::debug!(%rel, "graph: note changed while being read; next heal");
+                        continue;
+                    }
+                    affected.push((abs.clone(), content, is_added, mtime_after));
                 }
-                Err(_) => tracing::warn!(%rel, "graph: added/modified note is not UTF-8; skipped"),
+                Err(_) if loud => {
+                    tracing::warn!(%rel, "graph: added/modified note is not UTF-8; skipped")
+                }
+                Err(_) => tracing::debug!(%rel, "graph: added/modified note is not UTF-8; skipped"),
             },
-            Err(e) => tracing::warn!(error = %e, %rel, "graph: could not read added/modified note"),
+            Err(e) if loud => {
+                tracing::warn!(error = %e, %rel, "graph: could not read added/modified note")
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, %rel, "graph: could not read added/modified note")
+            }
         }
     }
 
@@ -1129,12 +1335,17 @@ async fn reconcile_added_and_modified_notes(
         }
     };
     affected.retain(|(abs, _, was_added, observed_mtime)| {
+        // F3: the file must still be what we read — indexing stamps its
+        // CURRENT mtime, so a later write would be stamped over our old text.
+        if queries::file_mtime_secs(abs) != *observed_mtime {
+            return false;
+        }
         let id = queries::note_id_from_abs_path(abs, roost_path);
         if *was_added {
             return !current.contains_key(&id);
         }
         match (current.get(&id), observed_mtime) {
-            (Some(prev), Some(observed)) => *observed > *prev + MODIFIED_MTIME_EPSILON,
+            (Some(prev), Some(observed)) => mtime_differs(*observed, *prev),
             _ => false,
         }
     });
@@ -1169,9 +1380,19 @@ async fn reconcile_added_and_modified_notes(
 
     let mut added = 0usize;
     let mut modified = 0usize;
-    for (abs, content, was_added, _) in &affected {
+    for (abs, content, was_added, observed_mtime) in &affected {
         let note_id = queries::note_id_from_abs_path(abs, roost_path);
-        match queries::index_note_full_with_resolver(db, roost_path, abs, content, &mut resolver) {
+        // F3: stamp the mtime the file had when it was READ (not re-stat'd
+        // now), so a write landing after the re-check above leaves this row
+        // stamped older than the file and the next heal picks it up.
+        match queries::index_note_full_at_mtime(
+            db,
+            roost_path,
+            abs,
+            content,
+            &mut resolver,
+            *observed_mtime,
+        ) {
             Err(e) => {
                 tracing::warn!(error = %e, %note_id, "graph: added/modified index failed");
                 // Never leave a possibly-stale snapshot behind an error that
@@ -1188,6 +1409,12 @@ async fn reconcile_added_and_modified_notes(
             }
             Ok(_) => {}
         }
+        // A note indexed here (synced in, or edited off-app) may carry new or
+        // moved reminders; arm them now, as a save does, instead of waiting
+        // for the next launch's full sweep. Scoped to this note, cheap.
+        db_state
+            .notification_scheduler
+            .reschedule_for_note(db, &note_id);
         if *was_added {
             added += 1;
         } else {
@@ -1259,6 +1486,13 @@ pub async fn index_health_text(app: &AppHandle) -> String {
     } else {
         let _ = writeln!(out, "- last heal: none this session");
     }
+    let periodic = db_state.periodic_heal_fixed.load(Ordering::Relaxed);
+    if periodic > 0 {
+        let _ = writeln!(
+            out,
+            "- periodic heal: {periodic} notes indexed late this session (missed by the live path)"
+        );
+    }
 
     // Best-effort live disk drift — a path-only walk (no content reads).
     match (roost_path.as_ref(), roost_fs.current().await) {
@@ -1288,11 +1522,11 @@ pub async fn index_health_text(app: &AppHandle) -> String {
                             let id = queries::note_id_from_abs_path(abs, rp);
                             matches!(
                                 (stored.get(&id), queries::file_mtime_secs(abs)),
-                                (Some(&prev), Some(m)) if m > prev + MODIFIED_MTIME_EPSILON
+                                (Some(&prev), Some(m)) if mtime_differs(m, prev)
                             )
                         })
                         .count();
-                    let _ = writeln!(out, "- stale (disk newer than index): {stale}");
+                    let _ = writeln!(out, "- stale (disk differs from index): {stale}");
                 }
                 Err(e) => {
                     let _ = writeln!(out, "- disk walk failed: {e}");
@@ -1314,15 +1548,95 @@ pub async fn index_health_text(app: &AppHandle) -> String {
 /// `queries::index_note` does. The cache is built lazily on the first
 /// call after roost open and mutated incrementally when a previously
 /// unseen note id appears.
+///
+/// `content` was read (or written) by the frontend EARLIER — after a sync
+/// write, `NoteWritten` → `readFile` → `indexNote`, and those handlers are not
+/// ordered per note. So the row is stamped by [`stamp_for_indexed_text`]: the
+/// file's mtime only when the file still holds exactly this text, else a stamp
+/// older than the file so the next heal re-indexes what is on disk. Stamping
+/// the file's current mtime on older text made the row look current to every
+/// heal, for good (security review L1 follow-up, 2026-12-13).
 #[tauri::command]
 #[specta::specta]
 pub async fn index_note(
     path: String,
     content: String,
     db_state: State<'_, GraphDb>,
+    fs_state: State<'_, crate::commands::files::RoostFsState>,
 ) -> Result<IndexNoteResponse, String> {
     validate_graph_path(&path)?;
-    index_note_internal(&path, &content, &db_state)
+    let backend = fs_state.current().await;
+    let stamp = stamp_for_indexed_text(backend.as_deref(), &path, &content).await;
+    drop(backend);
+    index_note_internal_at(&path, &content, &db_state, stamp)
+}
+
+/// Re-check a stamp decided earlier, just before it is written (under the
+/// index's lock): if the file's mtime has moved since, a newer write landed
+/// after the text was read, so stamp the row older than the file and the next
+/// heal re-indexes it. The twin of the heals' under-lock re-check. A stamp
+/// that is already stale stays stale; `None` (can't stat) stays `None`.
+pub(crate) fn restamp_if_moved(abs: &str, stamp: Option<f64>) -> Option<f64> {
+    let stamp = stamp?;
+    match queries::file_mtime_secs(abs) {
+        // A "current" stamp equals the file's mtime; a stale one is exactly
+        // mtime − (ε+1), which this reproduces for an unchanged file.
+        Some(now) if now != stamp => Some(now - (MODIFIED_MTIME_EPSILON + 1.0)),
+        // Unchanged, or gone (the purge handles a deleted note).
+        _ => Some(stamp),
+    }
+}
+
+/// The mtime to stamp for a note the cold walk read: its current mtime
+/// when that still equals the mtime taken just before the walk read it (the
+/// row then holds that version's text), else a stamp older than the file by
+/// more than [`MODIFIED_MTIME_EPSILON`], so the next heal re-indexes it — the
+/// file changed after (or while) it was read. Clock-independent, so a write
+/// that kept an older mtime (iCloud, Syncthing) is caught too. `None` (can't
+/// stat) stays `None`.
+pub(crate) fn stamp_for_walked_text(current: Option<f64>, before_read: Option<f64>) -> Option<f64> {
+    let current = current?;
+    if before_read == Some(current) {
+        Some(current)
+    } else {
+        Some(current - (MODIFIED_MTIME_EPSILON + 1.0))
+    }
+}
+
+/// The mtime to stamp on an index row built from `content`, which the caller
+/// read from (or wrote to) `abs` EARLIER, outside any lock.
+///
+/// - The file still holds exactly `content` and did not change while we
+///   checked: its mtime (the row is current).
+/// - Otherwise (a newer write landed, the file is gone, or it can't be read
+///   back): a stamp just older than the file — by more than
+///   [`MODIFIED_MTIME_EPSILON`] — so the next heal sees "modified" and
+///   re-indexes the text on disk. The newer write's own event usually fixes
+///   the row first; this makes the outcome correct even when that event is
+///   lost or its handler finishes first.
+/// - `None` when the file can't be stat'ed (Android SAF): the index falls
+///   back to now(), as before.
+///
+/// Reads through the roost backend (symlink-safe), never raw fs.
+pub(crate) async fn stamp_for_indexed_text(
+    backend: Option<&dyn crate::roostfs::RoostFs>,
+    abs: &str,
+    content: &str,
+) -> Option<f64> {
+    let before = queries::file_mtime_secs(abs)?;
+    let on_disk = match backend {
+        Some(b) => match crate::commands::files::to_rel(abs, b.root_id().as_str()) {
+            Some(rel) => b.read(&rel).await.ok(),
+            None => None,
+        },
+        None => None,
+    };
+    let after = queries::file_mtime_secs(abs);
+    if after == Some(before) && on_disk.as_deref() == Some(content.as_bytes()) {
+        Some(before)
+    } else {
+        Some(after.unwrap_or(before) - (MODIFIED_MTIME_EPSILON + 1.0))
+    }
 }
 
 /// Purge a note from the graph DB when it was deleted on THIS device via
@@ -1413,6 +1727,16 @@ pub(crate) fn index_note_internal(
     content: &str,
     db_state: &State<'_, GraphDb>,
 ) -> Result<IndexNoteResponse, String> {
+    index_note_internal_at(path, content, db_state, queries::file_mtime_secs(path))
+}
+
+/// [`index_note_internal`] stamping `mtime` (see [`stamp_for_indexed_text`]).
+pub(crate) fn index_note_internal_at(
+    path: &str,
+    content: &str,
+    db_state: &State<'_, GraphDb>,
+    mtime: Option<f64>,
+) -> Result<IndexNoteResponse, String> {
     // DB-2/DB-3: the save path holds the graph mutex across the per-note index
     // transaction and the post-save stats/tasks fold, so block_in_place keeps a
     // slow save from parking the tokio worker and stalling sync/IPC.
@@ -1428,15 +1752,26 @@ pub(crate) fn index_note_internal(
     // of DB work; only the very first save after an invalidation re-reads the
     // roost, once. Residual, by IPC contract: the response still carries the
     // WHOLE task list, so serializing it scales with total tasks (not notes).
-    tokio::task::block_in_place(|| index_note_on_graph(path, content, db_state.inner()))
+    tokio::task::block_in_place(|| index_note_on_graph_at(path, content, db_state.inner(), mtime))
 }
 
 /// The save-path index against a plain `&GraphDb` (so tests can drive the real
 /// hot path without a Tauri `State`).
+#[cfg(test)]
 fn index_note_on_graph(
     path: &str,
     content: &str,
     graph: &GraphDb,
+) -> Result<IndexNoteResponse, String> {
+    index_note_on_graph_at(path, content, graph, queries::file_mtime_secs(path))
+}
+
+/// [`index_note_on_graph`] stamping `mtime`.
+fn index_note_on_graph_at(
+    path: &str,
+    content: &str,
+    graph: &GraphDb,
+    mtime: Option<f64>,
 ) -> Result<IndexNoteResponse, String> {
     let started = std::time::Instant::now();
     let db_guard = graph.db.lock().map_err(|e| format!("Lock error: {e}"))?;
@@ -1453,7 +1788,9 @@ fn index_note_on_graph(
     // links, dangling rows, and — for a brand-new note — the promotion of links
     // that were waiting on it, so their backlinks appear immediately). Also
     // adds this note's id to the cached resolver and patches the stats cache.
-    let outcome = graph.index_note_core(db, roost_root, path, content)?;
+    // The stamp was decided before this lock; a write may have landed since.
+    let mtime = restamp_if_moved(path, mtime);
+    let outcome = graph.index_note_core_at(db, roost_root, path, content, mtime)?;
     let new_id = outcome.note_id.clone();
 
     // IP-A6: only invalidate the algo cache when the save ACTUALLY changed the
@@ -2770,6 +3107,234 @@ mod tests {
         let (added, modified) =
             reconcile_added_and_modified_notes(&f.graph, &f.root, &fs, &pairs).await;
         assert_eq!((added, modified), (0, 0));
+    }
+
+    /// F3 (2026-12-13): a note written while the heal reads it must not be
+    /// indexed with its old text stamped by its new mtime (that would hide
+    /// the new text from every later heal). It is left for the next heal,
+    /// which indexes the new text.
+    #[tokio::test]
+    async fn heal_skips_a_note_written_while_it_was_read() {
+        use crate::roostfs::native::NativeFs;
+
+        let f = fixture();
+        std::fs::write(f.abs("late.md"), "old #stale\n").unwrap();
+        let racing = crate::roostfs::test_support::WrittenDuringRead {
+            inner: NativeFs::new(f.roost.path()),
+            root: f.roost.path().to_path_buf(),
+            target: "late.md".into(),
+            next: "new #fresh\n".into(),
+        };
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&racing)
+            .await
+            .unwrap();
+        let (added, modified) =
+            reconcile_added_and_modified_notes(&f.graph, &f.root, &racing, &pairs).await;
+        assert_eq!(
+            (added, modified),
+            (0, 0),
+            "changed during the read → next heal"
+        );
+        assert!(queries::lookup_note_id_by_path(&f.db, &f.abs("late.md"))
+            .unwrap()
+            .is_none());
+
+        let plain = NativeFs::new(f.roost.path());
+        let (added, modified) =
+            reconcile_added_and_modified_notes(&f.graph, &f.root, &plain, &pairs).await;
+        assert_eq!((added, modified), (1, 0));
+        assert_eq!(
+            queries::get_note_tags(&f.db, &f.id("late.md")).unwrap(),
+            vec!["fresh".to_string()]
+        );
+    }
+
+    /// Security review follow-up (2026-12-13): the live path. After a sync
+    /// write the frontend reads the note, then asks for it to be indexed; the
+    /// handlers are not ordered, so the text can be older than the file by the
+    /// time it is indexed. The row must then be stamped older than the file so
+    /// the heal re-indexes the text on disk. With the old stamp (the file's
+    /// mtime at index time) the heal never saw it again.
+    #[tokio::test]
+    async fn live_index_of_text_older_than_the_file_is_healed() {
+        use crate::roostfs::native::NativeFs;
+
+        let f = fixture();
+        let abs = f.abs("synced.md");
+        std::fs::write(&abs, "v2 #fresh\n").unwrap(); // the newer sync write
+        let backend = NativeFs::new(f.roost.path());
+
+        // The handler that read v1 finishes last.
+        let stamp = stamp_for_indexed_text(Some(&backend), &abs, "v1 #stale\n").await;
+        let disk = queries::file_mtime_secs(&abs).unwrap();
+        assert!(
+            stamp.unwrap() < disk - MODIFIED_MTIME_EPSILON,
+            "stamped stale"
+        );
+        index_note_on_graph_at(&abs, "v1 #stale\n", &f.graph, stamp).expect("index");
+
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&backend)
+            .await
+            .unwrap();
+        let healed = reconcile_added_and_modified_notes(&f.graph, &f.root, &backend, &pairs).await;
+        assert_eq!(healed, (0, 1), "the heal sees it as modified");
+        assert_eq!(
+            queries::get_note_tags(&f.db, &f.id("synced.md")).unwrap(),
+            vec!["fresh".to_string()]
+        );
+
+        // Same text as the file → its real mtime, and the heal leaves it alone.
+        let stamp = stamp_for_indexed_text(Some(&backend), &abs, "v2 #fresh\n").await;
+        assert_eq!(stamp, Some(disk));
+        index_note_on_graph_at(&abs, "v2 #fresh\n", &f.graph, stamp).expect("index");
+        assert_eq!(
+            reconcile_added_and_modified_notes(&f.graph, &f.root, &backend, &pairs).await,
+            (0, 0)
+        );
+    }
+
+    /// 2026-12-13: a newer text written with an OLDER mtime (iCloud /
+    /// Syncthing keep the source device's modified time; a backup restore)
+    /// is still a change. Only "disk newer" used to count.
+    #[tokio::test]
+    async fn heal_reindexes_a_newer_text_written_with_an_older_mtime() {
+        use crate::roostfs::native::NativeFs;
+
+        let f = fixture();
+        f.save("kept.md", "first #one\n");
+        let abs = f.abs("kept.md");
+        std::fs::write(&abs, "second #two\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&abs)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .unwrap();
+
+        let backend = NativeFs::new(f.roost.path());
+        let pairs = crate::roostfs::walk::list_markdown_path_pairs(&backend)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconcile_added_and_modified_notes(&f.graph, &f.root, &backend, &pairs).await,
+            (0, 1)
+        );
+        assert_eq!(
+            queries::get_note_tags(&f.db, &f.id("kept.md")).unwrap(),
+            vec!["two".to_string()]
+        );
+        assert_eq!(
+            reconcile_added_and_modified_notes(&f.graph, &f.root, &backend, &pairs).await,
+            (0, 0),
+            "settles: no re-index loop"
+        );
+    }
+
+    #[test]
+    fn restamp_if_moved_keeps_an_unchanged_stamp_and_stales_a_moved_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.md");
+        std::fs::write(&path, "x").unwrap();
+        let abs = path.to_string_lossy().to_string();
+        let m = queries::file_mtime_secs(&abs).unwrap();
+        assert_eq!(restamp_if_moved(&abs, Some(m)), Some(m), "current stays");
+        let stale = m - (MODIFIED_MTIME_EPSILON + 1.0);
+        assert_eq!(
+            restamp_if_moved(&abs, Some(stale)),
+            Some(stale),
+            "stale stays"
+        );
+        // Decided "current" at an older mtime; the file has moved since.
+        let moved = restamp_if_moved(&abs, Some(m - 10.0)).unwrap();
+        assert!(mtime_differs(m, moved), "now stale: {moved}");
+        assert_eq!(restamp_if_moved(&abs, None), None);
+        let gone = dir.path().join("gone.md").to_string_lossy().to_string();
+        assert_eq!(restamp_if_moved(&gone, Some(5.0)), Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn stamp_for_indexed_text_without_a_backend_or_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let abs = dir.path().join("n.md");
+        std::fs::write(&abs, "x").unwrap();
+        let abs = abs.to_string_lossy().to_string();
+        let disk = queries::file_mtime_secs(&abs).unwrap();
+        // Can't read it back → treat as stale (the heal re-checks; safe side).
+        let stamp = stamp_for_indexed_text(None, &abs, "x").await.unwrap();
+        assert!(stamp < disk - MODIFIED_MTIME_EPSILON);
+        // Can't stat it (SAF-like) → no stamp; the index falls back to now().
+        assert_eq!(
+            stamp_for_indexed_text(None, "content://tree/x.md", "x").await,
+            None
+        );
+    }
+
+    #[test]
+    fn stamp_for_walked_text_marks_notes_that_changed_after_the_read() {
+        assert_eq!(
+            stamp_for_walked_text(Some(900_000.0), Some(900_000.0)),
+            Some(900_000.0),
+            "unchanged since the read → its own mtime"
+        );
+        let later = stamp_for_walked_text(Some(1_000_000.5), Some(900_000.0)).unwrap();
+        assert!(mtime_differs(1_000_000.5, later), "written after: {later}");
+        // A write that kept an OLDER mtime (iCloud, Syncthing) is caught too.
+        let backdated = stamp_for_walked_text(Some(800_000.0), Some(900_000.0)).unwrap();
+        assert!(
+            mtime_differs(800_000.0, backdated),
+            "backdated: {backdated}"
+        );
+        // No pre-read stat → can't prove it's current → stale.
+        let unknown = stamp_for_walked_text(Some(5_000.0), None).unwrap();
+        assert!(mtime_differs(5_000.0, unknown));
+        assert_eq!(stamp_for_walked_text(None, Some(1.0)), None);
+    }
+
+    /// Every launch arms reminders on desktop: the cold path in
+    /// `init_graph`, the warm path at the end of `spawn_warm_heal` — AFTER its
+    /// ghost purge, never in `init_graph`'s warm branch (arming before the
+    /// purge left timers for notes deleted off-app). The warm path skipped it
+    /// entirely until 2026-12-13, so desktop reminders stopped firing after a
+    /// restart. Source-level, because the scheduler needs a live AppHandle.
+    #[test]
+    fn every_launch_arms_reminders_after_the_purge() {
+        let src = include_str!("graph.rs");
+        // A function's text, up to the next top-level item (no brace
+        // counting: the source guards in tests/ count braces, so keep this
+        // test free of them).
+        let body = |sig: &str| -> &str {
+            let start = src.find(sig).expect("function") + 1;
+            let len = ["\npub ", "\nfn ", "\nasync fn ", "\n#[", "\n///"]
+                .iter()
+                .filter_map(|m| src[start..].find(m))
+                .min()
+                .expect("an item after it");
+            &src[start..start + len]
+        };
+        let needle = "notification_scheduler.reschedule_all(";
+        assert_eq!(
+            body("pub async fn init_graph(").matches(needle).count(),
+            1,
+            "cold path only; the warm branch arms in spawn_warm_heal"
+        );
+        let heal = body("fn spawn_warm_heal(");
+        let purge = heal.find("reconcile_deleted_notes(").expect("purge");
+        let arm = heal.find(needle).expect("warm heal arms reminders");
+        assert!(arm > purge, "armed after the ghost purge");
+    }
+
+    #[test]
+    fn record_periodic_fix_accumulates() {
+        let g = GraphDb::new();
+        g.record_periodic_fix(2);
+        g.record_periodic_fix(3);
+        assert_eq!(g.periodic_heal_fixed.load(Ordering::Relaxed), 5);
+        g.clear_for_roost_switch();
+        assert_eq!(
+            g.periodic_heal_fixed.load(Ordering::Relaxed),
+            0,
+            "a roost switch starts the count over"
+        );
     }
 
     /// A brand-new note must show up immediately (and promote the links that

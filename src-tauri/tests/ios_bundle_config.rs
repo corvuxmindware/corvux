@@ -183,3 +183,223 @@ fn info_plist_declares_bonjour_service_for_lan_sync() {
         "NSBonjourServices must list `_corvux-sync._tcp` to match the mDNS SERVICE_TYPE"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Local-network prompt: one truthful sentence, identical everywhere it lives.
+// ---------------------------------------------------------------------------
+
+fn src_tauri() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// The `<string>` that follows `<key>{key}</key>` in a plist, XML-decoded.
+fn plist_string(xml: &str, key: &str) -> String {
+    let after = xml
+        .split(&format!("<key>{key}</key>"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("plist lacks <key>{key}</key>"));
+    let body = after
+        .trim_start()
+        .strip_prefix("<string>")
+        .unwrap_or_else(|| panic!("{key} is not a <string>"));
+    unescape_xml(&body[..body.find("</string>").expect("unterminated <string>")])
+}
+
+/// The `<string>` entries of the `<array>` that follows `<key>{key}</key>`.
+fn plist_string_array(xml: &str, key: &str) -> Vec<String> {
+    let after = xml
+        .split(&format!("<key>{key}</key>"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("plist lacks <key>{key}</key>"));
+    let body = after
+        .trim_start()
+        .strip_prefix("<array>")
+        .unwrap_or_else(|| panic!("{key} is not an <array>"));
+    let body = &body[..body.find("</array>").expect("unterminated <array>")];
+    body.split("<string>")
+        .skip(1)
+        .map(|chunk| unescape_xml(&chunk[..chunk.find("</string>").expect("unterminated entry")]))
+        .collect()
+}
+
+/// A `Key: "value"` line of project.yml's `info.properties`.
+fn yml_quoted(yml: &str, key: &str) -> String {
+    let line = yml
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{key}:")))
+        .unwrap_or_else(|| panic!("project.yml lacks {key}"));
+    let value = line.split_once(':').expect("key: value").1.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("{key} must be a double-quoted YAML string"));
+    value.replace("\\\"", "\"")
+}
+
+/// `sync::discovery::mdns::SERVICE_TYPE` minus the `.local.` domain — the form
+/// `NSBonjourServices` wants. Read from the source so a rename there fails here.
+fn mdns_service_type() -> String {
+    let src = fs::read_to_string(src_tauri().join("src/sync/discovery/mdns.rs")).expect("mdns.rs");
+    let line = src
+        .lines()
+        .find(|l| l.contains("pub const SERVICE_TYPE"))
+        .expect("mdns.rs must declare SERVICE_TYPE");
+    let value = line.split('"').nth(1).expect("SERVICE_TYPE literal");
+    value
+        .strip_suffix(".local.")
+        .unwrap_or_else(|| panic!("SERVICE_TYPE `{value}` must end in .local."))
+        .to_string()
+}
+
+/// The prompt a user reads on the first LAN access. It used to promise that
+/// "no traffic leaves the network" on "the same Wi-Fi" — false, because the
+/// engine also dials directly over the internet (NAT punching) and, only when
+/// the user opts in, through encrypted forwarding or an offline queue. The
+/// iPhone, iPad and Mac prompts must be one sentence that stays true.
+#[test]
+fn local_network_prompt_is_identical_everywhere_and_stays_true() {
+    const PROMPT: &str =
+        "Corvux uses your local network to find your other devices and sync notes directly with them.";
+    let ios =
+        fs::read_to_string(apple_dir().join("corvux_iOS/Info.plist")).expect("iOS Info.plist");
+    let shared = fs::read_to_string(src_tauri().join("Info.plist")).expect("shared Info.plist");
+    let yml = fs::read_to_string(apple_dir().join("project.yml")).expect("project.yml");
+
+    let sources = [
+        (
+            "corvux_iOS/Info.plist",
+            plist_string(&ios, "NSLocalNetworkUsageDescription"),
+        ),
+        (
+            "src-tauri/Info.plist",
+            plist_string(&shared, "NSLocalNetworkUsageDescription"),
+        ),
+        (
+            "project.yml",
+            yml_quoted(&yml, "NSLocalNetworkUsageDescription"),
+        ),
+    ];
+    for (name, text) in &sources {
+        assert_eq!(
+            text, PROMPT,
+            "{name}: the local-network prompt must be the agreed sentence, byte for byte \
+             (a regen or a one-file edit would otherwise make iOS and macOS disagree)"
+        );
+        let lower = text.to_lowercase();
+        for stale in [
+            "no traffic leaves",
+            "same wi-fi",
+            "same wifi",
+            "never leaves",
+        ] {
+            assert!(
+                !lower.contains(stale),
+                "{name}: prompt must not promise `{stale}` — cross-network sync is possible"
+            );
+        }
+    }
+}
+
+#[test]
+fn bonjour_service_matches_the_mdns_service_type_in_every_apple_config() {
+    let want = vec![mdns_service_type()];
+    let ios =
+        fs::read_to_string(apple_dir().join("corvux_iOS/Info.plist")).expect("iOS Info.plist");
+    let shared = fs::read_to_string(src_tauri().join("Info.plist")).expect("shared Info.plist");
+    assert_eq!(
+        plist_string_array(&ios, "NSBonjourServices"),
+        want,
+        "iOS Info.plist"
+    );
+    assert_eq!(
+        plist_string_array(&shared, "NSBonjourServices"),
+        want,
+        "src-tauri/Info.plist"
+    );
+
+    let yml = fs::read_to_string(apple_dir().join("project.yml")).expect("project.yml");
+    let line = yml
+        .lines()
+        .find(|l| l.trim_start().starts_with("NSBonjourServices:"))
+        .expect("project.yml lacks NSBonjourServices");
+    assert!(
+        line.contains(&format!("[{}]", want[0])),
+        "project.yml NSBonjourServices must be exactly [{}], got `{}`",
+        want[0],
+        line.trim()
+    );
+}
+
+/// I01 (2026-12-21): the native iOS publisher is a fourth place the service
+/// type lives. It must register the SAME type as the Rust `mdns-sd` path and
+/// as `NSBonjourServices` above, or an iPhone advertises something neither
+/// Windows, Android nor Mac browses for. NetService wants the trailing dot.
+#[test]
+fn native_bonjour_publisher_registers_the_mdns_service_type() {
+    let want = mdns_service_type();
+    let swift = fs::read_to_string(
+        src_tauri().join("plugins/tauri-plugin-ios-bonjour/ios/Sources/IosBonjourPlugin.swift"),
+    )
+    .expect("IosBonjourPlugin.swift");
+    let declared: Vec<&str> = swift
+        .lines()
+        .filter(|l| l.contains("private static let type = "))
+        .collect();
+    assert_eq!(
+        declared.len(),
+        1,
+        "the publisher declares its service type exactly once"
+    );
+    assert_eq!(
+        declared[0].trim(),
+        format!("private static let type = \"{want}.\""),
+        "the Swift publisher must advertise `{want}.`"
+    );
+    assert!(
+        swift.contains("private static let domain = \"local.\""),
+        "the advert is link-local only: never a wide-area domain"
+    );
+}
+
+/// The multicast entitlement is requested from Apple per app and must exist in
+/// the provisioning profile before it appears here (Xcode rejects an
+/// entitlement the profile does not carry). Until then the file stays empty and
+/// says why; this pins the explanation so nobody "fixes" it by adding the key.
+#[test]
+fn ios_entitlements_do_not_claim_multicast_until_the_profile_carries_it() {
+    let xml = fs::read_to_string(apple_dir().join("corvux_iOS/corvux_iOS.entitlements"))
+        .expect("entitlements");
+    let body = xml.split("-->").last().expect("entitlements body");
+    // Allowlist, like the macOS `entitlements_grant_mic_and_camera_and_nothing_dangerous`:
+    // today the file is an empty `<dict/>`; the only keys that may appear without
+    // a deliberate change to this test are the optional iCloud ones the file's own
+    // comment anticipates (pick an iCloud Drive roost folder).
+    const ALLOWED: [&str; 3] = [
+        "com.apple.developer.icloud-services",
+        "com.apple.developer.icloud-container-identifiers",
+        "com.apple.developer.ubiquity-container-identifiers",
+    ];
+    for key in body.split("<key>").skip(1) {
+        let key = key.split("</key>").next().unwrap_or("");
+        assert!(
+            ALLOWED.contains(&key),
+            "corvux_iOS.entitlements declares `{key}`: add it to ALLOWED in this test only after \
+             the provisioning profile carries it and it has been reviewed"
+        );
+    }
+    assert!(
+        !body.contains("com.apple.developer.networking.multicast"),
+        "corvux_iOS.entitlements must not declare the multicast entitlement until the \
+         provisioning profile carries it (Xcode rejects an entitlement the profile lacks); \
+         update this test in the same change that adds the capability. Other entitlements \
+         (iCloud, App Groups) are fine."
+    );
+}

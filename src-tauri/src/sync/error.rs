@@ -205,6 +205,18 @@ pub enum EngineError {
     #[error("not connected to any peer")]
     NotConnected,
 
+    /// A connection attempt to this peer is already running. The new call was
+    /// skipped, so it must NOT be reported as a connection.
+    #[error("a connection attempt to this peer is already in progress")]
+    DialInProgress,
+
+    /// A session with this peer is already live, so the new call dialled and
+    /// verified NOTHING. Distinct from `Ok` on purpose: callers treat `Ok` as
+    /// "this call authenticated the peer" (the pairing IPC persists the
+    /// ticket it was handed on it), which would store an unverified ticket.
+    #[error("already connected to this peer")]
+    AlreadyConnected,
+
     #[error("peer control channel full (peer wedged or slow)")]
     ChannelFull,
 
@@ -250,6 +262,9 @@ pub enum SyncErrorKind {
     Disabled,
     AlreadyRunning,
     NotConnected,
+    /// A session with this peer is already live; the call dialled nothing.
+    /// Not retryable: calling again changes nothing.
+    AlreadyConnected,
     PeerNotFound,
     UnsupportedOnMobile,
     Discovery,
@@ -344,6 +359,7 @@ impl SyncCommandError {
             SyncErrorKind::Disabled => "disabled",
             SyncErrorKind::AlreadyRunning => "already_running",
             SyncErrorKind::NotConnected => "not_connected",
+            SyncErrorKind::AlreadyConnected => "already_connected",
             SyncErrorKind::PeerNotFound => "peer_not_found",
             SyncErrorKind::UnsupportedOnMobile => "unsupported_on_mobile",
             SyncErrorKind::Discovery => "discovery",
@@ -415,6 +431,8 @@ impl From<SyncError> for SyncCommandError {
                 EngineError::Disabled => SyncErrorKind::Disabled,
                 EngineError::AlreadyRunning => SyncErrorKind::AlreadyRunning,
                 EngineError::NotConnected => SyncErrorKind::NotConnected,
+                EngineError::DialInProgress => SyncErrorKind::NotConnected,
+                EngineError::AlreadyConnected => SyncErrorKind::AlreadyConnected,
                 // Transient peer backpressure. Handled internally (fan-out
                 // records a durable outbox intent), never surfaced as a
                 // command error; map to the nearest connectivity kind.
@@ -518,6 +536,17 @@ mod sync_command_error_tests {
             EngineError::NotConnected.into(),
             SyncErrorKind::NotConnected,
         );
+    }
+
+    /// Review 2026-12-20 (#5): "already connected" is its own kind — not
+    /// `NotConnected` (the peer IS connected) and never retryable.
+    #[test]
+    fn maps_already_connected_and_it_is_not_retryable() {
+        assert_maps(
+            EngineError::AlreadyConnected.into(),
+            SyncErrorKind::AlreadyConnected,
+        );
+        assert!(!SyncErrorKind::AlreadyConnected.retryable());
     }
 
     #[test]

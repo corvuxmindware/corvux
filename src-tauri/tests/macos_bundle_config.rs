@@ -70,3 +70,53 @@ fn tauri_conf_references_the_macos_entitlements() {
          or the entitlements never reach codesign"
     );
 }
+
+/// macOS 15+ applies Local Network privacy. Without a purpose string the prompt
+/// is blank, and without `NSBonjourServices` the LAN service type is undeclared.
+/// macOS needs no multicast entitlement (that is an iOS-only restriction).
+#[test]
+fn info_plist_declares_local_network_purpose_and_bonjour_service() {
+    let xml = fs::read_to_string(src_tauri().join("Info.plist")).expect("Info.plist");
+
+    let after = xml
+        .split("<key>NSLocalNetworkUsageDescription</key>")
+        .nth(1)
+        .expect("Info.plist must declare NSLocalNetworkUsageDescription (macOS 15+ Local Network prompt)");
+    let prompt = after
+        .trim_start()
+        .strip_prefix("<string>")
+        .and_then(|s| s.split("</string>").next())
+        .expect("NSLocalNetworkUsageDescription must be a <string>");
+    assert!(
+        prompt.to_lowercase().contains("local network") && prompt.contains("other devices"),
+        "the prompt must say what it is for: {prompt}"
+    );
+
+    let src = fs::read_to_string(src_tauri().join("src/sync/discovery/mdns.rs")).expect("mdns.rs");
+    let service = src
+        .lines()
+        .find(|l| l.contains("pub const SERVICE_TYPE"))
+        .and_then(|l| l.split('"').nth(1))
+        .and_then(|v| v.strip_suffix(".local."))
+        .expect("mdns.rs SERVICE_TYPE must end in .local.");
+    let bonjour = xml
+        .split("<key>NSBonjourServices</key>")
+        .nth(1)
+        .and_then(|s| s.split("</array>").next())
+        .expect("Info.plist must declare NSBonjourServices");
+    assert!(
+        bonjour.contains(&format!("<string>{service}</string>")),
+        "NSBonjourServices must list `{service}` (the mDNS SERVICE_TYPE); got {bonjour}"
+    );
+}
+
+#[test]
+fn macos_needs_no_multicast_entitlement() {
+    let xml =
+        fs::read_to_string(src_tauri().join("Entitlements.plist")).expect("Entitlements.plist");
+    assert!(
+        !xml.contains("<key>com.apple.developer.networking.multicast</key>"),
+        "the multicast entitlement is iOS-only; on macOS it would need a provisioning profile \
+         and breaks the Developer ID build"
+    );
+}

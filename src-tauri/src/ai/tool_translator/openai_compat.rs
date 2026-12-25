@@ -83,7 +83,23 @@ pub struct OpenAiToolsMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<OpenAiOutgoingToolCall>,
+    /// OpenRouter only: the `reasoning_details` the model streamed with this
+    /// assistant turn, sent back unchanged (see [`REASONING_DETAILS_KEY`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_details: Option<serde_json::Value>,
 }
+
+/// `provider_metadata` key (on a turn's FIRST tool call) holding the
+/// `reasoning_details` array an OpenRouter model streamed with that turn.
+///
+/// OpenRouter: "Pass the full reasoning_details block" back on the assistant
+/// message, and "you cannot rearrange or modify the sequence of these blocks";
+/// preserving them "is useful specifically for tool calling". Gemini 3 behind
+/// OpenRouter carries its mandatory thought signatures there, so dropping it
+/// can fail the next request of a tool loop. Only OpenRouter gets it back
+/// ([`build_openai_messages_with_reasoning`]); OpenAI direct and Ollama never
+/// see the field.
+pub const REASONING_DETAILS_KEY: &str = "openrouter_reasoning_details";
 
 #[derive(Serialize)]
 pub struct OpenAiOutgoingToolCall {
@@ -128,14 +144,30 @@ pub struct ToolsDelta {
     pub content: Option<String>,
     #[serde(default, rename = "tool_calls")]
     pub tool_calls: Vec<ToolsDeltaCall>,
+    /// OpenRouter's streamed reasoning pieces. `null` and absent both read
+    /// as empty.
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
+    pub reasoning_details: Vec<serde_json::Value>,
+}
+
+/// `null` → empty, so a `"reasoning_details": null` chunk still parses (a
+/// failed parse drops the WHOLE chunk, text and tool calls included).
+fn null_as_empty_vec<'de, D>(d: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Debug)]
 pub struct ToolsDeltaCall {
-    /// Index into the parallel-tool-calls array. Required by the
-    /// streaming protocol so accumulator state can be keyed correctly
-    /// when the model emits N calls interleaved.
-    pub index: usize,
+    /// Index into the parallel-tool-calls array, keying the accumulator when
+    /// the model emits N calls interleaved. OpenAI always sends it; it is
+    /// optional here because a chunk that fails to parse is dropped whole —
+    /// a shim that omits `index` would otherwise lose its tool calls silently.
+    /// A missing index is resolved by the stream consumer.
+    #[serde(default)]
+    pub index: Option<usize>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -197,6 +229,23 @@ pub fn build_openai_messages(
     system: Option<String>,
     messages: &[ChatMessage],
 ) -> Vec<OpenAiToolsMessage> {
+    build_messages(system, messages, false)
+}
+
+/// [`build_openai_messages`] plus each tool turn's captured
+/// `reasoning_details` (see [`REASONING_DETAILS_KEY`]). OpenRouter only.
+pub fn build_openai_messages_with_reasoning(
+    system: Option<String>,
+    messages: &[ChatMessage],
+) -> Vec<OpenAiToolsMessage> {
+    build_messages(system, messages, true)
+}
+
+fn build_messages(
+    system: Option<String>,
+    messages: &[ChatMessage],
+    replay_reasoning: bool,
+) -> Vec<OpenAiToolsMessage> {
     let mut out: Vec<OpenAiToolsMessage> = Vec::with_capacity(messages.len() + 1);
     if let Some(ctx) = system {
         if !ctx.is_empty() {
@@ -206,6 +255,7 @@ pub fn build_openai_messages(
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning_details: None,
             });
         }
     }
@@ -217,6 +267,7 @@ pub fn build_openai_messages(
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning_details: None,
             }),
             ChatRole::Model => {
                 let calls: Vec<OpenAiOutgoingToolCall> = m
@@ -240,6 +291,16 @@ pub fn build_openai_messages(
                     name: None,
                     tool_call_id: None,
                     tool_calls: calls,
+                    reasoning_details: if replay_reasoning {
+                        m.tool_calls
+                            .first()
+                            .and_then(|c| c.provider_metadata.as_ref())
+                            .and_then(|v| v.get(REASONING_DETAILS_KEY))
+                            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                            .cloned()
+                    } else {
+                        None
+                    },
                 });
             }
             ChatRole::Tool => out.push(OpenAiToolsMessage {
@@ -248,6 +309,7 @@ pub fn build_openai_messages(
                 name: m.tool_name.clone(),
                 tool_call_id: m.tool_use_id.clone(),
                 tool_calls: Vec::new(),
+                reasoning_details: None,
             }),
         }
     }
@@ -425,5 +487,38 @@ mod tests {
             !json.contains("temperature"),
             "no temperature for GPT-5.x: {json}"
         );
+    }
+
+    #[test]
+    fn reasoning_details_go_back_to_openrouter_only() {
+        let call = ProtoToolCall {
+            id: "c1".into(),
+            name: "roost_search".into(),
+            args: json!({"query":"x"}),
+            provider_metadata: Some(json!({
+                REASONING_DETAILS_KEY: [{"type":"reasoning.encrypted","index":0,"data":"SIG"}]
+            })),
+        };
+        let history = vec![
+            ChatMessage::user("q"),
+            ChatMessage::model_with_tools("", vec![call]),
+            ChatMessage::tool_response("c1", "roost_search", "{}"),
+        ];
+        let with =
+            serde_json::to_value(build_openai_messages_with_reasoning(None, &history)).unwrap();
+        assert_eq!(with[1]["reasoning_details"][0]["data"], "SIG", "{with}");
+        // OpenAI direct / Ollama never get the field (an unknown field can be a 400).
+        let without = serde_json::to_value(build_openai_messages(None, &history)).unwrap();
+        assert!(
+            without
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.get("reasoning_details").is_none()),
+            "{without}"
+        );
+        // Turns without captured reasoning carry no field either.
+        assert!(with[0].get("reasoning_details").is_none());
+        assert!(with[2].get("reasoning_details").is_none());
     }
 }

@@ -133,4 +133,29 @@ describe("H-6 — note sync-failure tracking", () => {
     expect(syncStatusStore.noteSyncFailures["x.md"]).toBeUndefined();
     expect(syncStatusStore.noteSyncFailures["y.md"]).toBeDefined();
   });
+
+  // Review 2026-12-13 finding 3: the engine reports the NFC name, the file tree
+  // can hold the decomposed spelling. The lookup must find the failure either way.
+  it("finds a failure by either Unicode spelling of the note name", () => {
+    emit({ kind: "note_sync_failed", path: "caf\u00e9.md", reason: "write error" });
+    expect(syncStatusStore.noteSyncFailureFor("caf\u00e9.md")).toBeDefined();
+    expect(syncStatusStore.noteSyncFailureFor("cafe\u0301.md")).toBeDefined();
+    emit({ kind: "note_written", path: "cafe\u0301.md" });
+    expect(syncStatusStore.noteSyncFailureFor("caf\u00e9.md")).toBeUndefined();
+  });
+
+  // Audit 2026-12-13 (L3): a local write's `note_written` carries the ABSOLUTE exact
+  // path; it must clear a failure recorded under the relative NFC name, and the
+  // sidebar's absolute tree path must find it.
+  it("clears and finds a failure through an absolute path under the roost", () => {
+    emit({ kind: "note_sync_failed", path: "docs/caf\u00e9.md", reason: "write error" });
+    expect(syncStatusStore.noteSyncFailureFor("/roost/docs/cafe\u0301.md")).toBeDefined();
+    emit({ kind: "note_written", path: "/roost/docs/cafe\u0301.md" });
+    expect(syncStatusStore.noteSyncFailureFor("docs/caf\u00e9.md")).toBeUndefined();
+  });
+
+  it("understands Windows separators in an absolute tree path", () => {
+    emit({ kind: "note_sync_failed", path: "w/x.md", reason: "e" });
+    expect(syncStatusStore.noteSyncFailureFor("/roost\\w\\x.md")).toBeDefined();
+  });
 });

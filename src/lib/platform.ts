@@ -48,3 +48,12 @@ export function isAndroid(): boolean {
 export function isMacOS(): boolean {
   return _isMacOS;
 }
+
+/**
+ * Marks the page as a phone or tablet (`<html data-mobile>`) so global.css
+ * can tell one from a narrow desktop window. Screen width can't: a phone
+ * held sideways and every tablet are wide, yet have the floating bars.
+ */
+export function markMobilePage(): void {
+  if (_isMobile) document.documentElement.dataset.mobile = "";
+}

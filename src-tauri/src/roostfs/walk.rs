@@ -17,6 +17,7 @@
 //! initialize" is a brief banner instead of a standing complaint.
 
 use futures_util::stream::{self, StreamExt};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,9 @@ pub(crate) fn is_markdown_path(path: &std::path::Path) -> bool {
 struct CacheEntry {
     roost_path: String,
     walked_at: Instant,
+    /// Each file's mtime just BEFORE the walk read it (absent when it can't
+    /// be stat'ed, e.g. SAF). See [`collect_markdown_cached_with_mtimes`].
+    read_mtimes: Arc<HashMap<String, f64>>,
     files: Arc<Vec<(String, String)>>,
 }
 
@@ -104,6 +108,22 @@ pub async fn collect_markdown_cached(
     fs: &dyn RoostFs,
     roost_path: &str,
 ) -> Result<Arc<Vec<(String, String)>>, String> {
+    collect_markdown_cached_with_mtimes(fs, roost_path)
+        .await
+        .map(|(files, _)| files)
+}
+
+/// [`collect_markdown_cached`] plus each file's mtime taken just BEFORE its
+/// text was read (keyed by the same full path). The cold index stamps a file
+/// whose mtime still equals that value with it, and any other file older
+/// than itself so the next heal re-indexes it: it changed after (or while)
+/// the walk read it. Clock-independent — unlike comparing with the walk's
+/// start time, it also catches a write that kept an older mtime (iCloud,
+/// Syncthing). See `commands::graph::stamp_for_walked_text`.
+pub async fn collect_markdown_cached_with_mtimes(
+    fs: &dyn RoostFs,
+    roost_path: &str,
+) -> Result<(Arc<Vec<(String, String)>>, Arc<HashMap<String, f64>>), String> {
     {
         let guard = cache_slot()
             .lock()
@@ -115,26 +135,38 @@ pub async fn collect_markdown_cached(
                     files = entry.files.len(),
                     "walk: cache hit"
                 );
-                return Ok(entry.files.clone());
+                return Ok((entry.files.clone(), entry.read_mtimes.clone()));
             }
         }
     }
 
-    let files = collect_markdown(fs).await?;
+    let (files, read_mtimes) = collect_markdown_with_mtimes(fs).await?;
     let arc = Arc::new(files);
+    let read_mtimes = Arc::new(read_mtimes);
 
     if let Ok(mut guard) = cache_slot().lock() {
         *guard = Some(CacheEntry {
             roost_path: roost_path.to_string(),
             walked_at: Instant::now(),
+            read_mtimes: read_mtimes.clone(),
             files: arc.clone(),
         });
     }
 
-    Ok(arc)
+    Ok((arc, read_mtimes))
 }
 
 pub async fn collect_markdown(fs: &dyn RoostFs) -> Result<Vec<(String, String)>, String> {
+    collect_markdown_with_mtimes(fs)
+        .await
+        .map(|(files, _)| files)
+}
+
+/// [`collect_markdown`] plus each file's mtime taken just before its read
+/// (see [`collect_markdown_cached_with_mtimes`]).
+pub async fn collect_markdown_with_mtimes(
+    fs: &dyn RoostFs,
+) -> Result<(Vec<(String, String)>, HashMap<String, f64>), String> {
     // Phase 1: ask the backend for every descendant in one bulk call.
     // `NativeFs` falls back to the trait's default `list()` recursion
     // (which is fine — `read_dir` is microsecond-cheap). `SafFs`
@@ -151,22 +183,25 @@ pub async fn collect_markdown(fs: &dyn RoostFs) -> Result<Vec<(String, String)>,
     // borrow-across-await drama.
     let display_root = fs.display_root().to_string();
     let mut results: Vec<(String, String)> = Vec::with_capacity(paths.len());
+    let mut read_mtimes: HashMap<String, f64> = HashMap::with_capacity(paths.len());
 
     let mut stream = stream::iter(paths.into_iter().map(|rel_path| {
         let root = display_root.clone();
         async move {
+            let full = format!(
+                "{}/{}",
+                root.trim_end_matches(['/', '\\']),
+                rel_path.trim_start_matches('/')
+            );
+            // Taken BEFORE the read: a write after it moves the mtime.
+            let mtime = crate::db::queries::file_mtime_secs(&full);
             let bytes = fs
                 .read(&rel_path)
                 .await
                 .map_err(|e| format!("read {rel_path}: {e}"))?;
             let content =
                 String::from_utf8(bytes).map_err(|e| format!("non-UTF8 {rel_path}: {e}"))?;
-            let full = format!(
-                "{}/{}",
-                root.trim_end_matches(['/', '\\']),
-                rel_path.trim_start_matches('/')
-            );
-            Ok::<_, String>((full, content))
+            Ok::<_, String>((full, content, mtime))
         }
     }))
     .buffer_unordered(READ_CONCURRENCY);
@@ -181,7 +216,12 @@ pub async fn collect_markdown(fs: &dyn RoostFs) -> Result<Vec<(String, String)>,
     let mut skipped = 0usize;
     while let Some(res) = stream.next().await {
         match res {
-            Ok(pair) => results.push(pair),
+            Ok((full, content, mtime)) => {
+                if let Some(m) = mtime {
+                    read_mtimes.insert(full.clone(), m);
+                }
+                results.push((full, content));
+            }
             Err(e) => {
                 skipped += 1;
                 tracing::warn!(error = %e, "walk: skipping unreadable/non-UTF8 markdown file");
@@ -194,7 +234,7 @@ pub async fn collect_markdown(fs: &dyn RoostFs) -> Result<Vec<(String, String)>,
             "walk: some markdown files were skipped during index"
         );
     }
-    Ok(results)
+    Ok((results, read_mtimes))
 }
 
 /// List the full path of every markdown file in the roost **without

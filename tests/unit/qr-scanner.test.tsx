@@ -90,6 +90,72 @@ describe("QrScanner", () => {
     expect(video?.muted).toBe(true);
   });
 
+  describe("never leaves a camera on", () => {
+    const settle = () => new Promise((done) => setTimeout(done, 20));
+    let cameras: { live: boolean }[] = [];
+    let waiting: (() => void)[] = [];
+
+    function openScanner() {
+      cameras = [];
+      waiting = [];
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: () =>
+            new Promise((resolve) => {
+              waiting.push(() => {
+                const track = { live: true, stop: () => (track.live = false), getSettings: () => ({}) };
+                cameras.push(track);
+                const stream = new MediaStream();
+                stream.getTracks = stream.getVideoTracks = () => [track as never];
+                resolve(stream);
+              });
+            }),
+          enumerateDevices: async () =>
+            ["main", "wide"].map((deviceId) => ({
+              kind: "videoinput",
+              deviceId,
+              label: `back ${deviceId}`,
+            })),
+        },
+      });
+      const container = document.body.appendChild(document.createElement("div"));
+      dispose = render(
+        () => <QrScanner onResult={() => {}} onError={() => {}} onCancel={() => dispose?.()} />,
+        container,
+      );
+      return (label: string) =>
+        [...container.querySelectorAll("button")]
+          .find((b) => b.textContent!.trim() === label)!
+          .click();
+    }
+
+    it("when it is closed while the camera is starting", async () => {
+      const tap = openScanner();
+      tap("Cancel scan");
+      waiting[0]();
+      await settle();
+      expect(cameras).toMatchObject([{ live: false }]);
+      expect(waiting.length, "and it asks for no second camera").toBe(1);
+    });
+
+    it("when the camera is switched twice before the first one is ready", async () => {
+      const tap = openScanner();
+      waiting[0]();
+      await settle();
+      waiting[1](); // the scanner picks the main back camera
+      await settle();
+      tap("Switch camera");
+      tap("Switch camera");
+      waiting[3]();
+      await settle();
+      waiting[2]();
+      await settle();
+      expect(cameras.filter((camera) => camera.live)).toHaveLength(1);
+      expect(cameras[2].live, "the one asked for last").toBe(true);
+    });
+  });
+
   it("reports an error when the device has no camera API at all", async () => {
     // Some webviews expose no mediaDevices (e.g. insecure context). The
     // scanner must degrade to an error, not throw an unhandled exception.

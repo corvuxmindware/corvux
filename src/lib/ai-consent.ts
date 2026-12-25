@@ -57,7 +57,7 @@ export async function ensureAiConsent(
   if (!(await deps.confirm(consentPromptText(target)))) {
     throw new AiConsentDeclined(
       `Nothing left your device. Corvux needs your permission before sending anything to ${target.provider_name}. ` +
-        `Send again to allow it, or choose another provider in Settings → AI.`,
+        `Send again to allow it, or choose another provider in Settings → AI Models.`,
     );
   }
   await deps.grant(target.id);

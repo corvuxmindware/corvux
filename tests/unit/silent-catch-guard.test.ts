@@ -39,6 +39,7 @@ const SRC = join(process.cwd(), "src");
 const BASELINE: Record<string, number> = {
   // --- probes / background reads / listeners (no user gesture) -----------
   "App.tsx": 1,
+  "app/android-back-close.ts": 1, // Back listener set-up; tried again at the next open or close
   "app/effects.ts": 10, // startup + backend-event listeners
   "components/Audio/AudioPlayer.tsx": 1, // peak extraction is a nicety
   "components/Onboarding/Onboarding.tsx": 1,

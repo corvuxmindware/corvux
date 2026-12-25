@@ -108,91 +108,99 @@ impl AccessMode {
     }
 }
 
-/// The briefing an MCP client receives on connect. This is the whole "what
-/// is Corvux / what should I do" contract — it replaces the website skill
-/// files. Keep it dense but complete.
-const INSTRUCTIONS: &str = "\
+/// The briefing an MCP client receives on connect: what Corvux is, which
+/// tool does what, and the house rules. It replaces the old website skill
+/// files, so a client must be able to act on it alone. `instructions()`
+/// builds it per access mode: head, the mode's note, body.
+///
+/// Two rules for editing it, both guarded by tests:
+/// - Keep it SHORT. Clients cap this text. Claude Code cut the previous
+///   4,807-unit version at 4,096 UTF-16 units and dropped the tag, link,
+///   date and "never" rules. Stay under the budget test's limit.
+/// - Keep the "use these tools, not file tools" rule FIRST. Agents that also
+///   have their own file tools (Claude Code, Cursor, Codex) otherwise read
+///   and write roost files directly. That skips Corvux's formats and
+///   conflict checks, and gets around the access level the user chose.
+const INSTRUCTIONS_HEAD: &str = "\
 Corvux is a local-first 'second brain'. The user's notes are plain Markdown \
-files in a roost folder on THIS machine. This server edits that roost \
-directly; the Corvux app watches the files and re-indexes them within \
-seconds, so anything you write shows up in the app automatically.
+files in a roost folder on this machine, indexed by the Corvux app.
 
-ALWAYS prefer these tools over editing roost files by hand — they write the \
-exact formats Corvux's indexer understands.
+Use these corvux tools for everything in the roost: reading, searching, \
+saving and editing notes, tasks and reminders. Do this even when you know \
+the file path. Never touch roost files with generic file tools (Read, Write, \
+Edit, cat, shell commands, apply_patch, scripts). They skip the formats \
+Corvux understands, the checks that stop you overwriting the user's edits, \
+and the access level the user chose. If your client loads tools on demand, \
+load the corvux tools first. If no corvux tool can do what is asked, say so; \
+don't work around it.";
 
-Actions: capture_note (save a chat/snippet/idea into memory), add_task (a \
-to-do), add_reminder (a to-do that fires an OS notification at a date+time), \
-reschedule_task (change a task's date/time), search_roost / find_notes / \
-find_by_property / read_note (find and read), list_recent_notes ('what did I \
-work on lately'), roost_stats (counts), append_to_note / write_note (add to \
-or create notes), set_property / add_tags (edit a note's properties), \
-list_open_tasks / complete_task (manage to-dos), list_tags (the existing tag \
-vocabulary).
+/// Added after the head when the user picked a narrower access level, so the
+/// agent explains the limit instead of falling back to file tools. The
+/// names match the app's Settings → Connect AI tools screen (test-guarded).
+const READ_ONLY_NOTE: &str = "\
+Access level: read-only. The tools that save or change notes are switched \
+off. If the user asks you to save, add or change something, don't write the \
+files another way. Tell them to raise the Access level in Corvux → Settings \
+→ Connect AI tools, then reconnect this app.";
 
-Memory: recall is the FIRST tool for 'what do we already know about X' — \
-one call keyword-searches the roost AND walks the wiki-link graph one hop \
-out, so it also surfaces linked notes that are worded differently and plain \
-search would miss. Optionally scope it with `project` (matches a project: \
-property, a tag, or a folder name). Follow up with read_note / note_context \
-on the notes that matter.
+const CAPTURE_ONLY_NOTE: &str = "\
+Access level: capture-only. You can only add new notes, tasks and reminders. \
+Every find, list, read and edit tool named below is switched off, so skip \
+those steps: use today's daily note unless the user names a note, and add \
+tags or [[links]] only when the user gives them. Don't read or edit roost \
+files another way. For more, the user can raise the Access level in Corvux → \
+Settings → Connect AI tools, then reconnect this app.";
 
-Graph: the roost is a [[wiki-link]] graph, and you can traverse it — \
-get_backlinks ('what links to X'), get_forward_links, get_neighbors (N hops \
-out from a note), find_path ('how is X connected to Y'), top_hubs (the most \
-central notes by PageRank), find_broken_links (dangling / ambiguous links to \
-clean up), suggest_links (related-but-UNLINKED note pairs — propose the \
-missing [[link]] to the user; every accepted link makes recall smarter). \
-Reach for these when the user asks about how their notes relate, not just \
-their text. After a writing session, a quick suggest_links pass on the notes \
-you touched keeps the graph connected.
+const INSTRUCTIONS_BODY: &str = "\
+Find and read: recall first for 'what do we know about X' (search plus \
+linked notes; optional `project`), then read_note or note_context. Also \
+search_roost (free text), find_notes (titles), find_by_property \
+(status=draft, type=meeting, tag=x), list_recent_notes, list_open_tasks, \
+roost_stats, list_tags.
+Graph: get_backlinks, get_forward_links, get_neighbors, find_path, top_hubs, \
+find_broken_links, suggest_links (unlinked related notes; propose the link).
+Write: capture_note ('remember this'), add_task, add_reminder, \
+append_to_note, write_note, set_property, add_tags, complete_task, \
+reschedule_task.
 
-Properties matter — they're how Corvux organizes notes. A note's properties \
-are its YAML frontmatter (date, type, tags, status, and any custom fields). \
-read_note surfaces them as a 'Properties' block. To find notes, prefer \
-find_by_property when the user names an attribute ('my draft notes' → \
-status=draft; 'meeting notes' → type=meeting; 'tagged project' → tag=project) \
-and fall back to search_roost for free text. Use set_property to change a \
-field (e.g. status=done) and add_tags to tag a note; both keep the body \
-intact. When capturing something with a clear category, pass tags/properties \
-so it's filed with real metadata, not a bare note.
+Where things go: look before you write, then tell the user where you put it \
+and offer to move it.
+- Captures and tasks go to today's daily note unless an existing topic or \
+project note clearly fits: find it, then use append_to_note, or pass it as \
+`note` to add_task.
+- When a capture has a clear category, pass tags or properties.
 
-Be smart about WHERE things go, and ALWAYS tell the user where you put them \
-and offer to move it if that's not what they wanted:
-- Captures go into today's daily note by default. But if the note clearly \
-belongs with a specific topic or project, first use search_roost / \
-find_notes to locate that note, then append_to_note there instead.
-- A task that names a project or topic should be filed in that note's task \
-list — find the note and pass it as `note`. Otherwise it goes to today's \
-daily note (a task with no date defaults to today — in Corvux a dateless \
-checkbox isn't a task at all).
-- Don't silently dump into a random note when a better home is obvious — \
-look first.
+Formats (the tools write them; don't hand-format):
+- A task is `- [ ] text 📅 YYYY-MM-DD ⏰ HH:MM`. A checkbox is a task only \
+with a date (its own 📅, the note's date, or today for a lone ⏰). A reminder \
+is a task with a date and a time; for 'remind me' use add_reminder.
+- Call list_tags before tagging and reuse an existing tag; don't coin \
+near-duplicates (#ml vs #machine-learning).
+- [[Links]] connect only to notes that exist; check the title with \
+find_notes first.
+- Turn 'tomorrow' or 'Friday' into YYYY-MM-DD using the user's local date. \
+Times are 24-hour. Ask if unclear.
 
-Conventions (the tools apply these for you — don't hand-format):
-- A task is `- [ ] text`, with a due date `📅 YYYY-MM-DD` and optional time \
-`⏰ HH:MM`. A checkbox becomes a task only when it has an effective date \
-(an inline `📅`, the note's own date, or — for a lone `⏰` — today).
-- A 'reminder' in Corvux is simply a task that has BOTH a date and a time — \
-that is what triggers the notification. There is NO separate reminder \
-syntax. For 'remind me at <time>' use add_reminder.
-- Keep inline #tags and [[wikilinks]] in text — Corvux turns them into \
-graph links.
-- Before tagging, call list_tags and REUSE an existing tag — inventing a \
-near-duplicate (#ml vs #machine-learning, #todo vs #to-do) fragments the \
-graph. Only coin a new tag when nothing existing fits. The tools snap \
-case-variants (#ML→#ml) for you, but they can't guess synonyms — that's why \
-you check first.
-- [[wikilinks]] only connect when the target note EXISTS. Before linking, \
-use search_roost / find_notes to confirm the exact title; a link to a \
-non-existent note silently creates no graph edge.
-- Resolve relative dates yourself ('tomorrow', 'Friday', 'next week') to an \
-absolute YYYY-MM-DD using the user's local date before calling. Times are \
-24-hour. If a date or time is ambiguous, ask first.
+Never, unless the user asks: make tasks or notes from things they only \
+mention, complete or reschedule tasks, or overwrite a note. Never write into \
+.corvux, .attachments or .corvux-trash.";
 
-Don't: invent tasks or notes from the user's prose unless they ask you to \
-capture them; don't reschedule or complete existing tasks unless asked; \
-don't write into Corvux's own folders (.corvux, .attachments, trash) — the \
-tools refuse anyway.";
+/// The briefing for one access mode: head, the mode's note (if any), body.
+fn instructions(mode: AccessMode) -> String {
+    let note = match mode {
+        AccessMode::Full => None,
+        AccessMode::ReadOnly => Some(READ_ONLY_NOTE),
+        AccessMode::CaptureOnly => Some(CAPTURE_ONLY_NOTE),
+    };
+    let mut text = String::from(INSTRUCTIONS_HEAD);
+    if let Some(note) = note {
+        text.push_str("\n\n");
+        text.push_str(note);
+    }
+    text.push_str("\n\n");
+    text.push_str(INSTRUCTIONS_BODY);
+    text
+}
 
 /// One tool's reply: human-readable `text` (the `content` block) plus an
 /// optional `structured` object surfaced in `structuredContent` so MCP
@@ -420,7 +428,7 @@ impl Server {
             "protocolVersion": protocol,
             "capabilities": { "tools": {} },
             "serverInfo": { "name": SERVER_NAME, "title": "Corvux", "version": SERVER_VERSION },
-            "instructions": INSTRUCTIONS
+            "instructions": instructions(self.access_mode)
         })
     }
 
@@ -2008,7 +2016,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "reschedule_task",
-            "description": "Change an open task's due date and/or time. Identifies the task by a unique text fragment within a note. Pass a YYYY-MM-DD `date` and/or HH:MM `time` to set them, or the literal \"clear\" to remove a token. Errors if zero or multiple tasks match.",
+            "description": "Change an open task's due date and/or time. Identifies the task by a unique text fragment within a note. Pass a YYYY-MM-DD `date` and/or HH:MM `time` to set them, or the literal \"clear\" to remove a token. Errors if zero or multiple tasks match. Only use when the user asks to move a task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2319,6 +2327,141 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
+    }
+
+    const ALL_MODES: [AccessMode; 3] = [
+        AccessMode::Full,
+        AccessMode::ReadOnly,
+        AccessMode::CaptureOnly,
+    ];
+
+    /// Clients cap the `initialize` instructions. Claude Code cut the old
+    /// 4,807-unit text at 4,096 UTF-16 units, so the tag, link, date and
+    /// "never" rules never reached the model. Keep every mode well under.
+    #[test]
+    fn instructions_fit_client_length_cap_in_every_mode() {
+        const BUDGET_UTF16: usize = 3_000;
+        for mode in ALL_MODES {
+            let units = instructions(mode).encode_utf16().count();
+            assert!(
+                units <= BUDGET_UTF16,
+                "{} instructions are {units} UTF-16 units (budget {BUDGET_UTF16}; \
+                 Claude Code truncates at 4096). Cut words, not rules.",
+                mode.as_str()
+            );
+        }
+    }
+
+    /// Agents that also have file tools (Claude Code, Cursor, Codex) used
+    /// Read/Write on roost files instead of these tools. The rule against it
+    /// must sit at the very top, where no client truncation can reach it.
+    #[test]
+    fn instructions_lead_with_the_no_file_tools_rule() {
+        for mode in ALL_MODES {
+            let text = instructions(mode);
+            let at = text
+                .find("Never touch roost files with generic file tools")
+                .unwrap_or_else(|| panic!("{} instructions lost the rule", mode.as_str()));
+            assert!(
+                text[..at].encode_utf16().count() < 600,
+                "{}: the no-file-tools rule must stay in the opening lines",
+                mode.as_str()
+            );
+            assert!(text.contains("second brain"));
+        }
+    }
+
+    /// Every tool must be named, so the model knows the full kit even when
+    /// the client loads tool schemas lazily.
+    #[test]
+    fn instructions_name_every_tool() {
+        let text = instructions(AccessMode::Full);
+        for tool in tool_specs().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            assert!(text.contains(name), "instructions never mention `{name}`");
+        }
+    }
+
+    /// In a narrow mode the write (or read) tools are hidden. Without a note
+    /// the model falls back to its own file tools, which also gets around the
+    /// level the user chose. The note must say what's off and where to change it.
+    #[test]
+    fn narrow_modes_explain_the_limit_and_where_to_raise_it() {
+        let read_only = instructions(AccessMode::ReadOnly);
+        assert!(read_only.contains("Access level: read-only"));
+        let capture = instructions(AccessMode::CaptureOnly);
+        assert!(capture.contains("Access level: capture-only"));
+        for text in [&read_only, &capture] {
+            assert!(text.contains("Settings → Connect AI tools"));
+            assert!(text.contains("another way"));
+        }
+        assert!(!instructions(AccessMode::Full).contains("Access level:"));
+    }
+
+    /// The shared body tells the model to look first (find_notes, list_tags)
+    /// and to append to an existing note. In capture-only mode those tools
+    /// are hidden, so the note must say every find/list/read/edit tool in
+    /// the body is off. That claim only holds while capture-only exposes the
+    /// three "add" tools and nothing else, so pin that too.
+    #[test]
+    fn capture_only_note_says_the_look_first_steps_are_off() {
+        let specs = tool_specs();
+        let visible: Vec<&str> = specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .filter(|name| AccessMode::CaptureOnly.allows(name))
+            .collect();
+        assert_eq!(visible, ["capture_note", "add_task", "add_reminder"]);
+
+        let capture = instructions(AccessMode::CaptureOnly);
+        assert!(
+            capture.contains("Every find, list, read and edit tool named below is switched off")
+        );
+        assert!(capture.contains("tags or [[links]] only when the user gives them"));
+    }
+
+    /// `initialize` must hand out the briefing for the server's own mode.
+    #[test]
+    fn initialize_sends_the_briefing_for_the_access_mode() {
+        for mode in ALL_MODES {
+            let dir = TempDir::new().unwrap();
+            fs::create_dir_all(dir.path().join(".corvux")).unwrap();
+            let roost = Roost::open(dir.path().to_path_buf()).unwrap();
+            let s = Server::with_access_mode(roost, mode);
+            let init = s
+                .handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+                .unwrap();
+            assert_eq!(
+                init["result"]["instructions"].as_str().unwrap(),
+                instructions(mode)
+            );
+        }
+    }
+
+    /// The notes send people to named places in the app. If the app renames
+    /// them, the AI would point users at a screen that doesn't exist.
+    #[test]
+    fn instructions_point_at_real_app_settings() {
+        let settings = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("corvux-mcp has a parent dir")
+            .join("src/components/Settings");
+        let read = |name: &str| {
+            let path = settings.join(name);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        };
+        let panel = read("SettingsPanel.tsx");
+        let connect = read("McpToolsSection.tsx");
+        assert!(panel.contains("label: \"Connect AI tools\""));
+        assert!(connect.contains(">Access level<"));
+        for mode in [AccessMode::ReadOnly, AccessMode::CaptureOnly] {
+            let text = instructions(mode);
+            assert!(text.contains("Settings → Connect AI tools"));
+            assert!(text.contains("raise the Access level"));
+        }
     }
 
     #[test]

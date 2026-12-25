@@ -9,6 +9,9 @@
 //! the original. The copy/naming logic itself is unit-tested in
 //! `roostfs::trash` against a real folder.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -224,7 +227,7 @@ fn kotlin_never_calls_unsupported_ops_on_cached_documents() {
         "use DocumentsContract.renameDocument(resolver, doc.uri, name) — cached SingleDocumentFile.renameTo throws"
     );
     for (i, line) in kt.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
+        let code = support::strip_line_comment(line);
         assert!(
             !(code.contains("dstParent.findFile(") || code.contains("srcParent.findFile(")),
             "SafPlugin.kt:{}: findFile on a cached document throws; walk from the root instead",
@@ -243,7 +246,7 @@ fn kotlin_code_lines(kt: &str) -> Vec<(usize, String)> {
             if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
                 return None;
             }
-            Some((i + 1, line.split("//").next().unwrap_or("").to_string()))
+            Some((i + 1, support::strip_line_comment(line).to_string()))
         })
         .collect()
 }
@@ -507,7 +510,7 @@ fn no_replace_rename_fallback_never_checks_then_overwrites() {
     // Comments may talk about all of this; code may not do it.
     let code: String = prod
         .lines()
-        .map(|l| l.find("//").map_or(l, |i| &l[..i]))
+        .map(support::strip_line_comment)
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -705,8 +708,8 @@ fn kotlin_creates_go_through_the_name_check() {
         .expect("snapshotBeforeCreate");
     let sb = &kt[snap..snap + kt[snap..].find("\n    }\n").expect("end")];
     assert!(
-        sb.contains("ignoreCase = true") && sb.contains("Already exists"),
-        "a case-variant sibling must be refused as `Already exists`, before creating anything"
+        sb.contains("ignoreCase = true") && sb.contains("namesConflict(") && sb.contains("Already exists"),
+        "a case-variant or Unicode-equivalent sibling must be refused as `Already exists`, before creating anything"
     );
 }
 

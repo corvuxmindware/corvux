@@ -238,6 +238,15 @@ export default function QueuePanel() {
                 service. For zero third-party visibility, run your devices on
                 your own private network (e.g. a VPN such as Tailscale).
               </p>
+              <p>
+                Separately, while this roost has a paired device, Corvux
+                announces this device's address on the local network. That is
+                what lets paired devices on the same Wi-Fi find each other
+                again after a restart — the discovery service above does not
+                do that on its own. The announcement carries no device name, no
+                roost name and no secret, and it stops as soon as nothing is
+                paired.
+              </p>
             </div>
           </Show>
 

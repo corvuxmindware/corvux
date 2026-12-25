@@ -367,14 +367,22 @@ pub async fn complete_task(
         rewrite_checkbox(&original, source_line, completed, &content_anchor)?
     };
 
-    backend
-        .write_atomic(&rel, new_content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write {note_path}: {e}"))?;
-
-    // Propagate the toggle to sync peers. The file watcher can't be relied
-    // on (it's dead on Android SAF) — see `files::notify_sync_local_write`.
-    crate::commands::files::notify_sync_local_write(sync_state.inner(), &rel, &new_content).await;
+    // Written only over the text read above, and handed to sync in the same
+    // step (`write_note_checked`): a change from another device landing in
+    // between is never overwritten.
+    if !crate::commands::files::write_note_checked(
+        &backend,
+        Some(sync_state.inner()),
+        &rel,
+        Some(original.as_bytes()),
+        &new_content,
+    )
+    .await?
+    {
+        return Err(format!(
+            "{note_path} changed while the task was being updated (another device or app) — try again"
+        ));
+    }
 
     // Re-run the per-note task indexer. We don't need the full pass1+pass2
     // because checkbox edits don't change wikilinks or tags at the note
@@ -1128,14 +1136,22 @@ pub async fn add_task_line(
 
     let (new_content, new_line) = append_task_to_section(&original, &cleaned);
 
-    backend
-        .write_atomic(&rel, new_content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write {note_path}: {e}"))?;
-
-    // Propagate the new task line to sync peers (watcher is dead on Android
-    // SAF) — see `files::notify_sync_local_write`.
-    crate::commands::files::notify_sync_local_write(sync_state.inner(), &rel, &new_content).await;
+    // Written only over the text read above, and handed to sync in the same
+    // step (`write_note_checked`): a change from another device landing in
+    // between is never overwritten.
+    if !crate::commands::files::write_note_checked(
+        &backend,
+        Some(sync_state.inner()),
+        &rel,
+        Some(original.as_bytes()),
+        &new_content,
+    )
+    .await?
+    {
+        return Err(format!(
+            "{note_path} changed while the task was being updated (another device or app) — try again"
+        ));
+    }
 
     // Full index (notes row + tags + tasks + resolved links) rather than just
     // `index_note_tasks`. Quick-add can target a brand-new daily note that the
@@ -1283,14 +1299,22 @@ pub async fn reschedule_task(
         rewrite_task_metadata(&original, &text_anchor, &new_date, &new_time)?
     };
 
-    backend
-        .write_atomic(&rel, new_content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write {note_path}: {e}"))?;
-
-    // Propagate the reschedule to sync peers (watcher is dead on Android
-    // SAF) — see `files::notify_sync_local_write`.
-    crate::commands::files::notify_sync_local_write(sync_state.inner(), &rel, &new_content).await;
+    // Written only over the text read above, and handed to sync in the same
+    // step (`write_note_checked`): a change from another device landing in
+    // between is never overwritten.
+    if !crate::commands::files::write_note_checked(
+        &backend,
+        Some(sync_state.inner()),
+        &rel,
+        Some(original.as_bytes()),
+        &new_content,
+    )
+    .await?
+    {
+        return Err(format!(
+            "{note_path} changed while the task was being updated (another device or app) — try again"
+        ));
+    }
 
     // Re-index the per-note task rows so the Tasks pane reflects the
     // new schedule immediately, and rebuild the notification timers so

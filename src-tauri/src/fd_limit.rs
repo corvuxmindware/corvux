@@ -20,11 +20,13 @@ pub(crate) struct NofileLimit {
 }
 
 /// Candidate soft limits, best first. 10,240 is Apple's `OPEN_MAX`.
+#[cfg(any(unix, test))]
 const TARGETS: [u64; 5] = [10_240, 8_192, 4_096, 2_048, 1_024];
 
 /// Soft limits worth trying, best first: every target (and the hard limit
 /// itself when it is below the best target) that would RAISE the current soft
 /// limit without exceeding the hard limit.
+#[cfg(any(unix, test))]
 fn candidates(current: NofileLimit) -> Vec<u64> {
     let mut out: Vec<u64> = TARGETS
         .iter()
@@ -120,6 +122,7 @@ pub(crate) fn raise_soft_limit() -> Option<(NofileLimit, NofileLimit)> {
 
 /// Highest descriptor slot [`probe_fd_count`] asks about. Bounds the probe
 /// when the soft limit is unlimited (a few ms of `fcntl` calls at most).
+#[cfg(unix)]
 const PROBE_CAP: u64 = 65_536;
 
 /// Descriptors this process has open right now.

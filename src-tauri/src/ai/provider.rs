@@ -112,6 +112,45 @@ impl ChatMessage {
     }
 }
 
+/// History for the plain-text request path (`stream_chat`): only `User` and
+/// `Model` turns, none empty, strictly alternating.
+///
+/// That path has no slot for tool calls, so `Tool` results become user text and
+/// an assistant turn that was ONLY tool calls (no preamble — common with models
+/// that think) has empty content. Sent as-is, an empty turn is a 400: Anthropic
+/// text blocks have `minLength: 1`, and Gemini refuses a content with nothing
+/// in it. It happens on the agent loop's final no-tool pass (iteration, byte or
+/// wall-clock cap), so a long run ended in an error instead of an answer.
+///
+/// Rules: `Tool` → `User`; turns whose text is blank are dropped; consecutive
+/// turns of the same role are joined with a blank line, so every provider sees
+/// user/model alternation. Every provider's `stream_chat` builds its request
+/// from this, never from the raw history.
+pub(crate) fn plain_text_turns(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        let role = match m.role {
+            ChatRole::Model => ChatRole::Model,
+            ChatRole::User | ChatRole::Tool => ChatRole::User,
+        };
+        match out.last_mut() {
+            Some(prev) if prev.role == role => {
+                prev.content.push_str("\n\n");
+                prev.content.push_str(&m.content);
+            }
+            _ => out.push(if role == ChatRole::Model {
+                ChatMessage::model(m.content)
+            } else {
+                ChatMessage::user(m.content)
+            }),
+        }
+    }
+    out
+}
+
 /// Trait for LLM chat providers (cloud Gemini, local llama.cpp).
 ///
 /// Generic over Tauri runtime `R` (defaults to `Wry`). Production code
@@ -257,6 +296,77 @@ mod tests {
         assert_eq!(back.tool_name.as_deref(), Some("roost_read"));
         assert_eq!(back.content, "{\"ok\":1}");
         assert!(back.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn plain_text_turns_drop_empty_tool_only_turns_and_alternate() {
+        // The agent loop's history after a tool round where the model wrote no
+        // preamble, then the cap nudge. Before the fix the plain-text path sent
+        // the empty assistant turn as `{"text": ""}` -> Anthropic 400.
+        let call = ToolCall {
+            id: "toolu_1".into(),
+            name: "roost_search".into(),
+            args: json!({"query":"x"}),
+            provider_metadata: None,
+        };
+        let history = vec![
+            ChatMessage::user("what did I write about rust?"),
+            ChatMessage::model_with_tools("", vec![call]),
+            ChatMessage::tool_response("toolu_1", "roost_search", "{\"hits\":2}"),
+            ChatMessage::user("[Iteration cap of 8 reached. Produce a final answer.]"),
+        ];
+        let out = plain_text_turns(history);
+        assert_eq!(
+            out.len(),
+            1,
+            "tool result + nudge join the question: {out:?}"
+        );
+        assert_eq!(out[0].role, ChatRole::User);
+        assert!(out[0].content.contains("rust?"));
+        assert!(out[0].content.contains("{\"hits\":2}"));
+        assert!(out[0].content.ends_with("final answer.]"));
+        assert!(out.iter().all(|m| !m.content.trim().is_empty()));
+        assert!(out
+            .iter()
+            .all(|m| m.tool_calls.is_empty() && m.tool_use_id.is_none()));
+    }
+
+    #[test]
+    fn plain_text_turns_keep_real_alternation_unchanged() {
+        let history = vec![
+            ChatMessage::user("a"),
+            ChatMessage::model("b"),
+            ChatMessage::user("c"),
+        ];
+        let out = plain_text_turns(history);
+        let roles: Vec<_> = out.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, vec![ChatRole::User, ChatRole::Model, ChatRole::User]);
+        assert_eq!(out[1].content, "b");
+    }
+
+    #[test]
+    fn plain_text_turns_never_emit_blank_or_consecutive_roles() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "t".into(),
+            args: json!({}),
+            provider_metadata: None,
+        };
+        let history = vec![
+            ChatMessage::user("q"),
+            ChatMessage::model("  "),
+            ChatMessage::model_with_tools("Let me look.", vec![call.clone()]),
+            ChatMessage::tool_response("c", "t", "r1"),
+            ChatMessage::model_with_tools("", vec![call]),
+            ChatMessage::tool_response("c", "t", "r2"),
+            ChatMessage::model("done"),
+        ];
+        let out = plain_text_turns(history);
+        for pair in out.windows(2) {
+            assert_ne!(pair[0].role, pair[1].role, "{out:?}");
+        }
+        assert!(out.iter().all(|m| !m.content.trim().is_empty()));
+        assert_eq!(out.last().unwrap().content, "done");
     }
 
     // Note: `default_stream_chat_with_tools_bridges_text` would belong

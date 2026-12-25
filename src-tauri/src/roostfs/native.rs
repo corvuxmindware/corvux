@@ -12,7 +12,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use super::trash::{ensure_trashable, now_secs, unique_trash_rel, TRASH_DIR, TRASH_LOCK};
-use super::{validate_rel, Entry, RoostError, RoostFs};
+use super::{validate_rel, CasWrite, Entry, RoostError, RoostFs};
 
 pub struct NativeFs {
     root: PathBuf,
@@ -35,6 +35,189 @@ pub struct NativeFs {
 }
 
 impl NativeFs {
+    /// Atomic write (temp + fsync + rename). With `expected = Some(x)`, the
+    /// write only replaces a target that holds `x` (an inner `None` = still
+    /// absent); otherwise nothing is written ([`CasWrite::Refused`]). See
+    /// [`RoostFs::write_atomic_if_unchanged`].
+    ///
+    /// S8 (2026-12-12): a plain "check, then rename" still loses a write by
+    /// another program that lands between the two. So the checked replace
+    /// SWAPS where the OS can (`swap.rs`: Linux, Windows, Apple) and compares
+    /// what was actually replaced; a new file is published with a no-replace
+    /// rename. Elsewhere (Android) it re-checks right before the rename.
+    async fn write_atomic_checked(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        expected: Option<Option<&[u8]>>,
+    ) -> Result<CasWrite, RoostError> {
+        let target = self.safe_resolve(rel).await?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        // Append ".corvux.tmp" so our in-flight writes don't collide with
+        // editors that use `.tmp` and so `.md`-scanners don't index them.
+        // A checked replace may SWAP (S8): its temp name then ends up holding
+        // the replaced file, so it gets a fresh unique name that no later
+        // write's stale-temp cleanup ever deletes (security review,
+        // 2026-12-12). A plain write keeps the fixed name.
+        let tmp = if matches!(expected, Some(Some(_))) {
+            create_tmp_path(&target)
+        } else {
+            let mut tmp_os = target.clone().into_os_string();
+            tmp_os.push(".corvux.tmp");
+            PathBuf::from(tmp_os)
+        };
+
+        // AUDIT-076b: `tmp` is a sibling path derived by string append, so
+        // `safe_resolve(target)` does NOT cover it. A malicious roost that
+        // pre-plants `note.md.corvux.tmp -> /etc/passwd` would otherwise
+        // have `File::create` follow the symlink and write our bytes
+        // outside the roost before the rename. Refuse if `tmp` already
+        // exists as a symlink/reparse point; remove a stale regular-file
+        // tmp from a crashed prior write (`remove_file` removes the link
+        // itself, not the target); then use `create_new` so any concurrent
+        // attacker planting a symlink between the remove and the open
+        // makes the open fail closed.
+        match fs::symlink_metadata(&tmp).await {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(RoostError::OutsideRoost(format!(
+                    "temp path is a symlink, refusing write: {rel}"
+                )));
+            }
+            Ok(_) => {
+                fs::remove_file(&tmp).await?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        f.write_all(bytes).await?;
+        f.sync_all().await?;
+        drop(f);
+        // Compare-and-swap: re-check the target right before the rename —
+        // after the slow temp write + fsync — so an edit another program made
+        // since the caller read the file is never replaced (`Ok(false)`).
+        let Some(expected) = expected else {
+            fs::rename(&tmp, &target).await?;
+            return Ok(CasWrite::Written);
+        };
+        let current = match fs::read(&target).await {
+            Ok(current) => Some(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp).await;
+                return Err(e.into());
+            }
+        };
+        if current.as_deref() != expected {
+            let _ = fs::remove_file(&tmp).await;
+            return Ok(CasWrite::Refused);
+        }
+        let Some(expected) = expected else {
+            // Must still be absent: publish without ever replacing.
+            let (tmp_path, target_path) = (tmp.clone(), target.clone());
+            let published = tokio::task::spawn_blocking(move || {
+                super::atomic::rename_no_replace(&tmp_path, &target_path)
+            })
+            .await
+            .map_err(|e| RoostError::Io(format!("write task failed: {e}")))?;
+            return match published {
+                Ok(()) => Ok(CasWrite::Written),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp).await;
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Ok(CasWrite::Refused)
+                    } else {
+                        Err(e.into())
+                    }
+                }
+            };
+        };
+        // Swap, keeping what was replaced at a fresh name until it is safe.
+        let backup = create_tmp_path(&target);
+        let (tmp_path, target_path, backup_path) = (tmp.clone(), target.clone(), backup.clone());
+        let swapped = tokio::task::spawn_blocking(move || {
+            super::swap::swap_in(&tmp_path, &target_path, &backup_path)
+        })
+        .await
+        .map_err(|e| RoostError::Io(format!("write task failed: {e}")))?;
+        let kept = match swapped {
+            Ok(super::swap::Swapped::Done(kept)) => kept,
+            // No swap here: the re-check above was the last look.
+            Ok(super::swap::Swapped::Unavailable) => {
+                if let Err(e) = fs::rename(&tmp, &target).await {
+                    let _ = fs::remove_file(&tmp).await;
+                    return Err(e.into());
+                }
+                return Ok(CasWrite::Written);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp).await;
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(CasWrite::Refused);
+                }
+                return Err(RoostError::Io(format!("{rel}: {e}")));
+            }
+        };
+        Ok(self.settle_replaced(rel, &kept, expected, bytes).await)
+    }
+
+    /// After a swap: what was replaced sits at `kept`. If it is what the
+    /// caller checked (or exactly what we wrote), drop it. Otherwise another
+    /// program wrote in that instant: move the file itself to the note's
+    /// conflict copy (one rename, so its bytes are never only in memory) and
+    /// report it. If even that fails it stays at `kept` (a `.corvux.tmp` name
+    /// nothing deletes) and the caller is told to keep the bytes itself.
+    async fn settle_replaced(
+        &self,
+        rel: &str,
+        kept: &Path,
+        expected: &[u8],
+        written: &[u8],
+    ) -> CasWrite {
+        let replaced = match fs::read(kept).await {
+            Ok(replaced) => replaced,
+            Err(e) => {
+                tracing::warn!(note = rel, error = %e, "roostfs: couldn't read what a write replaced; it is kept next to the note (.corvux.tmp)");
+                return CasWrite::Written;
+            }
+        };
+        if replaced == expected || replaced == written {
+            let _ = fs::remove_file(kept).await;
+            return CasWrite::Written;
+        }
+        let copy = crate::sync::engine::peer::conflict_copy_rel(rel, &replaced);
+        let kept_as = match self.safe_resolve(&copy).await {
+            Ok(copy_path) => {
+                let (from, to) = (kept.to_path_buf(), copy_path);
+                let moved = tokio::task::spawn_blocking(move || {
+                    super::atomic::rename_no_replace(&from, &to)
+                })
+                .await;
+                match moved {
+                    Ok(Ok(())) => Some(copy),
+                    // The same text is already kept under that name.
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(kept).await;
+                        Some(copy)
+                    }
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        };
+        CasWrite::ReplacedOther {
+            bytes: replaced,
+            kept_as,
+        }
+    }
+
     /// UNLOCKED handle — does not acquire the roost lock, so nothing stops a
     /// second Corvux instance from racing writes against the same roost.
     ///
@@ -314,49 +497,18 @@ impl RoostFs for NativeFs {
     }
 
     async fn write_atomic(&self, rel: &str, bytes: &[u8]) -> Result<(), RoostError> {
-        let target = self.safe_resolve(rel).await?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        // Append ".corvux.tmp" so our in-flight writes don't collide with
-        // editors that use `.tmp` and so `.md`-scanners don't index them.
-        let mut tmp_os = target.clone().into_os_string();
-        tmp_os.push(".corvux.tmp");
-        let tmp = PathBuf::from(tmp_os);
+        self.write_atomic_checked(rel, bytes, None)
+            .await
+            .map(|_| ())
+    }
 
-        // AUDIT-076b: `tmp` is a sibling path derived by string append, so
-        // `safe_resolve(target)` does NOT cover it. A malicious roost that
-        // pre-plants `note.md.corvux.tmp -> /etc/passwd` would otherwise
-        // have `File::create` follow the symlink and write our bytes
-        // outside the roost before the rename. Refuse if `tmp` already
-        // exists as a symlink/reparse point; remove a stale regular-file
-        // tmp from a crashed prior write (`remove_file` removes the link
-        // itself, not the target); then use `create_new` so any concurrent
-        // attacker planting a symlink between the remove and the open
-        // makes the open fail closed.
-        match fs::symlink_metadata(&tmp).await {
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(RoostError::OutsideRoost(format!(
-                    "temp path is a symlink, refusing write: {rel}"
-                )));
-            }
-            Ok(_) => {
-                fs::remove_file(&tmp).await?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await?;
-        f.write_all(bytes).await?;
-        f.sync_all().await?;
-        drop(f);
-        fs::rename(&tmp, &target).await?;
-        Ok(())
+    async fn write_atomic_if_unchanged(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<CasWrite, RoostError> {
+        self.write_atomic_checked(rel, bytes, Some(expected)).await
     }
 
     async fn create(&self, rel: &str, initial: &[u8]) -> Result<(), RoostError> {
@@ -468,12 +620,27 @@ impl RoostFs for NativeFs {
         }
     }
 
+    // A stat: a miss costs the same as a hit, whatever the folder holds.
+    fn exists_is_cheap(&self) -> bool {
+        true
+    }
+
     fn display_root(&self) -> &str {
         &self.display
     }
 
     fn root_id(&self) -> String {
         self.root.to_string_lossy().into_owned()
+    }
+}
+
+/// Do `a` and `b` refer to the exact same existing directory on disk (resolving
+/// symlinks, Windows case/drive/junction aliases, and trailing slashes)?
+/// Read-only metadata check; returns `false` if either path cannot be resolved.
+pub(crate) fn same_directory(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -516,6 +683,104 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let fs = NativeFs::new(dir.path());
         (dir, fs)
+    }
+
+    fn no_temp_files_left(dir: &TempDir) -> bool {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp"))
+    }
+
+    /// Sync simulation finding (2026-12-12): writing a received change must
+    /// not replace a file another program changed after we read it. The write
+    /// goes ahead only if the file still holds what we read.
+    #[tokio::test]
+    async fn write_if_unchanged_replaces_only_what_was_read() {
+        let (dir, fs) = fresh();
+        std::fs::write(dir.path().join("n.md"), b"what we read").unwrap();
+        assert_eq!(
+            fs.write_atomic_if_unchanged("n.md", b"new", Some(b"what we read"))
+                .await
+                .unwrap(),
+            CasWrite::Written
+        );
+        assert_eq!(std::fs::read(dir.path().join("n.md")).unwrap(), b"new");
+
+        // Someone else wrote after our read: refused, their text kept.
+        std::fs::write(dir.path().join("n.md"), b"another app").unwrap();
+        assert_eq!(
+            fs.write_atomic_if_unchanged("n.md", b"newer", Some(b"new"))
+                .await
+                .unwrap(),
+            CasWrite::Refused
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("n.md")).unwrap(),
+            b"another app"
+        );
+        assert!(no_temp_files_left(&dir));
+    }
+
+    /// S8 review (2026-12-12): what a swap replaced is never only in memory.
+    /// Another program's text is MOVED to the note's conflict copy; what the
+    /// caller expected (or exactly what we wrote) is just dropped.
+    #[tokio::test]
+    async fn a_replaced_file_becomes_the_conflict_copy_on_disk() {
+        let (dir, fs) = fresh();
+        let kept = dir.path().join("n.md.abc.corvux.tmp");
+        std::fs::write(&kept, b"another app").unwrap();
+        let outcome = fs
+            .settle_replaced("n.md", &kept, b"what we checked", b"ours")
+            .await;
+        let CasWrite::ReplacedOther { bytes, kept_as } = outcome else {
+            panic!("expected the other app's text to be kept");
+        };
+        assert_eq!(bytes, b"another app");
+        let copy = kept_as.expect("moved to the conflict copy");
+        assert!(
+            copy.starts_with("n.conflict-") && copy.ends_with(".md"),
+            "{copy}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&copy)).unwrap(),
+            b"another app"
+        );
+        assert!(!kept.exists());
+
+        // What we checked: nothing to keep.
+        std::fs::write(&kept, b"what we checked").unwrap();
+        assert_eq!(
+            fs.settle_replaced("n.md", &kept, b"what we checked", b"ours")
+                .await,
+            CasWrite::Written
+        );
+        assert!(!kept.exists());
+    }
+
+    #[tokio::test]
+    async fn write_if_unchanged_with_no_file_read_never_replaces_a_new_one() {
+        let (dir, fs) = fresh();
+        assert_eq!(
+            fs.write_atomic_if_unchanged("a.md", b"first", None)
+                .await
+                .unwrap(),
+            CasWrite::Written
+        );
+        assert_eq!(std::fs::read(dir.path().join("a.md")).unwrap(), b"first");
+        // We read "no file", but one appeared before the write.
+        std::fs::write(dir.path().join("b.md"), b"created meanwhile").unwrap();
+        assert_eq!(
+            fs.write_atomic_if_unchanged("b.md", b"ours", None)
+                .await
+                .unwrap(),
+            CasWrite::Refused
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("b.md")).unwrap(),
+            b"created meanwhile"
+        );
+        assert!(no_temp_files_left(&dir));
     }
 
     /// RF-8: the staging file of `create` must carry the suffix every scanner

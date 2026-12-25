@@ -750,13 +750,6 @@ fn build_chat_provider(
             // Rust HTTP client would bypass the WebView CSP and the manifest's
             // `usesCleartextTraffic="false"`. Refuse it so mobile stays
             // cloud-AI-only over TLS. (Audit 2026-06-08, LOW-9.)
-            if !crate::ai::ollama::ollama_supported() {
-                return Err(
-                    "Ollama is a desktop-only provider and isn't available on mobile. \
-                     Open Settings → AI and choose Gemini or OpenRouter."
-                        .into(),
-                );
-            }
             if ollama_model.trim().is_empty() {
                 return Err("Ollama is the active provider but no model is selected. \
                      Open Settings → AI and pick an installed Ollama model."
@@ -774,13 +767,19 @@ fn build_chat_provider(
                          Open Settings \u{2192} AI and correct it."
                     )
                 })?;
+            // A phone may only dial https:// (Ollama Cloud); plain http:// is
+            // desktop-only (Audit 2026-06-08, LOW-9) — see `ollama_allowed`.
+            if !crate::ai::ollama::ollama_allowed(target.plaintext) {
+                return Err(crate::ai::ollama::OLLAMA_MOBILE_NEEDS_HTTPS.into());
+            }
+            // An internet host (Ollama Cloud) is not "local": the agent loop then
+            // applies the cloud wall-clock budget to its streams.
+            let local = !matches!(target.class, super::provider_url::HostClass::Public);
             // No shared client here: OllamaChat uses the no-redirect client so a
             // 302 cannot walk note content to an unvalidated host (AK-1).
-            Ok(Box::new(OllamaChat::new(
-                target.url,
-                ollama_key,
-                ollama_model,
-            )?))
+            Ok(Box::new(
+                OllamaChat::new(target.url, ollama_key, ollama_model)?.with_local(local),
+            ))
         }
         LlmProvider::Openai => {
             let key = openai_key.ok_or(

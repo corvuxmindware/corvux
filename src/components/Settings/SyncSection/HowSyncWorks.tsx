@@ -12,7 +12,17 @@ import { createSignal, Show } from "solid-js";
 /// name (which is slated to move to self-hosted). Do NOT regress this into
 /// "no relays are ever used" — that was the old, inaccurate claim from the
 /// pre-relay "strict P2P only" era and it does not match the shipped build
-/// (iroh `RelayMode::Default` + `discovery_n0`). See engine/dial.rs.
+/// (iroh direct QUIC, with relay and public discovery only when the user
+/// opts out of strict P2P; LAN devices also find each other via local
+/// network discovery). See engine/dial.rs and engine/lan_hint.rs.
+///
+/// The "after both restart" sentence names platforms ON PURPOSE. Local
+/// network discovery has no working path on iPhone yet (native
+/// Bonjour is not built, and the Rust mDNS path is unverified there), so the
+/// copy must not promise it. The other platforms say "should … (not yet
+/// tested on real devices)" until each platform is proven on a device
+/// (review 2026-12-20 #9). Update this and the twin sentence in
+/// RecoveryHelp.tsx together.
 export default function HowSyncWorks() {
   const [open, setOpen] = createSignal(false);
 
@@ -46,7 +56,10 @@ export default function HowSyncWorks() {
               </li>
               <li>
                 Done. After the first pairing, your devices reconnect on their
-                own whenever both are open.
+                own whenever both are open. After both restart, devices on the
+                same network should find each other again on Windows, Android
+                and Mac (not yet tested on real devices). On iPhone this does
+                not work yet: if they stay apart, scan the QR code again.
               </li>
             </ol>
           </div>
@@ -57,12 +70,32 @@ export default function HowSyncWorks() {
             with no Corvux server in the path. To help your devices find each
             other it does publish their network addresses to a third-party
             discovery service (it sees that your devices are online and their
-            addresses — never your notes). Two optional features, both off by
-            default and toggled in Sync settings, route your <em>encrypted</em>
-            data through Corvux-operated infrastructure when you turn them on: a
-            relay (for reaching a device on a different network) and a
-            store-and-forward queue (for delivering to a device that's offline).
-            Neither can ever read your notes.
+            addresses — never your notes).
+          </p>
+          <p>
+            <strong class="text-text-secondary">Local network access.</strong> On
+            iPhone, and on a Mac with macOS 15 or later, Corvux asks to use your local network so it can
+            find your other devices on the same Wi-Fi. If you choose Don't Allow,
+            your notes stay on this device and you can keep editing, but syncing
+            with devices on the same network may stop until you allow it again.
+            Your pairings are kept. To change it, open Local Network in your
+            system Privacy & Security settings and switch Corvux back on.
+          </p>
+          <p>
+            <strong class="text-text-secondary">Optional: encrypted forwarding.</strong>{" "}
+            Off on a new install. It is switched on by turning off “Only sync directly
+            between my devices” in the queue settings. Your <em>encrypted</em>{" "}
+            data can then pass through a third-party relay server so a device on
+            a different network can be reached. The relay only forwards it — it
+            does not store it and cannot read your notes.
+          </p>
+          <p>
+            <strong class="text-text-secondary">Optional: offline delivery.</strong>{" "}
+            Off on a new install. It needs forwarding to be on (the same setting) and a
+            queue address you enter. A queue then holds your <em>encrypted</em>{" "}
+            changes for up to 30 days so a device that is offline can pick them
+            up later, and deletes them once delivered. It cannot read your
+            notes.
           </p>
           <div>
             <strong class="text-text-secondary">Current limits.</strong>

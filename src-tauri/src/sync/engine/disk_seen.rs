@@ -22,7 +22,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use crate::sync::protocol::NotePath;
+use crate::sync::protocol::{canonical_note_str, NotePath};
 
 /// Upper bound on tracked paths. A roost is 50K-100K notes at the realistic
 /// ceiling; this only stops a pathological tree from growing the set without
@@ -41,22 +41,24 @@ impl DiskSeen {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Record that the note's file existed on disk just now.
+    /// Record that the note's file existed on disk just now. Keyed by the
+    /// canonical note identity (F3).
     pub(super) fn mark(&self, note: &NotePath) {
+        let key = canonical_note_str(&note.0);
         let mut seen = self.lock();
-        if seen.len() < MAX_TRACKED || seen.contains(&note.0) {
-            seen.insert(note.0.clone());
+        if seen.len() < MAX_TRACKED || seen.contains(key.as_ref()) {
+            seen.insert(key.into_owned());
         }
     }
 
     /// Drop the note: it is tombstoned or gone, so it no longer needs evidence.
     pub(super) fn forget(&self, note: &NotePath) {
-        self.lock().remove(&note.0);
+        self.lock().remove(canonical_note_str(&note.0).as_ref());
     }
 
     /// Was the note's file observed on disk during this engine's life?
     pub(super) fn contains(&self, note: &NotePath) -> bool {
-        self.lock().contains(&note.0)
+        self.lock().contains(canonical_note_str(&note.0).as_ref())
     }
 
     /// Every note currently recorded. A point-in-time copy for the mass-missing

@@ -9,6 +9,7 @@
  * The recording indicator is unmistakable while the mic is hot.
  */
 import { onMount, onCleanup, Show, createSignal } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { tabStore } from "../../stores/tabs";
 import { roostStore } from "../../stores/roost";
 import { saveAudio } from "../../lib/attachments";
@@ -36,11 +37,12 @@ export default function RecorderSheet(props: RecorderSheetProps) {
     });
   });
 
-  // Belt-and-suspenders: if the sheet unmounts while still recording (back
-  // button, app backgrounded, route change), release the mic stream so we
-  // never leak a hot mic out from under the user.
+  // Belt-and-suspenders: if the sheet unmounts while the mic is on or being
+  // switched on (back button, app backgrounded, route change), release it so we
+  // never leak a hot mic out from under the user. Not while "stopping": that
+  // would drop a memo that is being saved.
   onCleanup(() => {
-    if (recorder.state() === "recording") recorder.cancel();
+    if (isRecording() || isRequesting()) recorder.cancel();
   });
 
   async function finishAndInsert() {
@@ -95,6 +97,15 @@ export default function RecorderSheet(props: RecorderSheetProps) {
   const isRecording = () => recorder.state() === "recording";
   const isRequesting = () => recorder.state() === "requesting";
   const isErrored = () => recorder.state() === "error";
+
+  // Back is easy to press by accident, so it never throws a recording away:
+  // while recording or saving, the buttons on the sheet are the only way out.
+  createAndroidBackClose(
+    () => true,
+    () => {
+      if (!isRecording() && !saving()) discardAndClose();
+    },
+  );
 
   return (
     <div

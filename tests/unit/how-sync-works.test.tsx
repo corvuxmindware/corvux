@@ -79,4 +79,71 @@ describe("HowSyncWorks", () => {
     // The old limitation is stale now that attachment blob sync exists.
     expect(text).not.toMatch(/images and audio don't yet/i);
   });
+
+  it("explains local network access, forwarding and offline delivery separately", () => {
+    const el = mount();
+    el.querySelector("button")!.click();
+    const paragraphs = Array.from(el.querySelectorAll("p")).map((p) => p.textContent ?? "");
+    const find = (label: RegExp) => paragraphs.filter((p) => label.test(p));
+
+    // Three distinct, labelled paragraphs — not one blob that blurs them.
+    const local = find(/^Local network access\./);
+    const forwarding = find(/^Optional: encrypted forwarding\./);
+    const offline = find(/^Optional: offline delivery\./);
+    expect(local).toHaveLength(1);
+    expect(forwarding).toHaveLength(1);
+    expect(offline).toHaveLength(1);
+
+    // Denying access leaves editing alone and keeps pairings; says how to undo.
+    expect(local[0]).toMatch(/keep editing/i);
+    expect(local[0]).toMatch(/pairings are kept/i);
+    expect(local[0]).toMatch(/Local Network/);
+
+    // Only iPhone is a shipping iOS target (iPad is a deliberate later
+    // decision, tests/ios_bundle_config.rs).
+    expect(local[0]).toMatch(/On iPhone, and on a Mac with macOS 15 or later/);
+    expect(local[0]).not.toMatch(/iPad/);
+
+    // Both optional features are off by default and never read notes.
+    for (const p of [forwarding[0], offline[0]]) {
+      expect(p).toMatch(/off on a new install/i);
+      expect(p).toMatch(/cannot read your notes/i);
+    }
+    // Forwarding does not store; the relay is not claimed to be ours. Offline
+    // delivery is the one that holds data (30 days, deleted once delivered).
+    expect(forwarding[0]).toMatch(/does not store/i);
+    expect(forwarding[0]).toMatch(/third-party relay/i);
+    expect(offline[0]).toMatch(/30 days/);
+    expect(offline[0]).toMatch(/deletes them once delivered/i);
+
+    // They are NOT independent switches: the queue only installs when strict
+    // P2P is off, and that same setting turns on the relay (sync.rs, dial.rs).
+    // The copy must say so instead of calling offline delivery "separate".
+    expect(forwarding[0]).toMatch(/Only sync directly between my devices/);
+    expect(offline[0]).toMatch(/needs forwarding to be on/i);
+    expect(offline[0]).toMatch(/queue address/i);
+
+    // The old claim that the LAN prompt means "no traffic leaves the network".
+    expect((el.textContent ?? "").toLowerCase()).not.toContain("no traffic leaves");
+  });
+
+  it("promises restart recovery only where it exists — not on iPhone", () => {
+    const el = mount();
+    el.querySelector("button")!.click();
+    const text = el.textContent ?? "";
+    // Local-network discovery after a restart has no working path on iPhone
+    // yet (native Bonjour), so the copy names the platforms it is built for.
+    // None of them has passed the real-device restart test yet (review
+    // 2026-12-20 #9), so it says "should" and "not yet tested", never a
+    // flat promise.
+    expect(text).toMatch(
+      /both restart, devices on the\s+same network should find each other again on Windows, Android and Mac/i,
+    );
+    expect(text).toMatch(/not yet tested on real devices/i);
+    expect(text).not.toMatch(/same network find each other again on/i);
+    expect(text).toMatch(/On iPhone this does not work yet/);
+    expect(text).toMatch(/scan the QR code again/i);
+    // The blanket promise must not come back before H2 is proven on a device.
+    expect(text).not.toMatch(/find each other again automatically/i);
+  });
 });

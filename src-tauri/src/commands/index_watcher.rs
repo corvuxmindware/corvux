@@ -22,8 +22,14 @@
 //!
 //! Scope: when sync is off, an external *delete* fires only the frontend graph
 //! purge — it is NOT turned into a CRDT tombstone (there is no CRDT layer
-//! without sync). That matches existing offline behavior; a note deleted while
-//! sync is off can resurrect from a peer when sync is later enabled.
+//! running). An external delete (Explorer, a shell, another editor) is only an
+//! inference, so when sync starts again the startup recovery pass restores such
+//! a note from the roost's LOCAL sync store (not from a peer) — by design, a
+//! missing file is more likely an unmounted drive than a delete. A delete made
+//! inside Corvux while sync is off is different: `delete_file`, `delete_folder`,
+//! `rename_file` and `move_entry` save a durable delete intent (see
+//! `commands/delete_flow.rs`) if the roost has a sync store, and the engine
+//! settles it at its next start, so those notes stay deleted.
 //!
 //! On Android SAF (`content://`) `notify` can't install a recursive watch, so
 //! [`RoostWatcher::start`] soft-fails and we run without a live watcher — the
@@ -63,6 +69,14 @@ impl Drop for WatcherHandle {
 
 /// Map a filesystem change to the `sync://event` payload the frontend reindex
 /// path expects. Pure so it's unit-testable without a running app.
+///
+/// Every path here is the file's EXACT on-disk name, never the folded note
+/// identity (audit GB-2): a modification carries the absolute path the watcher
+/// observed (`abs`), a removal the name the OS reported (the watcher keeps it for
+/// this reason; only the sync engine folds it). The search index, the graph and
+/// the open tab are keyed by the name the file has, and a file with a decomposed
+/// name (NTFS, Linux) would otherwise be reindexed or purged under a different
+/// string than the one it was indexed under.
 fn change_to_payload(change: &LocalChange) -> SyncEventPayload {
     match change {
         // Desktop `notify` path: absolute path only; the frontend re-reads the
@@ -396,5 +410,101 @@ mod tests {
         let state = SyncEngineState::default();
         let _held = state.engine.try_lock().expect("first lock should succeed");
         assert!(sync_running(&state));
+    }
+
+    // ── GB-2: the payload is the file's exact on-disk name ──────────────────
+
+    const GB_NFC: &str = "caf\u{e9}.md";
+    const GB_NFD: &str = "cafe\u{301}.md";
+
+    /// The pure mapping: a modification carries the absolute path as observed,
+    /// a removal and a folder removal the exact name — none of them the folded
+    /// note identity.
+    #[test]
+    fn gb_payloads_keep_the_exact_decomposed_name() {
+        let abs = PathBuf::from("/roost/sub").join(GB_NFD);
+        let modified = LocalChange::Modified {
+            path: NotePath(format!("sub/{GB_NFC}")),
+            abs: abs.clone(),
+        };
+        match change_to_payload(&modified) {
+            SyncEventPayload::NoteWritten { path } => {
+                assert_eq!(path, abs.to_string_lossy());
+                assert!(path.contains('\u{301}'), "still decomposed: {path}");
+            }
+            other => panic!("expected NoteWritten, got {other:?}"),
+        }
+        let removed = LocalChange::Removed {
+            path: NotePath(format!("sub/{GB_NFD}")),
+        };
+        match change_to_payload(&removed) {
+            SyncEventPayload::NoteDeleted { path } => assert_eq!(path, format!("sub/{GB_NFD}")),
+            other => panic!("expected NoteDeleted, got {other:?}"),
+        }
+        let folder = LocalChange::RemovedPrefix {
+            prefix: NotePath("cafe\u{301}".into()),
+        };
+        match change_to_payload(&folder) {
+            SyncEventPayload::NoteDeleted { path } => assert_eq!(path, "cafe\u{301}"),
+            other => panic!("expected NoteDeleted, got {other:?}"),
+        }
+    }
+
+    /// Through the REAL watcher (the same classifier the sync engine shares): a
+    /// note with a decomposed name is reported written and then deleted
+    /// (renamed away) under exactly that name. A volume that folds the two
+    /// spellings reports whichever it likes, so there is nothing to prove there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gb_a_decomposed_note_is_written_and_deleted_under_its_exact_name() {
+        let root = tempfile::tempdir().unwrap();
+        let roost = root.path().canonicalize().unwrap();
+        std::fs::write(roost.join(GB_NFC), "one").unwrap();
+        std::fs::write(roost.join(GB_NFD), "two").unwrap();
+        let apart = std::fs::read_to_string(roost.join(GB_NFC)).unwrap() == "one";
+        std::fs::remove_file(roost.join(GB_NFC)).unwrap();
+        let _ = std::fs::remove_file(roost.join(GB_NFD));
+        if !apart {
+            return;
+        }
+
+        let (tx, mut rx) = crate::sync::engine::watcher::change_channel();
+        let _watcher = RoostWatcher::start(roost.clone(), tx).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        async fn until(
+            rx: &mut crate::sync::engine::watcher::ChangeReceiver,
+            what: &str,
+            mut wanted: impl FnMut(&SyncEventPayload) -> bool,
+        ) {
+            let mut seen = Vec::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if let crate::sync::engine::watcher::WatcherEvent::Change(change) = event {
+                    let payload = change_to_payload(&change);
+                    if wanted(&payload) {
+                        return;
+                    }
+                    seen.push(payload);
+                }
+            }
+            panic!("never saw {what}; saw {seen:?}");
+        }
+
+        let nfd = roost.join(GB_NFD);
+        let nfd_str = nfd.to_string_lossy().into_owned();
+        std::fs::write(&nfd, "x").unwrap();
+        until(
+            &mut rx,
+            "the write under the decomposed name",
+            |p| matches!(p, SyncEventPayload::NoteWritten { path } if *path == nfd_str),
+        )
+        .await;
+        std::fs::rename(&nfd, roost.join("renamed.md")).unwrap();
+        until(
+            &mut rx,
+            "the delete under the decomposed name",
+            |p| matches!(p, SyncEventPayload::NoteDeleted { path } if path == GB_NFD),
+        )
+        .await;
     }
 }

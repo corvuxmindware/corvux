@@ -15,7 +15,8 @@
 //! - No `HTTP-Referer` / `X-Title` attribution headers (Ollama ignores
 //!   them; sending wouldn't break anything but they're noise)
 //! - No `sk-or-v1-` prefix check
-//! - `is_local()` returns `true`
+//! - `is_local()` is `true` for this computer / the user's network, `false`
+//!   for an internet host such as Ollama Cloud
 //!
 //! Tool-use: Ollama's OpenAI-compat endpoint supports `tools` for models
 //! that have a tool-use chat template (llama3.1+, qwen2.5+, etc.). Older
@@ -32,7 +33,7 @@ use tauri_specta::Event;
 
 use crate::events;
 
-use super::provider::{ChatMessage, ChatRole, LLMProvider};
+use super::provider::{plain_text_turns, ChatMessage, ChatRole, LLMProvider};
 use super::streaming::consumer::SseEvents;
 use super::streaming::openai_compat_chat::spawn_openai_compat_chat;
 use super::streaming::{push_capped, MAX_STREAMED_TEXT_BYTES};
@@ -58,11 +59,30 @@ pub(crate) const fn ollama_supported() -> bool {
     !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
+/// Whether this device may dial an Ollama server at a validated address.
+/// Desktop: any address. Mobile: `https://` only — Ollama Cloud
+/// (`https://ollama.com`) or any TLS server. The mobile gate exists for
+/// plaintext (LOW-9: a cleartext request from Rust would sidestep the CSP and
+/// `usesCleartextTraffic="false"`); a TLS request does not, so Ollama Cloud
+/// works on phones like the other cloud providers. Chat, both probes and the
+/// model list all ask this one question.
+pub(crate) const fn ollama_allowed(plaintext: bool) -> bool {
+    ollama_supported() || !plaintext
+}
+
+/// What a phone is told when the Ollama address is plain `http://`.
+pub(crate) const OLLAMA_MOBILE_NEEDS_HTTPS: &str =
+    "On phones, Ollama works only with an https:// address, such as Ollama Cloud \
+     (https://ollama.com). A local http:// Ollama server works from the desktop app.";
+
 pub struct OllamaChat {
     client: Arc<Client>,
     base_url: String,
     api_key: Option<crate::sensitive::SecretString>,
     model: String,
+    /// The server is this computer or the user's own network. `false` for an
+    /// internet host such as Ollama Cloud (`https://ollama.com`).
+    local: bool,
 }
 
 impl OllamaChat {
@@ -88,7 +108,17 @@ impl OllamaChat {
             base_url: base,
             api_key,
             model,
+            local: true,
         })
+    }
+
+    /// Mark where the server is (from the validated address's host class).
+    /// An internet host — Ollama Cloud — is not local: the agent loop then
+    /// bounds its streams by the wall-clock budget like any cloud provider,
+    /// instead of the idle-only limit meant for a slow CPU model at home.
+    pub fn with_local(mut self, local: bool) -> Self {
+        self.local = local;
+        self
     }
 }
 
@@ -141,10 +171,9 @@ impl<R: tauri::Runtime + 'static> LLMProvider<R> for OllamaChat {
     }
 
     fn is_local(&self) -> bool {
-        // Ollama runs on the user's machine (or LAN). No data leaves the
-        // user's network — matches the "local" semantic the embedding
-        // routing code uses for ONNX.
-        true
+        // True for this computer or the user's network; false for an internet
+        // host such as Ollama Cloud (see `with_local`).
+        self.local
     }
 }
 
@@ -235,7 +264,8 @@ async fn stream_chat_impl<R: tauri::Runtime>(
             });
         }
     }
-    for m in messages {
+    // Tool results become user text; empty turns dropped; roles alternate.
+    for m in plain_text_turns(messages) {
         chat.push(OpenAiMessage {
             role: match m.role {
                 ChatRole::User => "user",
@@ -438,6 +468,24 @@ mod tests {
         assert!(!ollama_supported(), "Ollama must be gated off on mobile");
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         assert!(ollama_supported(), "Ollama must be available on desktop");
+    }
+
+    #[test]
+    fn https_ollama_is_allowed_everywhere_and_plain_http_only_on_desktop() {
+        assert!(ollama_allowed(false), "https must work on every platform");
+        assert_eq!(ollama_allowed(true), ollama_supported());
+    }
+
+    #[test]
+    fn ollama_cloud_is_not_local() {
+        let chat =
+            OllamaChat::new("https://ollama.com".into(), None, "gpt-oss:120b".into()).unwrap();
+        assert!(
+            LLMProvider::<tauri::Wry>::is_local(&chat),
+            "default stays local"
+        );
+        let chat = chat.with_local(false);
+        assert!(!LLMProvider::<tauri::Wry>::is_local(&chat));
     }
 
     #[test]

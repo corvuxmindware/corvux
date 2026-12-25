@@ -311,10 +311,6 @@ pub(super) fn saved_settings(state: &SettingsState) -> Settings {
     state.settings.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Message both Ollama probes return on mobile.
-pub(super) const OLLAMA_MOBILE_UNSUPPORTED: &str =
-    "Ollama is a desktop-only provider and isn't available on mobile.";
-
 /// List the models pulled into the user's Ollama install. Returns
 /// `Err(..)` on network / parse failure so the frontend can fall back
 /// to a freeform text input. The base URL falls back to the default
@@ -327,19 +323,17 @@ pub async fn list_ollama_models(
     api_key: Option<String>,
     settings_state: State<'_, SettingsState>,
 ) -> Result<Vec<OllamaModelInfo>, String> {
-    // Ollama is desktop-only — its base URL is usually a plaintext http://
-    // LAN/localhost host, which on mobile would bypass the WebView CSP and
-    // `usesCleartextTraffic="false"`. Don't probe it from a phone.
-    // (Audit 2026-06-08, LOW-9.)
-    if !crate::ai::ollama::ollama_supported() {
-        return Err(OLLAMA_MOBILE_UNSUPPORTED.into());
-    }
-
     let probe = resolve_ollama_probe(
         &base_url,
         api_key.as_deref(),
         &saved_settings(&settings_state),
     )?;
+    // A phone never dials plaintext http:// from Rust — it would bypass the
+    // WebView CSP and `usesCleartextTraffic="false"` (Audit 2026-06-08,
+    // LOW-9). https:// (Ollama Cloud) is fine anywhere: `ollama_allowed`.
+    if !crate::ai::ollama::ollama_allowed(probe.plaintext) {
+        return Err(crate::ai::ollama::OLLAMA_MOBILE_NEEDS_HTTPS.into());
+    }
     authorize_ollama_probe(&probe, &OsDialog(app), &PROBE_APPROVALS).await?;
     let client = crate::ai::http::no_redirect_client()?;
     fetch_ollama_tags(&client, &probe.url, probe.key.as_deref()).await

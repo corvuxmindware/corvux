@@ -529,7 +529,9 @@ impl PeerStore {
         secrets: Arc<dyn SecretBackend>,
     ) -> Result<Self, StoreError> {
         let path = peers_file(state_dir);
-        if !path.exists() {
+        // A failed probe is an error, not "no file": a fresh empty registry
+        // (and a new keychain scope) would replace every pairing (F6 class).
+        if !path.try_exists()? {
             return Ok(Self {
                 path,
                 scope: fresh_scope(),
@@ -1059,6 +1061,107 @@ pub fn read_paired_identities(
             )))
         }
     })
+}
+
+/// F6: the iroh NodeIds the OTHER roosts on this install are paired with — what
+/// a queue frame from a sender this roost does not know could still belong to.
+///
+/// One install syncs several roosts, each with its own `peers.bin` under
+/// `<app_data>/vaults/<index dir>/sync/`, but ONE device identity, so the same
+/// peer device can be paired in more than one roost and the queue (which
+/// addresses a device) delivers every roost's frames to every roost's pull. A
+/// roost that cannot open a frame needs to know whether another roost on this
+/// install might (then the frame is kept for it, bounded) or nobody here can
+/// (then it is garbage and is deleted, as before).
+///
+/// Read-only and non-secret: only the NodeIds in each other registry's
+/// envelope, via [`read_paired_identities`] (no keychain read, no migration,
+/// nothing written). Only `vaults/` children named exactly like an index dir
+/// `roost_db_dir` creates count (the webview cannot make a folder with such a
+/// name), and this roost's own dir is skipped.
+#[derive(Debug, Clone, Default)]
+pub struct OtherRoostPeers {
+    nodes: std::collections::HashSet<[u8; 32]>,
+    /// Some other registry could not be read or decoded, so the set above may
+    /// be missing a peer. The caller must then assume the worst (keep).
+    incomplete: bool,
+}
+
+impl OtherRoostPeers {
+    /// Nothing could be read: any node might be paired in another roost.
+    pub fn unknown() -> Self {
+        Self {
+            nodes: std::collections::HashSet::new(),
+            incomplete: true,
+        }
+    }
+
+    /// Is `node` paired in another roost on this install?
+    pub fn has(&self, node: &[u8; 32]) -> bool {
+        self.nodes.contains(node)
+    }
+
+    /// Might `node` be paired in another roost on this install: it is, or a
+    /// registry that could have said so was unreadable?
+    pub fn may_include(&self, node: &[u8; 32]) -> bool {
+        self.has(node) || self.incomplete
+    }
+}
+
+/// See [`OtherRoostPeers`]. `state_dir` is THIS roost's sync state dir. A
+/// layout that is not `<app_data>/vaults/<index dir>/sync` (a test, an
+/// unexpected build) has no other roosts: an empty, complete answer.
+pub fn other_roost_peers(state_dir: &std::path::Path) -> OtherRoostPeers {
+    let mut out = OtherRoostPeers::default();
+    let own_index = match state_dir.parent() {
+        Some(p) if state_dir.file_name().is_some_and(|n| n == "sync") => p,
+        _ => return out,
+    };
+    let vaults = match own_index.parent() {
+        Some(v) if v.file_name().is_some_and(|n| n == "vaults") => v,
+        _ => return out,
+    };
+    let entries = match fs::read_dir(vaults) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            tracing::warn!(error = %e, "peer_store: other roosts' registries could not be listed");
+            out.incomplete = true;
+            return out;
+        }
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name_ok = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::paths::is_backend_index_dir_name);
+        if !name_ok || dir.file_name() == own_index.file_name() {
+            continue;
+        }
+        match read_paired_identities(&dir.join("sync")) {
+            Ok(ids) => {
+                for id in ids {
+                    if let Some(node) = id.node_id {
+                        out.nodes.insert(node);
+                    }
+                    // A pairing that only recorded the ticket it dialled.
+                    let ticket_node = id
+                        .addr
+                        .as_deref()
+                        .filter(|a| a.starts_with("corvux1:"))
+                        .and_then(|a| crate::sync::transport::iroh::decode_ticket(a).ok())
+                        .map(|t| *t.id.as_bytes());
+                    out.nodes.extend(ticket_node);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "peer_store: another roost's peer registry could not be read");
+                out.incomplete = true;
+            }
+        }
+    }
+    out
 }
 
 fn now_millis() -> u64 {
@@ -1905,6 +2008,105 @@ mod tests {
         }
         // No registry at all → no-op, no panic.
         purge_registry_secrets_with(&personal.path().join("nope"), secrets.as_ref());
+    }
+
+    // ── F6: the OTHER roosts on this install ─────────────────────────────
+
+    /// A roost's sync state dir in the production layout
+    /// `<app>/vaults/id-<n>/sync`.
+    fn roost_state(app: &std::path::Path, n: u8) -> std::path::PathBuf {
+        app.join("vaults")
+            .join(format!("id-{:032x}", u128::from(n)))
+            .join("sync")
+    }
+
+    /// A registry in `state` that pairs `node` (what a finished pairing leaves).
+    fn pair_node(state: &std::path::Path, device: u8, node: [u8; 32]) {
+        let mut store = load(state, mem_backend());
+        let device = DeviceId([device; 16]);
+        store
+            .ensure_peer(device, [device.0[0]; 32], "peer".into())
+            .unwrap();
+        store
+            .remember_queue_pair(device, Some(node), Some([1u8; 32].into()))
+            .unwrap();
+    }
+
+    #[test]
+    fn f6_other_roost_peers_lists_the_nodes_paired_in_the_sibling_roosts() {
+        let app = tempdir().unwrap();
+        let (own, work, personal) = (
+            roost_state(app.path(), 1),
+            roost_state(app.path(), 2),
+            roost_state(app.path(), 3),
+        );
+        pair_node(&own, 9, [0xA0; 32]);
+        pair_node(&work, 1, [0xB1; 32]);
+        pair_node(&personal, 2, [0xC2; 32]);
+
+        let others = other_roost_peers(&own);
+        assert!(others.has(&[0xB1; 32]) && others.has(&[0xC2; 32]));
+        assert!(
+            !others.has(&[0xA0; 32]),
+            "this roost's own peers are not 'another roost'"
+        );
+        assert!(
+            !others.may_include(&[0xD3; 32]),
+            "complete read: a node paired nowhere is not included"
+        );
+    }
+
+    /// Only directories named exactly like an index dir `roost_db_dir` creates
+    /// count; any other folder under `vaults/` (or a planted registry) is not
+    /// a roost's registry.
+    #[test]
+    fn f6_other_roost_peers_ignores_folders_that_are_not_index_dirs() {
+        let app = tempdir().unwrap();
+        let own = roost_state(app.path(), 1);
+        pair_node(&own, 9, [0xA0; 32]);
+        let planted = app.path().join("vaults").join("my-notes").join("sync");
+        pair_node(&planted, 1, [0xB1; 32]);
+        let short = app.path().join("vaults").join("id-abc").join("sync");
+        pair_node(&short, 2, [0xC2; 32]);
+
+        let others = other_roost_peers(&own);
+        assert!(!others.has(&[0xB1; 32]) && !others.has(&[0xC2; 32]));
+        assert!(!others.may_include(&[0xB1; 32]));
+    }
+
+    /// A registry that cannot be read could have named the node: the answer is
+    /// "might be", never "no".
+    #[test]
+    fn f6_an_unreadable_sibling_registry_makes_the_answer_unsure() {
+        let app = tempdir().unwrap();
+        let own = roost_state(app.path(), 1);
+        pair_node(&own, 9, [0xA0; 32]);
+        let broken = roost_state(app.path(), 2);
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(peers_file(&broken), b"\xff\xff\xff junk").unwrap();
+
+        let others = other_roost_peers(&own);
+        assert!(!others.has(&[0xB1; 32]));
+        assert!(others.may_include(&[0xB1; 32]), "unsure = might be");
+        assert!(OtherRoostPeers::unknown().may_include(&[1; 32]));
+    }
+
+    /// A state dir that is not `<app>/vaults/<index dir>/sync` has no sibling
+    /// roosts (tests, unexpected layouts): an empty, complete answer.
+    #[test]
+    fn f6_other_roost_peers_outside_the_vaults_layout_has_no_siblings() {
+        let app = tempdir().unwrap();
+        pair_node(&roost_state(app.path(), 2), 1, [0xB1; 32]);
+        let odd = app.path().join("sync-state");
+        let others = other_roost_peers(&odd);
+        assert!(!others.may_include(&[0xB1; 32]));
+        // `<app>/other/id-<n>/sync` is not under a `vaults` dir either.
+        let elsewhere = app
+            .path()
+            .join("other")
+            .join(format!("id-{:032x}", 1u128))
+            .join("sync");
+        assert!(!other_roost_peers(&elsewhere).may_include(&[0xB1; 32]));
     }
 }
 

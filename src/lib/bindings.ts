@@ -154,6 +154,14 @@ export const commands = {
 	 *  `queries::index_note` does. The cache is built lazily on the first
 	 *  call after roost open and mutated incrementally when a previously
 	 *  unseen note id appears.
+	 * 
+	 *  `content` was read (or written) by the frontend EARLIER — after a sync
+	 *  write, `NoteWritten` → `readFile` → `indexNote`, and those handlers are not
+	 *  ordered per note. So the row is stamped by [`stamp_for_indexed_text`]: the
+	 *  file's mtime only when the file still holds exactly this text, else a stamp
+	 *  older than the file so the next heal re-indexes what is on disk. Stamping
+	 *  the file's current mtime on older text made the row look current to every
+	 *  heal, for good (security review L1 follow-up, 2026-12-13).
 	 */
 	indexNote: (path: string, content: string) => typedError<IndexNoteResponse, string>(__TAURI_INVOKE("index_note", { path, content })),
 	/**
@@ -518,8 +526,10 @@ export const commands = {
 	saveRoostNote: (path: string, content: string, baseHash: string | null) => typedError<SaveOutcome, string>(__TAURI_INVOKE("save_roost_note", { path, content, baseHash })),
 	getDiagnosticReport: (redactPaths: boolean | null) => typedError<DiagnosticReport, string>(__TAURI_INVOKE("get_diagnostic_report", { redactPaths })),
 	/**
-	 *  Pull a snapshot of recent log entries for the in-app log viewer's
+	 *  Pull a snapshot of recent raw log entries for the developer log viewer's
 	 *  initial render. Subsequent updates arrive via `log:event` Tauri events.
+	 *  Debug builds only: release builds return an error and emit no
+	 *  `log:event`. Bug reports use `get_diagnostic_report` instead.
 	 */
 	getRecentLogs: (limit: number | null) => typedError<LogEntry[], string>(__TAURI_INVOKE("get_recent_logs", { limit })),
 	/**
@@ -809,6 +819,16 @@ export const commands = {
 	 */
 	syncInit: (roostPath: string, deviceName: string) => typedError<SyncStatus, string>(__TAURI_INVOKE("sync_init", { roostPath, deviceName })),
 	/**
+	 *  A limit belongs to the currently installed roost on this device. A
+	 *  renderer cannot silently raise it or carry consent across a roost switch.
+	 */
+	syncExternalDeleteLimit: (roostPath: string, limit: number | null) => typedError<number, string>(__TAURI_INVOKE("sync_external_delete_limit", { roostPath, limit })),
+	/**
+	 *  Resolve ownership only for the installed folder. A renderer can ask for
+	 *  the dialog, but cannot grant consent or name an arbitrary folder to edit.
+	 */
+	syncRoostIdentity: (roostPath: string, action: RoostIdentityAction) => typedError<RoostIdentityStatus, string>(__TAURI_INVOKE("sync_roost_identity", { roostPath, action })),
+	/**
 	 *  Best-effort auto-resume after app restart. If the user previously
 	 *  enabled sync on this roost, spin the engine up and start hosting with
 	 *  the saved port + PIN — no UI interaction required. On anything less
@@ -956,6 +976,19 @@ export const commands = {
 	 *  to the bundled `corvux-mcp` helper.
 	 */
 	mcpConfigJson: (roost: string, mode: string | null) => typedError<string, string>(__TAURI_INVOKE("mcp_config_json", { roost, mode })),
+	/**  Where the Corvux skill stands for each AI tool. */
+	agentSkillStatus: () => typedError<AgentSkillTarget[], string>(__TAURI_INVOKE("agent_skill_status")),
+	/**
+	 *  Install or update the Corvux skill for one target (`claude-code` or
+	 *  `agents`). A copy changed outside Corvux is replaced only when
+	 *  `replace_edited` is true, and is backed up first.
+	 */
+	agentSkillInstall: (target: string, replaceEdited: boolean) => typedError<AgentSkillTarget, string>(__TAURI_INVOKE("agent_skill_install", { target, replaceEdited })),
+	/**
+	 *  Remove the Corvux skill for one target. A copy changed outside Corvux is
+	 *  never removed.
+	 */
+	agentSkillRemove: (target: string) => typedError<AgentSkillTarget, string>(__TAURI_INVOKE("agent_skill_remove", { target })),
 };
 
 /** Events */
@@ -1025,6 +1058,34 @@ export type AgentProfileInfo = {
 	id: string,
 	label: string,
 	summary: string,
+};
+
+/**  Where a target's skill stands. */
+export type AgentSkillState = 
+/**  No `SKILL.md`. */
+"missing" | 
+/**  The same text as this build. */
+"current" | 
+/**  Written by an older Corvux and untouched since: safe to replace. */
+"outdated" | 
+/**  Changed outside Corvux (or not Corvux's file): replaced only on request. */
+"edited";
+
+/**  One row of the "Corvux skill" settings list. */
+export type AgentSkillTarget = {
+	id: string,
+	label: string,
+	/**  Full path of the target's `SKILL.md`, for display. */
+	path: string,
+	/**  The tool's config folder exists on this computer. */
+	appFound: boolean,
+	state: AgentSkillState,
+	/**
+	 *  Set when the skill couldn't be checked (a permission error, say). The
+	 *  row then offers no buttons, and `state` is `Edited` so nothing is
+	 *  written without asking.
+	 */
+	problem: string | null,
 };
 
 /**
@@ -1964,6 +2025,10 @@ export type QueueSettings = {
 	/**  True iff a `QueueClient` is currently installed on the engine. */
 	active: boolean,
 };
+
+export type RoostIdentityAction = "inspect" | "restore" | "independent";
+
+export type RoostIdentityStatus = "ready" | "copy" | "unconfirmed" | "reopen";
 
 /**
  *  Roost tree changed (note created, renamed, deleted, or moved).

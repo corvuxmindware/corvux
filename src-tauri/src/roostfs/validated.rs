@@ -70,6 +70,18 @@ impl RoostFs for ValidatedFs {
         self.inner.write_atomic(rel, bytes).await
     }
 
+    async fn write_atomic_if_unchanged(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<super::CasWrite, RoostError> {
+        gate(rel)?;
+        self.inner
+            .write_atomic_if_unchanged(rel, bytes, expected)
+            .await
+    }
+
     async fn create(&self, rel: &str, initial: &[u8]) -> Result<(), RoostError> {
         gate(rel)?;
         self.inner.create(rel, initial).await
@@ -113,6 +125,10 @@ impl RoostFs for ValidatedFs {
             Err(e) if e.is_path_refusal() => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    fn exists_is_cheap(&self) -> bool {
+        self.inner.exists_is_cheap()
     }
 
     fn display_root(&self) -> &str {

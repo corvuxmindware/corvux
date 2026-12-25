@@ -51,11 +51,12 @@ pub use graph::{
     get_backlinks, get_full_graph, get_graph_stats, get_graph_window, get_note_links, get_note_tags,
 };
 pub use notes::{
-    all_tag_names, bulk_index_pass1, bulk_index_pass2, check_links, dangling_count,
-    file_mtime_secs, index_note_full, index_note_full_with_resolver, index_note_tasks,
-    list_all_notes, lookup_note_id_by_path, lookup_notes_by_ids, note_ids_set,
-    note_paths_under_dir, note_updated_ats, promote_dangling_links, purge_note,
-    reconcile_deleted_notes, top_tags, LinkReport, LinkResolution, LinkResolver, NoteIndexOutcome,
+    all_tag_names, bulk_index_pass1, bulk_index_pass1_at, bulk_index_pass2, check_links,
+    dangling_count, file_mtime_secs, index_note_full, index_note_full_at_mtime,
+    index_note_full_with_resolver, index_note_tasks, list_all_notes, lookup_note_id_by_path,
+    lookup_notes_by_ids, note_ids_set, note_paths_under_dir, note_updated_ats,
+    promote_dangling_links, purge_note, reconcile_deleted_notes, top_tags, LinkReport,
+    LinkResolution, LinkResolver, NoteIndexOutcome,
 };
 // DB-4 test fail-point (see `notes::tx_fail_point`): lets command-level tests
 // kill a per-note index transaction after its writes ran.

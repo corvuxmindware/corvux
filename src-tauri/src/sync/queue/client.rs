@@ -125,7 +125,15 @@ struct QueueClientInner {
     identity: Arc<Identity>,
     /// Cached bearer token; cleared on expiry or auth failure.
     token: Mutex<Option<CachedToken>>,
+    /// Bitmask of observed server capabilities (`HEADER_SERVER_CAPS`):
+    /// bit 0 = observed, bit 1 = revisions (`rev`), bit 2 = mailboxes (`mailbox`).
+    /// Starts at 0 (unobserved, fail-closed: neither capability assumed).
+    server_caps: std::sync::atomic::AtomicU8,
 }
+
+const CAP_OBSERVED: u8 = 1 << 0;
+const CAP_REVISIONS: u8 = 1 << 1;
+const CAP_MAILBOXES: u8 = 1 << 2;
 
 struct CachedToken {
     bearer_hex: crate::sensitive::SecretString,
@@ -181,18 +189,87 @@ impl QueueClient {
                 http,
                 identity,
                 token: Mutex::new(None),
+                server_caps: std::sync::atomic::AtomicU8::new(0),
             }),
         })
     }
 
+    /// Server capabilities observed from the most recent HTTP response
+    /// (`HEADER_SERVER_CAPS`). Before any response arrives, both flags are
+    /// `false` (fail-closed).
+    pub fn observed_caps(&self) -> ServerCaps {
+        let bits = self
+            .inner
+            .server_caps
+            .load(std::sync::atomic::Ordering::Acquire);
+        ServerCaps {
+            observed: bits & CAP_OBSERVED != 0,
+            revisions: bits & CAP_REVISIONS != 0,
+            mailboxes: bits & CAP_MAILBOXES != 0,
+        }
+    }
+
+    /// Ensure server capabilities have been observed at least once (reusing the
+    /// normal bearer-token auth handshake if no response has been seen yet, so
+    /// a cold unpair pays zero extra round-trips on the happy path).
+    pub async fn ensure_server_caps(&self) -> QueueResult<ServerCaps> {
+        let caps = self.observed_caps();
+        if caps.observed {
+            return Ok(caps);
+        }
+        let _ = self.token().await?;
+        Ok(self.observed_caps())
+    }
+
+    fn record_caps_from_headers(&self, headers: &reqwest::header::HeaderMap) {
+        let raw = headers
+            .get(HEADER_SERVER_CAPS)
+            .and_then(|v| v.to_str().ok());
+        let caps = ServerCaps::from_header(raw);
+        let mut bits = CAP_OBSERVED;
+        if caps.revisions {
+            bits |= CAP_REVISIONS;
+        }
+        if caps.mailboxes {
+            bits |= CAP_MAILBOXES;
+        }
+        self.inner
+            .server_caps
+            .store(bits, std::sync::atomic::Ordering::Release);
+    }
+
+    // F5/F6 (audit F6-3): the UNSCOPED calls below (`push`, `manifest`, `pull`,
+    // `delete`, `revoke`) exist for tests only. Production has exactly one way
+    // to talk to the queue — `push_with` (a revised, mailbox-tagged push) and the
+    // roost-scoped `manifest_in` / `pull_in` / `delete_in` / `revoke_in` — so the
+    // COMPILER, not a text search, refuses a production call that would list,
+    // pull, ack or revoke another roost's frames or push without a revision.
+    // `sync_invariants::f6_*` pins that these stay `#[cfg(test)]`.
+
     /// Push an encrypted payload to the queue for `recipient`.
     /// `dedup_key` lets the server collapse rapid-fire pushes from this
     /// sender into a single pending entry — typically the note path.
+    #[cfg(test)]
     pub async fn push(
         &self,
         recipient: NodeIdBytes,
         dedup_key: Vec<u8>,
         ciphertext: Vec<u8>,
+    ) -> QueueResult<PushResponse> {
+        self.push_with(recipient, dedup_key, ciphertext, PushExt::default())
+            .await
+    }
+
+    /// `push` (tests only) with optional extras (see [`PushExt`]) sent as request
+    /// headers. An old server ignores them; a server that understands the push
+    /// revision answers [`QueueErrorCode::StaleRevision`] when a newer upload
+    /// for the same `(sender, dedup_key)` is already pending.
+    pub async fn push_with(
+        &self,
+        recipient: NodeIdBytes,
+        dedup_key: Vec<u8>,
+        ciphertext: Vec<u8>,
+        ext: PushExt,
     ) -> QueueResult<PushResponse> {
         let body = encode(&PushRequest {
             protocol_version: QUEUE_PROTOCOL_VERSION,
@@ -204,15 +281,32 @@ impl QueueClient {
         // PushResponse is a tiny fixed-shape ack (message_id + expiry) — the
         // large ciphertext rides the REQUEST, already bounded server-side.
         let resp_bytes = self
-            .authed_post("/v1/push", body, TINY_RESPONSE_MAX_BYTES)
+            .authed_post_ext(
+                "/v1/push",
+                body,
+                TINY_RESPONSE_MAX_BYTES,
+                &ext,
+                &MailboxFilter::all(),
+            )
             .await?;
         decode::<PushResponse>(&resp_bytes).map_err(QueueClientError::Decode)
     }
 
-    /// List messages pending delivery to *us* (this device's NodeId).
+    /// List messages pending delivery to *us* (this device's NodeId), with no
+    /// roost filter: everything addressed to the device (an old client's view;
+    /// the engine uses [`Self::manifest_in`]).
+    #[cfg(test)]
     pub async fn manifest(&self) -> QueueResult<Vec<ManifestEntry>> {
+        self.manifest_in(&MailboxFilter::all()).await
+    }
+
+    /// `manifest` (tests only) for ONE roost: a server that understands mailboxes
+    /// lists only the frames tagged for `filter` plus untagged legacy frames; an
+    /// old server ignores the header and lists everything (the engine's own skip
+    /// rule then protects the other roosts' frames).
+    pub async fn manifest_in(&self, filter: &MailboxFilter) -> QueueResult<Vec<ManifestEntry>> {
         let bytes = self
-            .authed_get("/v1/manifest", MANIFEST_RESPONSE_MAX_BYTES)
+            .authed_get("/v1/manifest", MANIFEST_RESPONSE_MAX_BYTES, filter)
             .await?;
         let resp: ManifestResponse = decode(&bytes).map_err(QueueClientError::Decode)?;
         if resp.protocol_version != QUEUE_PROTOCOL_VERSION {
@@ -227,26 +321,56 @@ impl QueueClient {
     /// Stream the ciphertext for a specific message id. Caller is
     /// responsible for decrypting via the per-pair queue key — this
     /// client never touches plaintext.
+    #[cfg(test)]
     pub async fn pull(&self, message_id: MessageIdBytes) -> QueueResult<Vec<u8>> {
+        self.pull_in(message_id, &MailboxFilter::all()).await
+    }
+
+    /// `pull` (tests only) scoped to one roost's mailboxes (a frame of another
+    /// roost reads as `NotFound` on a server that understands mailboxes).
+    pub async fn pull_in(
+        &self,
+        message_id: MessageIdBytes,
+        filter: &MailboxFilter,
+    ) -> QueueResult<Vec<u8>> {
         let path = format!("/v1/pull/{}", hex::encode(message_id));
         // The one endpoint that legitimately returns up to MAX_MESSAGE_BYTES
         // of raw ciphertext — every other endpoint is a small typed ack.
-        self.authed_get(&path, MESSAGE_RESPONSE_MAX_BYTES).await
+        self.authed_get(&path, MESSAGE_RESPONSE_MAX_BYTES, filter)
+            .await
     }
 
     /// Acknowledge processing of a message; server drops it from storage.
+    #[cfg(test)]
     pub async fn delete(&self, message_id: MessageIdBytes) -> QueueResult<()> {
+        self.delete_in(message_id, &MailboxFilter::all()).await
+    }
+
+    /// `delete` (tests only) scoped to one roost's mailboxes: a frame of another
+    /// roost is left alone (`NotFound`) on a server that understands mailboxes.
+    pub async fn delete_in(
+        &self,
+        message_id: MessageIdBytes,
+        filter: &MailboxFilter,
+    ) -> QueueResult<()> {
         let url = format!(
             "{}/v1/pull/{}",
             self.inner.base_url,
             hex::encode(message_id)
         );
+        let scope = filter.header_value();
         // SYN-M2 twin: DELETE was the one authed verb not routed through the
         // re-auth path (authed_post/authed_get only cover POST/GET), so a 401
         // on delete wedged the outbox drain's ACK. Route it through the shared
         // helper — it gets the 401 re-auth retry AND the SYN-M3 bounded body.
         self.send_with_reauth(
-            |token| self.inner.http.delete(&url).header(AUTHORIZATION, token),
+            |token| {
+                let mut request = self.inner.http.delete(&url).header(AUTHORIZATION, token);
+                if let Some(scope) = &scope {
+                    request = request.header(HEADER_MAILBOXES, scope.as_str());
+                }
+                request
+            },
             TINY_RESPONSE_MAX_BYTES,
         )
         .await
@@ -258,14 +382,33 @@ impl QueueClient {
     /// the caller's side: a removed peer can still decrypt anything it already
     /// pulled, but this stops the server delivering ciphertext we queued for a
     /// device we've revoked. Returns the server's purged count (advisory).
+    #[cfg(test)]
     pub async fn revoke(&self, recipient: NodeIdBytes) -> QueueResult<u64> {
+        self.revoke_in(recipient, &MailboxFilter::all()).await
+    }
+
+    /// `revoke` (tests only) scoped to the mailboxes of the roost that unpaired: a
+    /// server that understands them purges only the frames tagged with one of
+    /// them, so another roost's pending frames for the same device survive. An
+    /// old server ignores the header and purges everything (the pre-F6 rule).
+    pub async fn revoke_in(
+        &self,
+        recipient: NodeIdBytes,
+        filter: &MailboxFilter,
+    ) -> QueueResult<u64> {
         let body = encode(&RevokeRequest {
             protocol_version: QUEUE_PROTOCOL_VERSION,
             recipient,
         })
         .map_err(QueueClientError::Encode)?;
         let resp_bytes = self
-            .authed_post("/v1/revoke", body, TINY_RESPONSE_MAX_BYTES)
+            .authed_post_ext(
+                "/v1/revoke",
+                body,
+                TINY_RESPONSE_MAX_BYTES,
+                &PushExt::default(),
+                filter,
+            )
             .await?;
         let resp: RevokeResponse = decode(&resp_bytes).map_err(QueueClientError::Decode)?;
         Ok(resp.purged)
@@ -273,26 +416,58 @@ impl QueueClient {
 
     // ── internals ────────────────────────────────────────────────────
 
-    async fn authed_post(&self, path: &str, body: Vec<u8>, max: usize) -> QueueResult<Vec<u8>> {
+    /// An authenticated POST plus the optional-extras headers (a push's) and
+    /// the mailbox scope (a revoke's); each is empty for the other. Both are
+    /// re-attached on the 401 re-auth retry too.
+    async fn authed_post_ext(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        max: usize,
+        ext: &PushExt,
+        scope: &MailboxFilter,
+    ) -> QueueResult<Vec<u8>> {
         let url = format!("{}{path}", self.inner.base_url);
+        let extras = ext.header_pairs();
+        let scope = scope.header_value();
         self.send_with_reauth(
             |token| {
-                self.inner
+                let mut request = self
+                    .inner
                     .http
                     .post(&url)
                     .header(AUTHORIZATION, token)
                     .header(CONTENT_TYPE, POSTCARD_MIME)
-                    .body(body.clone())
+                    .body(body.clone());
+                for (name, value) in &extras {
+                    request = request.header(*name, value.as_str());
+                }
+                if let Some(scope) = &scope {
+                    request = request.header(HEADER_MAILBOXES, scope.as_str());
+                }
+                request
             },
             max,
         )
         .await
     }
 
-    async fn authed_get(&self, path: &str, max: usize) -> QueueResult<Vec<u8>> {
+    async fn authed_get(
+        &self,
+        path: &str,
+        max: usize,
+        filter: &MailboxFilter,
+    ) -> QueueResult<Vec<u8>> {
         let url = format!("{}{path}", self.inner.base_url);
+        let scope = filter.header_value();
         self.send_with_reauth(
-            |token| self.inner.http.get(&url).header(AUTHORIZATION, token),
+            |token| {
+                let mut request = self.inner.http.get(&url).header(AUTHORIZATION, token);
+                if let Some(scope) = &scope {
+                    request = request.header(HEADER_MAILBOXES, scope.as_str());
+                }
+                request
+            },
             max,
         )
         .await
@@ -315,10 +490,12 @@ impl QueueClient {
     {
         let token = self.token().await?;
         let resp = build(sensitive_bearer(&token)?).send().await?;
+        self.record_caps_from_headers(resp.headers());
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.forget_token().await;
             let token = self.token().await?;
             let resp = build(sensitive_bearer(&token)?).send().await?;
+            self.record_caps_from_headers(resp.headers());
             return consume(resp, max).await;
         }
         consume(resp, max).await
@@ -360,6 +537,7 @@ impl QueueClient {
             .body(chal_body)
             .send()
             .await?;
+        self.record_caps_from_headers(resp.headers());
         let chal_bytes = consume(resp, TINY_RESPONSE_MAX_BYTES).await?;
         let chal: AuthChallenge = decode(&chal_bytes).map_err(QueueClientError::Decode)?;
 
@@ -386,6 +564,7 @@ impl QueueClient {
             .body(verify_body)
             .send()
             .await?;
+        self.record_caps_from_headers(resp.headers());
         let token_bytes = zeroize::Zeroizing::new(consume(resp, TINY_RESPONSE_MAX_BYTES).await?);
         let token: AuthToken = decode(&token_bytes).map_err(QueueClientError::Decode)?;
         // Anchor the server-supplied lifetime *duration* to our own monotonic

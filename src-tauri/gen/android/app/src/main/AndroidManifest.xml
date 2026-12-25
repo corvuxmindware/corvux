@@ -83,9 +83,14 @@
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <!-- adjustResize: keep the page above the keyboard. Unset, Android may
+             push the page up instead and never tells it, so the app cannot
+             see that the keyboard is open. Guarded by
+             tests/android_manifest_guard.rs. -->
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
             android:exported="true">

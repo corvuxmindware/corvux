@@ -13,13 +13,13 @@
 //! DO pair and union-merge on their first sync. The only first-pair guards are
 //! the folder-name match and the pairing UI's merge confirmation.
 //!
-//! The file is copied along with the roost folder. Two folders holding the
-//! same `vault-id.bin` (a copied roost) currently look like ONE roost to this
-//! install — `paths::roost_db_dir` keys the per-roost state dir by this id, so
-//! they share the index, the sync DocStore/outbox and `peers.bin`, and they
-//! advertise the same id to peers. Known, pre-existing, not yet detected
-//! (tracked in cx-area-sync SYN-I11 / area B). Per-peer keychain secrets are
-//! scoped by `peers.bin`'s own `scope`, not by this id (see `peer_store`).
+//! The file is copied along with the roost folder, so two folders can hold the
+//! same `vault-id.bin` (a copied roost). `paths::roost_db_dir` keys the
+//! per-roost state dir by this id, and that dir's marker records which folder
+//! owns it: `paths::ownership_conflict` keeps a copy on its own local index and
+//! pauses its sync until the user chooses (SYN-I11). Per-peer
+//! keychain secrets are scoped by `peers.bin`'s own `scope`, not by this id
+//! (see `peer_store`).
 //!
 //! ## Storage
 //!
@@ -69,6 +69,62 @@ pub fn lookup_vault_id_sync(roost_root: &Path) -> io::Result<Option<[u8; 16]>> {
         StoredId::Valid(id) => Ok(Some(id)),
         StoredId::Absent | StoredId::WrongSize(_) => Ok(None),
     }
+}
+
+/// Whether the folder at `roost_root` can be seen right now. The startup GC
+/// asks before trusting [`lookup_vault_id_sync`]: for a folder it can't see,
+/// that lookup answers with the PATH-DERIVED id, while the folder's real
+/// index dir is named after its `vault-id.bin` (2026-12-13: an iOS
+/// Files/iCloud folder is unreadable until `open_roost` resumes its
+/// bookmark). Read-only (a `stat`), like the lookup; kept here so a roost
+/// folder is touched only through this module (RF-6).
+pub fn roost_folder_reachable(roost_root: &Path) -> bool {
+    roost_root.is_dir()
+}
+
+/// Read-only: do two native roost paths resolve to the exact same physical
+/// directory on disk (symlinks, drive/case variants, trailing slashes)?
+/// Used by duplicate-`vault-id.bin` detection so two spellings of ONE folder
+/// never falsely look like a copied roost.
+pub fn same_roost_folder(a: &Path, b: &Path) -> bool {
+    crate::roostfs::native::same_directory(a, b)
+}
+
+/// Explicitly assign a brand-new random 16-byte `vault-id.bin` to `roost_root`
+/// (atomic, symlink-safe write through `NativeFs`). NEVER called automatically:
+/// only for an explicit user-confirmed detachment of a copied roost so it stops
+/// sharing `vault-id.bin` with its original.
+pub(crate) fn assign_fresh_vault_id_sync(
+    roost_root: &Path,
+    prepare: impl FnOnce(&[u8; 16], &[u8; 16]) -> io::Result<()>,
+) -> io::Result<()> {
+    if !roost_root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot assign a fresh sync identity to an unreachable or non-folder roost",
+        ));
+    }
+    let fs = native_view(roost_root);
+    let rel = vault_id_rel();
+    let StoredId::Valid(previous) = read_native_vault_id(&fs)? else {
+        return Err(io::Error::other(
+            "the copied identity is no longer available",
+        ));
+    };
+    let mut id = [0u8; 16];
+    loop {
+        OsRng.fill_bytes(&mut id);
+        if id != [0u8; 16] && id != previous {
+            break;
+        }
+    }
+    // Prepare a clean, marked index before publishing the new identity. A
+    // failure here must leave the original file and pairings intact.
+    prepare(&previous, &id)?;
+    if !matches!(read_native_vault_id(&fs)?, StoredId::Valid(current) if current == previous) {
+        return Err(io::Error::other("the copied identity changed during setup"));
+    }
+    fs.write_atomic_blocking(&rel, &id).map_err(to_io)
 }
 
 /// What `<roost>/.corvux/vault-id.bin` holds right now.

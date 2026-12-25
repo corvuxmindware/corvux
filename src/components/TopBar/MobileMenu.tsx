@@ -163,7 +163,6 @@ export default function MobileMenu(props: MobileMenuProps) {
       title="More"
       variant="sheet"
       grabHandle
-      handleAndroidBack
     >
       <div class="py-1">
         <For each={items()}>

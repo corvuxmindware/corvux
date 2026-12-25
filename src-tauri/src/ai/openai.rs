@@ -31,7 +31,7 @@ use tauri_specta::Event;
 
 use crate::events;
 
-use super::provider::{ChatMessage, ChatRole, LLMProvider};
+use super::provider::{plain_text_turns, ChatMessage, ChatRole, LLMProvider};
 use super::streaming::consumer::SseEvents;
 use super::streaming::openai_compat_chat::spawn_openai_compat_chat;
 use super::streaming::{push_capped, MAX_STREAMED_TEXT_BYTES};
@@ -46,12 +46,16 @@ use super::tool_translator::openai_compat::{
 /// direct" means api.openai.com.
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
 
-/// Output-token cap sent as `max_completion_tokens`. On GPT-5.x reasoning
-/// models this budget covers reasoning tokens too, so it's set generously
-/// (8192) — too low and the model can spend the whole budget thinking and
-/// return an empty visible answer. `agent_loop_v2`'s MAX_TOKENS recovery
-/// still catches a hard cap.
+/// Output-token cap sent as `max_completion_tokens` for non-reasoning models
+/// (gpt-4o / gpt-4.1). Reasoning models get [`REASONING_COMPLETION_TOKENS`];
+/// [`completion_token_cap`] picks. `agent_loop_v2`'s MAX_TOKENS recovery still
+/// catches a hard cap.
 const MAX_COMPLETION_TOKENS: u32 = 8192;
+
+/// Cap for reasoning models (o-series, GPT-5+): the budget covers reasoning
+/// tokens too, and OpenAI advises reserving at least 25,000. It is a ceiling,
+/// not a charge — only tokens actually produced are billed.
+const REASONING_COMPLETION_TOKENS: u32 = 32_000;
 
 pub struct OpenAiChat {
     api_key: crate::sensitive::SecretString,
@@ -134,22 +138,83 @@ impl<R: tauri::Runtime + 'static> LLMProvider<R> for OpenAiChat {
 /// Chat Completions; the Responses API would lift it but is a separate wire
 /// format.
 ///
-/// Sent ONLY for models documented to take it — GPT-5.4 and later 5.x, and
-/// GPT-6 — because older models (gpt-4o, gpt-4.1, o-series, gpt-5/5.1-5.3)
-/// reject the parameter or don't need it. `-pro`, `chat` and `codex` variants
-/// are excluded: Pro models take only `medium`/`high`/`xhigh` and are
-/// Responses-only, and the others are not tool-calling reasoning models.
+/// Sent ONLY for GPT-5.4 and later 5.x, because older models (gpt-4o,
+/// gpt-4.1, o-series, gpt-5/5.1-5.3) reject the parameter or don't need it.
+/// GPT-6 is NOT here: GPT-6 Astra returns 400 on `none`, 6.1 Sol and the 6.2
+/// models reject it too, and OpenAI says Astra and Sol "require the Responses
+/// API for tool calling" — see [`needs_responses_api_for_tools`]. `-pro`,
+/// `chat` and `codex` variants are excluded: Pro models take only
+/// `medium`/`high`/`xhigh` and are Responses-only, and the others are not
+/// tool-calling reasoning models.
 pub(crate) fn tool_reasoning_effort(model: &str) -> Option<&'static str> {
     let id = model.trim().to_ascii_lowercase();
     if id.contains("-pro") || id.contains("chat") || id.contains("codex") {
         return None;
     }
+    let (major, minor) = gpt_version(&id)?;
+    (major == 5 && minor >= 4).then_some("none")
+}
+
+/// `gpt-<major>[.<minor>]…` → `(major, minor)`; `None` for any other id.
+/// `gpt-5.4-nano` → (5, 4), `gpt-5-mini` → (5, 0), `gpt-6.3-astra` → (6, 3).
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    let id = model.trim().to_ascii_lowercase();
     let rest = id.strip_prefix("gpt-")?;
     let mut parts = rest.splitn(2, '.');
     let major: u32 = digits_prefix(parts.next()?)?;
     let minor: u32 = parts.next().and_then(digits_prefix).unwrap_or(0);
-    let supported = major >= 6 || (major == 5 && minor >= 4);
-    supported.then_some("none")
+    Some((major, minor))
+}
+
+/// GPT-6 and later can't call tools on Chat Completions — the only OpenAI API
+/// Corvux speaks. (`none` effort is refused, and any other effort with tools is
+/// unsupported on Chat Completions from GPT-5.4 on.) Every agent turn sends
+/// tools, so such a model is refused up front with [`GPT6_TOOLS_UNSUPPORTED`]
+/// instead of a raw 400 from OpenAI.
+pub(crate) fn needs_responses_api_for_tools(model: &str) -> bool {
+    gpt_version(model).is_some_and(|(major, _)| major >= 6)
+}
+
+/// Shown when a GPT-6 model is chosen. Plain words: it reaches the chat panel.
+pub(crate) const GPT6_TOOLS_UNSUPPORTED: &str =
+    "This OpenAI model (GPT-6 or newer) can only use tools through OpenAI's newer \
+     Responses API, which Corvux doesn't support yet, so it can't search or edit \
+     your notes. Open Settings → AI → OpenAI and choose GPT-5.5.";
+
+/// A reasoning model: the o-series and GPT-5 or newer. These spend part of the
+/// output budget thinking and refuse some classic parameters.
+fn is_reasoning_model(model: &str) -> bool {
+    let id = model.trim().to_ascii_lowercase();
+    let o_series = id
+        .strip_prefix('o')
+        .and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_digit());
+    o_series || gpt_version(&id).is_some_and(|(major, _)| major >= 5)
+}
+
+/// `max_completion_tokens` for a model. It covers "visible output tokens and
+/// reasoning tokens", and OpenAI advises "reserving at least 25,000 tokens" for
+/// reasoning models, or a long final answer at the default effort can come
+/// back empty with `finish_reason: length` (billed, nothing shown). Older
+/// models keep 8192 — gpt-4o's output ceiling is 16,384, so a bigger cap there
+/// would itself be a 400.
+fn completion_token_cap(model: &str) -> u32 {
+    if is_reasoning_model(model) {
+        REASONING_COMPLETION_TOKENS
+    } else {
+        MAX_COMPLETION_TOKENS
+    }
+}
+
+/// The legacy path's stop sequence. Reasoning models refuse `stop` (documented
+/// for o3/o4-mini; reported for GPT-5.x as "Unsupported parameter: 'stop'"),
+/// which turned the agent's final no-tool answer into a 400.
+fn legacy_stop(model: &str) -> Vec<String> {
+    if is_reasoning_model(model) {
+        Vec::new()
+    } else {
+        vec!["</tool_call>".to_string()]
+    }
 }
 
 /// `reasoning_effort` for a request carrying `tool_count` tool definitions: a
@@ -249,7 +314,8 @@ async fn stream_chat_impl<R: tauri::Runtime>(
             });
         }
     }
-    for m in messages {
+    // Tool results become user text; empty turns dropped; roles alternate.
+    for m in plain_text_turns(messages) {
         chat.push(OpenAiMessage {
             role: match m.role {
                 ChatRole::User => "user",
@@ -266,8 +332,8 @@ async fn stream_chat_impl<R: tauri::Runtime>(
         model,
         messages: chat,
         stream: true,
-        max_completion_tokens: MAX_COMPLETION_TOKENS,
-        stop: vec!["</tool_call>".to_string()],
+        max_completion_tokens: completion_token_cap(model),
+        stop: legacy_stop(model),
     };
 
     // `bearer_auth` marks the value sensitive; a hand-built Authorization
@@ -347,6 +413,12 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
     tools: Vec<ToolDef>,
     cancel: Arc<AtomicBool>,
 ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    // GPT-6+ can't call tools on Chat Completions; say so plainly instead of
+    // passing OpenAI's raw 400 through. Nothing is sent.
+    if !tools.is_empty() && needs_responses_api_for_tools(&model) {
+        return Err(GPT6_TOOLS_UNSUPPORTED.to_string());
+    }
+
     let url = format!("{}/chat/completions", OPENAI_BASE);
 
     tracing::info!(
@@ -367,7 +439,7 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         // universally and omit the other two. See module docs.
         temperature: None,
         max_tokens: None,
-        max_completion_tokens: Some(MAX_COMPLETION_TOKENS),
+        max_completion_tokens: Some(completion_token_cap(&model)),
         reasoning_effort: request_reasoning_effort(&model, tools.len()),
         tools: build_openai_tools(&tools),
     };
@@ -415,18 +487,18 @@ mod tests {
                 },
             ],
             stream: true,
-            max_completion_tokens: 8192,
-            stop: vec!["</tool_call>".into()],
+            max_completion_tokens: completion_token_cap("gpt-5.5"),
+            stop: legacy_stop("gpt-5.5"),
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "gpt-5.5");
         assert_eq!(json["stream"], true);
         assert_eq!(json["messages"][0]["role"], "system");
-        assert_eq!(json["max_completion_tokens"], 8192);
+        assert_eq!(json["max_completion_tokens"], REASONING_COMPLETION_TOKENS);
         // GPT-5.x rejects these — must be absent.
         assert!(json.get("temperature").is_none());
         assert!(json.get("max_tokens").is_none());
-        assert_eq!(json["stop"][0], "</tool_call>");
+        assert!(json.get("stop").is_none());
     }
 
     #[test]
@@ -479,8 +551,6 @@ mod tests {
             "gpt-5.5",
             "gpt-5.5-2026-04-23",
             "gpt-5.10",
-            "gpt-6-luna",
-            "gpt-6.1-terra",
             "GPT-5.5",
             " gpt-5.5 ",
         ] {
@@ -516,6 +586,60 @@ mod tests {
         ] {
             assert_eq!(tool_reasoning_effort(m), None, "{m:?}");
         }
+    }
+
+    #[test]
+    fn gpt_6_is_refused_for_tools_and_never_sent_effort_none() {
+        // GPT-6 Astra returns 400 on `none`; 6.1 Sol and 6.2 reject it; Astra
+        // and Sol need the Responses API for tools. Sending `none` (the old
+        // behaviour for major >= 6) was a guaranteed 400 on every agent turn.
+        for m in [
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "GPT-6.3-Astra",
+        ] {
+            assert_eq!(tool_reasoning_effort(m), None, "{m:?}");
+            assert!(needs_responses_api_for_tools(m), "{m:?}");
+        }
+        for m in [
+            "gpt-5.5",
+            "gpt-5.4-nano",
+            "gpt-4o",
+            "o3",
+            "claude-sonnet-5",
+            "",
+        ] {
+            assert!(!needs_responses_api_for_tools(m), "{m:?}");
+        }
+        assert!(GPT6_TOOLS_UNSUPPORTED.contains("GPT-5.5"));
+    }
+
+    #[test]
+    fn reasoning_models_get_a_big_cap_and_no_stop_sequence() {
+        // `max_completion_tokens` includes reasoning tokens (OpenAI: reserve at
+        // least 25,000), and reasoning models refuse `stop` — both broke the
+        // agent's final no-tool answer on GPT-5.x.
+        for m in [
+            "gpt-5.5",
+            "gpt-5.4-nano",
+            "gpt-5",
+            "gpt-5-mini",
+            "o3",
+            "o4-mini",
+            "gpt-6.3-astra",
+        ] {
+            assert!(completion_token_cap(m) >= 25_000, "{m:?}");
+            assert!(legacy_stop(m).is_empty(), "{m:?}");
+        }
+        // gpt-4o's output ceiling is 16,384: keep the old cap and stop sequence.
+        for m in ["gpt-4o", "gpt-4.1-mini", "gpt-3.5-turbo"] {
+            assert_eq!(completion_token_cap(m), 8192, "{m:?}");
+            assert_eq!(legacy_stop(m), vec!["</tool_call>".to_string()], "{m:?}");
+        }
+        // Not mistaken for the o-series.
+        assert!(!is_reasoning_model("omni-something"));
     }
 
     #[test]

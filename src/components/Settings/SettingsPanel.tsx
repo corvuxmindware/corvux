@@ -7,6 +7,7 @@ import {
   onMount,
   type JSX,
 } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { isMobile } from "../../lib/platform";
 import { isSecurityCancel } from "../../lib/error";
 import AppearanceSection from "./AppearanceSection";
@@ -58,7 +59,7 @@ export interface SettingsPanelProps {
  *   notch/status bar.
  * - Desktop: centered modal, 560 px wide, 85 vh max-height, rounded.
  *
- * Escape: pops to index from a sub-page; closes from index.
+ * Escape and Android's Back: pop to index from a sub-page; close from index.
  */
 export default function SettingsPanel(props: SettingsPanelProps) {
   const [page, setPage] = createSignal<PageId>(props.initialPage ?? "index");
@@ -71,37 +72,11 @@ export default function SettingsPanel(props: SettingsPanelProps) {
     else props.onClose();
   }
 
-  // Android hardware back button → treat like Escape: pop one level if
-  // we're on a sub-page, otherwise close the modal. Without this handler
-  // the Android back button calls history.back() on an empty history
-  // stack and the OS quits the whole app.
-  //
-  // Pattern: push one history entry per modal open. When back fires, a
-  // popstate event is emitted for THIS entry. We intercept it, do our
-  // own dismiss logic, and never actually leave our app's history root.
-  function handlePopState() {
-    if (page() !== "index") {
-      // Re-push so the next back press can also be captured — otherwise
-      // the second tap would exit the app.
-      setPage("index");
-      history.pushState({ corvuxSettings: true }, "");
-    } else {
-      props.onClose();
-    }
-  }
+  createAndroidBackClose(() => true, () => props.onClose());
+  createAndroidBackClose(() => page() !== "index", () => setPage("index"));
 
-  onMount(() => {
-    document.addEventListener("keydown", handleKey);
-    // Seed a history entry so the first Android back press is ours to
-    // handle via popstate. Browser still treats us as "at the page";
-    // we just have one extra entry to consume.
-    history.pushState({ corvuxSettings: true }, "");
-    window.addEventListener("popstate", handlePopState);
-  });
-  onCleanup(() => {
-    document.removeEventListener("keydown", handleKey);
-    window.removeEventListener("popstate", handlePopState);
-  });
+  onMount(() => document.addEventListener("keydown", handleKey));
+  onCleanup(() => document.removeEventListener("keydown", handleKey));
 
   const currentTitle = createMemo<string>(() => {
     const p = page();
@@ -195,7 +170,9 @@ export default function SettingsPanel(props: SettingsPanelProps) {
           // sticky header) renders under the status bar. The top inset must
           // live on the sticky header instead (below) — its opaque bg covers
           // the status-bar strip and the header pins beneath it.
-          "padding-bottom": "env(safe-area-inset-bottom)",
+          // The keyboard inset is room to scroll the last fields above it.
+          "padding-bottom":
+            "calc(env(safe-area-inset-bottom) + var(--corvux-keyboard-inset, 0px))",
           "padding-left": "env(safe-area-inset-left)",
           "padding-right": "env(safe-area-inset-right)",
         }}
@@ -250,7 +227,7 @@ interface PageMeta {
 
 const PAGES: PageMeta[] = [
   { id: "appearance", label: "Appearance", description: "Theme, font, size, line height", group: "options" },
-  { id: "ai", label: "AI Models", description: "Provider, API keys, chat model, embeddings", group: "options" },
+  { id: "ai", label: "AI Models", description: "Provider, API keys, chat model", group: "options" },
   { id: "agent", label: "Corvux Agent", description: "Approvals, roost conventions, tool history", group: "options" },
   { id: "tasks", label: "Tasks", description: "Folders excluded from the Tasks pane", group: "options" },
   { id: "privacy", label: "Privacy", description: "What leaves your device, what stays", group: "options" },

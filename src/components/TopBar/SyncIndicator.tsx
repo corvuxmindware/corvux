@@ -2,6 +2,7 @@ import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-j
 import { syncStatusStore } from "../../stores/sync";
 import { isTauri } from "../../lib/invoke";
 import { isMobile } from "../../lib/platform";
+import { toastStore } from "../Toast/Toast";
 
 // The ↓N ↑N transfer readout must only appear when a peer is actually
 // connected — then a number honestly means "moving data right now". With no
@@ -18,9 +19,9 @@ export function shouldShowTransferCounts(
 }
 
 interface SyncIndicatorProps {
-  // Called only when the user has never set sync up (no paired peers,
-  // no saved prefs). Indicates we should drop them into Settings →
-  // Sync to go through first-time pairing. A plain click on an already-
+  // Called only when there is no saved sync session for the open roost: sync
+  // was never set up, or it was set up in another roost. Indicates we should
+  // drop the user into Settings → Sync. A plain click on an already-
   // configured indicator never opens settings.
   onNeedsSetup: () => void;
 }
@@ -110,6 +111,23 @@ export default function SyncIndicator(props: SyncIndicatorProps) {
 
   async function handleClick() {
     const result = await syncStatusStore.triggerSync();
+    // A phone's top bar has no room for the note beside the button, so there
+    // the reply is a toast. Without it a tap looks dead.
+    if (isMobile() && result !== "needs-setup") {
+      if (result === "error") {
+        toastStore.show("Sync couldn't start. Open Settings → Sync to see why.", "warning");
+      } else if (result === "autostarted") {
+        toastStore.show("Reconnecting…", "info");
+      } else {
+        toastStore.show(
+          syncStatusStore.connectedPeers() > 0
+            ? "Sync is live"
+            : "Sync is on. No other device is connected.",
+          "info",
+        );
+      }
+      return;
+    }
     switch (result) {
       case "running":
         flash("Sync is live");
@@ -118,8 +136,8 @@ export default function SyncIndicator(props: SyncIndicatorProps) {
         flash("Reconnecting…", 4000);
         break;
       case "needs-setup":
-        // Only case where we route through Settings — the user has no
-        // paired peer to reconnect to yet. First-run bootstrap.
+        // Only case where we route through Settings — this roost has no
+        // sync session to resume.
         props.onNeedsSetup();
         break;
       case "error":

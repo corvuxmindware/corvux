@@ -2451,6 +2451,12 @@
           "markdownDescription": "Denies the save command without any pre-configured scope."
         },
         {
+          "description": "No permissions. The iOS Bonjour plugin has no webview-reachable command: Rust registers the sync advert directly, so page script can never advertise a TXT record of its own. Do not add commands here without a privacy review — the advert reaches every device on every network the user joins.",
+          "type": "string",
+          "const": "ios-bonjour:default",
+          "markdownDescription": "No permissions. The iOS Bonjour plugin has no webview-reachable command: Rust registers the sync advert directly, so page script can never advertise a TXT record of its own. Do not add commands here without a privacy review — the advert reaches every device on every network the user joins."
+        },
+        {
           "description": "Default permissions for the iOS picker plugin. Grants folder pick + scoped-access resume/release.\n#### This default permission set includes:\n\n- `allow-pick-folder`\n- `allow-resume-access`\n- `allow-release-access`",
           "type": "string",
           "const": "ios-picker:default",

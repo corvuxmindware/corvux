@@ -6,6 +6,7 @@ import { tabStore } from "../stores/tabs";
 import { graphStore } from "../stores/graph";
 import { chatStore } from "../stores/chat";
 import { syncStatusStore } from "../stores/sync";
+import { matchesRel, relMatcher } from "./rel-match";
 import { invalidateImageInEditors } from "../components/Editor/extensions/image-embed";
 import { invalidateAudioInEditors } from "../components/Editor/extensions/audio-embed";
 import { markAttachmentTooLarge } from "../components/Editor/extensions/attachment-missing-notice";
@@ -333,46 +334,30 @@ export function installSyncAndFocusListeners() {
     // AUDIT-027: subscribe via the syncStatusStore fan-out instead of
     // opening a second Tauri `sync://event` listener. Same payloads, one
     // deserialise per backend emit.
-    // Does a candidate path (tab path / file-tree entry — absolute or
-    // SAF tree-uri form) refer to the same note as the roost-relative path
-    // `rel` the sync engine emits? Suffix-match handles desktop; SAF URIs are
-    // URL-encoded (`%2FCorvux%2Ffoo.md`) so we decode once before matching.
-    const matchesRel = (candidate: string, rel: string): boolean => {
-      let decoded = candidate;
-      try {
-        decoded = decodeURIComponent(candidate);
-      } catch {
-        // Not URI-encoded (or malformed) — fall through to the raw form.
-      }
-      return (
-        candidate === rel ||
-        decoded === rel ||
-        candidate.endsWith(`/${rel}`) ||
-        candidate.endsWith(`\\${rel}`) ||
-        decoded.endsWith(`/${rel}`) ||
-        decoded.endsWith(`\\${rel}`)
-      );
-    };
-
+    // `matchesRel` (./rel-match): does a tab / file-tree path refer to the
+    // same note as the roost-relative path an event carries? Compares in NFC.
     // Find a note's display-path (the form the file tree + FTS index are
     // keyed under) from the file tree, given the roost-relative path.
-    const findDisplayPath = (
-      entries: { path: string; is_dir: boolean; children: unknown[] }[],
-      rel: string,
+    type TreeEntries = { path: string; is_dir: boolean; children: unknown[] }[];
+    const findInTree = (
+      entries: TreeEntries,
+      match: (candidate: string) => boolean,
     ): string | undefined => {
       for (const e of entries) {
         if (e.is_dir) {
-          const found = findDisplayPath(
-            e.children as typeof entries,
-            rel,
-          );
+          const found = findInTree(e.children as TreeEntries, match);
           if (found) return found;
-        } else if (matchesRel(e.path, rel)) {
+        } else if (match(e.path)) {
           return e.path;
         }
       }
       return undefined;
     };
+    // Exact spelling first over the WHOLE tree, NFC only as a fallback: when both
+    // spellings of a name exist, an event for the decomposed twin must not resolve
+    // to the composed one (its cleanup would drop a live note's search entry).
+    const findDisplayPath = (entries: TreeEntries, rel: string): string | undefined =>
+      findInTree(entries, relMatcher(rel, true)) ?? findInTree(entries, relMatcher(rel));
 
     unlistenSync = syncStatusStore.onEvent((ev) => {
       if (ev.kind === "attachment_written") {
@@ -435,7 +420,7 @@ export function installSyncAndFocusListeners() {
           //    overlay stop showing the deleted note.
           void unwrap(commands.purgeNoteFromGraph(p))
             .then(() => graphStore.notePurged())
-            .catch((err) => log.warn("startup", `note_deleted graph purge failed for ${p}`, err));
+            .catch((err) => log.warn("startup", "note_deleted graph purge failed", { path: p, e: err }));
           // 3. Remove from the FTS5 index. It's keyed by the display path, so
           //    resolve that from the file tree (still present pre-refresh),
           //    falling back to the open tab path.
@@ -448,11 +433,11 @@ export function installSyncAndFocusListeners() {
             // genuine external deletes (self-write echoes bailed above).
             void unwrap(commands.recordExternalDelete(display))
               .catch((err) =>
-                log.warn("startup", `record external delete failed for ${display}`, err),
+                log.warn("startup", "record external delete failed", { path: display, e: err }),
               )
               .finally(() => {
                 void unwrap(commands.removeFromSearch(display)).catch((err) =>
-                  log.warn("startup", `note_deleted FTS remove failed for ${display}`, err),
+                  log.warn("startup", "note_deleted FTS remove failed", { path: display, e: err }),
                 );
               });
           }
@@ -479,10 +464,9 @@ export function installSyncAndFocusListeners() {
         }
         void unwrap(commands.readFile(probePath)).then(
           () =>
-            log.warn(
-              "startup",
-              `note_deleted ignored — ${probePath} still exists (spurious echo)`,
-            ),
+            log.warn("startup", "note_deleted ignored — the file still exists (spurious echo)", {
+              path: probePath,
+            }),
           () => runDeleteCleanup(),
         );
         return;
@@ -519,7 +503,8 @@ export function installSyncAndFocusListeners() {
         if (!display) {
           log.warn(
             "startup",
-            `note_written: could not resolve a display path for ${p}; graph/tasks not updated`,
+            "note_written: could not resolve a display path; graph/tasks not updated",
+            { path: p },
           );
           return;
         }
@@ -537,11 +522,11 @@ export function installSyncAndFocusListeners() {
           try {
             await unwrap(commands.recordExternalEdit(display, content));
           } catch (err) {
-            log.warn("startup", `record external edit failed for ${display}`, err);
+            log.warn("startup", "record external edit failed", { path: display, e: err });
           }
           await graphStore.indexNote(display, content);
         } catch (err) {
-          log.warn("startup", `note_written reindex failed for ${display}`, err);
+          log.warn("startup", "note_written reindex failed", { path: display, e: err });
         }
       })();
 

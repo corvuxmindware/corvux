@@ -6,12 +6,15 @@ import { reportActionError } from "../../../lib/action-error";
 import { isMobile } from "../../../lib/platform";
 import { lsSet, lsRemove, lsKeysWithPrefix } from "../../../lib/storage";
 import { roostStore } from "../../../stores/roost";
-import { syncStatusStore } from "../../../stores/sync";
+import { shortDeviceId, syncStatusStore } from "../../../stores/sync";
 
 import HowSyncWorks from "./HowSyncWorks";
+import RoostIdentityGate from "./RoostIdentityGate";
+import ExternalDeleteLimit from "./ExternalDeleteLimit";
 import IrohPairingPanel from "./IrohPairingPanel";
 import PeerList from "./PeerList";
 import QueuePanel from "./QueuePanel";
+import RecoveryHelp from "./RecoveryHelp";
 import ScanActions from "./ScanActions";
 import {
   EMPTY_STATUS,
@@ -229,7 +232,7 @@ export default function SyncSection() {
         try {
           await unwrap(commands.syncUnpair(peer.device_id));
         } catch (e) {
-          log.warn("sync", `unpair ${peer.device_id} failed`, e);
+          log.warn("sync", `unpair ${shortDeviceId(peer.device_id)} failed`, e);
         }
       }
       await unwrap(commands.syncResetDocstore());
@@ -269,7 +272,6 @@ export default function SyncSection() {
     }
   };
 
-  const [showRecovery, setShowRecovery] = createSignal(false);
   const mobile = isMobile();
 
   return (
@@ -320,27 +322,29 @@ export default function SyncSection() {
           <Show
             when={status().our_device_id || initialized()}
             fallback={
-              <div class="space-y-2">
-                <div class="flex items-center gap-2">
-                  <label class="text-text-secondary text-xs w-24">
-                    Device name
-                  </label>
-                  <input
-                    class="flex-1 bg-bg-secondary border border-border rounded px-2 py-1 text-sm"
-                    value={deviceName()}
-                    onInput={(e) => setDeviceName(e.currentTarget.value)}
-                  />
+              <RoostIdentityGate path={roostStore.roostPath()}>
+                <div class="space-y-2">
+                  <div class="flex items-center gap-2">
+                    <label class="text-text-secondary text-xs w-24">
+                      Device name
+                    </label>
+                    <input
+                      class="flex-1 bg-bg-secondary border border-border rounded px-2 py-1 text-sm"
+                      value={deviceName()}
+                      onInput={(e) => setDeviceName(e.currentTarget.value)}
+                    />
+                  </div>
+                  <button
+                    class="w-full bg-bg-secondary hover:bg-bg-tertiary border border-border rounded px-3 py-1.5 text-sm"
+                    onClick={initEngine}
+                  >
+                    Enable sync on this roost
+                  </button>
+                  <Show when={initError()}>
+                    <div class="text-red-400 text-xs">{initError()}</div>
+                  </Show>
                 </div>
-                <button
-                  class="w-full bg-bg-secondary hover:bg-bg-tertiary border border-border rounded px-3 py-1.5 text-sm"
-                  onClick={initEngine}
-                >
-                  Enable sync on this roost
-                </button>
-                <Show when={initError()}>
-                  <div class="text-red-400 text-xs">{initError()}</div>
-                </Show>
-              </div>
+              </RoostIdentityGate>
             }
           >
             {/* Status pill + transient banner. */}
@@ -415,53 +419,11 @@ export default function SyncSection() {
               onResetDocstore={resetDocstore}
             />
 
+            <ExternalDeleteLimit path={roostStore.roostPath()} />
+
             <QueuePanel />
 
-            {/* Recovery — collapsed by default. Reads like a quick-ref
-                runbook so a user whose sync got weird has somewhere to
-                start before opening a bug report. */}
-            <div class="border border-border rounded">
-              <button
-                class="w-full flex items-center justify-between px-3 py-2 text-xs text-text-secondary hover:bg-bg-hover"
-                onClick={() => setShowRecovery((v) => !v)}
-              >
-                <span class="font-medium">If sync gets stuck</span>
-                <span class="text-text-muted">{showRecovery() ? "−" : "+"}</span>
-              </button>
-              <Show when={showRecovery()}>
-                <div class="px-3 pb-3 text-[11px] text-text-muted leading-relaxed space-y-2 border-t border-border">
-                  <p>
-                    <strong class="text-text-secondary">A peer won't reconnect.</strong>{" "}
-                    Click the peer in the list above and unpair it, then re-pair from
-                    both ends. The PIN is fresh each time — old PINs won't be reused.
-                  </p>
-                  <p>
-                    <strong class="text-text-secondary">A note has the wrong content
-                    on one device.</strong> The most recent edit on either device wins
-                    after the next sync. To force a direction, open the note on the
-                    "good" device, save once (any whitespace edit), and the change
-                    propagates. CRDT merges line-level — if both sides edited the
-                    same line concurrently, both versions appear and you reconcile
-                    manually.
-                  </p>
-                  <p>
-                    <strong class="text-text-secondary">Sync looks idle even though both
-                    devices are online.</strong> Use{" "}
-                    <strong class="text-text-secondary">Reconnect all</strong> in the
-                    peer list. If that doesn't help and the diagnostics show recurring
-                    errors, use{" "}
-                    <strong class="text-text-secondary">Reset sync state</strong> below
-                    Scan — your roost files stay intact, you just re-pair each device.
-                  </p>
-                  <p>
-                    <strong class="text-text-secondary">Cross-network on a hotel/cafe
-                    network.</strong> Most public networks block peer-to-peer. Use
-                    Tailscale (or any VPN that routes both devices into the same
-                    private subnet) and pair as if you were on a home network.
-                  </p>
-                </div>
-              </Show>
-            </div>
+            <RecoveryHelp />
 
             <button
               class="w-full text-text-muted hover:text-red-400 text-xs pt-2"

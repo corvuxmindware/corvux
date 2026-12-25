@@ -27,7 +27,7 @@ use tauri_specta::Event;
 
 use crate::events;
 
-use super::provider::{ChatMessage, ChatRole, LLMProvider};
+use super::provider::{plain_text_turns, ChatMessage, ChatRole, LLMProvider};
 use super::streaming::consumer::SseEvents;
 use super::streaming::{
     push_capped, too_many_tool_calls_error, ByteCounter, MAX_STREAMED_TEXT_BYTES,
@@ -208,7 +208,9 @@ async fn stream_chat_impl<R: tauri::Runtime>(
         "anthropic: dispatching chat"
     );
 
-    let msgs: Vec<AnthropicMessage> = messages
+    // `plain_text_turns` drops the empty tool-only assistant turns: an empty
+    // text block is a 400 ("text content blocks must be non-empty").
+    let msgs: Vec<AnthropicMessage> = plain_text_turns(messages)
         .into_iter()
         .map(|m| AnthropicMessage {
             role: match m.role {

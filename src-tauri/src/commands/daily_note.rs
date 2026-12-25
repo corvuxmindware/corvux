@@ -164,17 +164,22 @@ pub async fn create_daily_note(
         .await
         .map_err(|e| format!("Failed to stat daily note: {e}"))?
     {
-        backend
-            .create(&rel, template.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to create daily note: {e}"))?;
-        // Notify sync + refresh the tree so a daily note created on Android SAF
-        // (no file watcher) leaves the device instead of stalling until its
-        // first edit.
-        if let Some(sync) = app.try_state::<super::sync::SyncEngineState>() {
-            super::files::notify_sync_local_write(sync.inner(), &rel, &template).await;
+        // Created only if still absent (a synced copy from another device may
+        // land first — then that one is today's note), and handed to sync in
+        // the same step so it leaves the device even on Android SAF.
+        let sync = app.try_state::<super::sync::SyncEngineState>();
+        if super::files::write_note_checked(
+            &backend,
+            sync.as_ref().map(|s| s.inner()),
+            &rel,
+            None,
+            &template,
+        )
+        .await
+        .map_err(|e| format!("Failed to create daily note: {e}"))?
+        {
+            super::roost_tree_cache::invalidate(&app, backend.display_root());
         }
-        super::roost_tree_cache::invalidate(&app, backend.display_root());
     }
     Ok(format!(
         "{}/{rel}",

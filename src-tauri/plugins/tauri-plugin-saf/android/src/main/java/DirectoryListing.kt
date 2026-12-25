@@ -65,3 +65,17 @@ internal fun classifyDirCursor(
     loading -> DirCursorState.Loading
     else -> DirCursorState.Complete
 }
+
+/**
+ * True iff [existing] and [wanted] would collide as one note name: equal
+ * ignoring letter case OR equal after Unicode NFC normalization (ignoring
+ * letter case). Pure JVM helper so `SafPlugin.snapshotBeforeCreate` refuses
+ * creating a Unicode-colliding twin (`café.md` beside `cafe\u0301.md`) on
+ * Android storage providers just as it refuses case collisions.
+ */
+internal fun namesConflict(existing: String, wanted: String): Boolean {
+    if (existing.equals(wanted, ignoreCase = true)) return true
+    val a = java.text.Normalizer.normalize(existing, java.text.Normalizer.Form.NFC)
+    val b = java.text.Normalizer.normalize(wanted, java.text.Normalizer.Form.NFC)
+    return a.equals(b, ignoreCase = true)
+}

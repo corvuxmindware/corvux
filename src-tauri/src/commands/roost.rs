@@ -341,6 +341,61 @@ async fn gate_roost_open(
     record_confirmed_root_locked(dir, effective_path)
 }
 
+/// The mount point a roost folder sits under, when its path says it lives on a
+/// removable drive or a network share: `/Volumes/X` (macOS), `/media/U/X`,
+/// `/run/media/U/X`, `/mnt/X` (Linux), a Windows drive root (`E:/`) or a UNC
+/// share (`//server/share`). `None` for an ordinary folder, which is how an
+/// unknown layout stays on the old "path does not exist" behaviour.
+/// Platform-neutral string logic so every host can test every layout.
+fn volume_root_of(path: &str) -> Option<String> {
+    let mut norm = path.replace('\\', "/");
+    // Windows verbatim / device prefixes: `\\?\E:\x` is the drive path `E:\x`,
+    // and `\\?\UNC\srv\share\x` is the share `\\srv\share\x`. Without this
+    // they read as a UNC share named `?` and the probe could never succeed.
+    for prefix in ["//?/", "//./"] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            norm = match rest.strip_prefix("UNC/") {
+                Some(unc) => format!("//{unc}"),
+                None => rest.to_string(),
+            };
+            break;
+        }
+    }
+    let parts: Vec<&str> = norm.split('/').collect();
+    // Segments after the leading separator(s); `//server/share` keeps its form.
+    let seg = |n: usize| parts.iter().filter(|p| !p.is_empty()).nth(n).copied();
+    if let Some(drive) = norm.get(..2).filter(|d| {
+        let b = d.as_bytes();
+        b[0].is_ascii_alphabetic() && b[1] == b':'
+    }) {
+        return Some(format!("{drive}/"));
+    }
+    if norm.starts_with("//") {
+        return Some(format!("//{}/{}", seg(0)?, seg(1)?));
+    }
+    match seg(0)? {
+        "Volumes" | "mnt" if norm.starts_with('/') => Some(format!("/{}/{}", seg(0)?, seg(1)?)),
+        "media" if norm.starts_with('/') => Some(format!("/media/{}/{}", seg(1)?, seg(2)?)),
+        "run" if norm.starts_with('/') && seg(1)? == "media" => {
+            Some(format!("/run/media/{}/{}", seg(2)?, seg(3)?))
+        }
+        _ => None,
+    }
+}
+
+/// The roost's drive or share is not connected (unplugged, ejected, server
+/// away). That is "unknown", never "gone": the folder and its identity are
+/// intact on the drive, so nothing should be dropped, rewritten or inferred
+/// deleted — the user just needs to reconnect it.
+fn volume_is_offline(path: &str, exists: impl Fn(&str) -> bool) -> bool {
+    volume_root_of(path).is_some_and(|root| !exists(&root))
+}
+
+/// The sentence a not-connected drive produces. The renderer must NOT treat it
+/// as a dead path (`isDeadRoostPathError`): it keeps the roost in the list.
+const ROOST_VOLUME_OFFLINE: &str =
+    "The roost's drive or share is not connected. Reconnect it, then open the roost again.";
+
 /// A native roost root must be an existing directory. Shared by the R2 gate
 /// (checked before the dialog) and `open_roost_impl` (checked again before
 /// anything is installed).
@@ -354,7 +409,12 @@ fn check_native_root_is_dir(path: &str) -> Result<(), String> {
         Ok(m) if m.file_type().is_file() => "exists as a file, not a directory",
         Ok(m) if m.file_type().is_symlink() => "is a symlink",
         Ok(_) => "exists but is not a directory",
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "does not exist",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if volume_is_offline(path, |root| Path::new(root).exists()) {
+                return Err(ROOST_VOLUME_OFFLINE.to_string());
+            }
+            "does not exist"
+        }
         Err(e) => return Err(format!("stat failed for {}: {}", path, e)),
     };
     Err(format!("Roost path {}: {}", detail, path))
@@ -1165,7 +1225,7 @@ static CONFIRMED_REMOVALS: std::sync::Mutex<std::collections::BTreeSet<String>> 
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Validate a manifest the webview wants stored and return its roost paths.
-fn manifest_paths_checked(json: &str) -> Result<Vec<String>, String> {
+pub(crate) fn manifest_paths_checked(json: &str) -> Result<Vec<String>, String> {
     if json.len() > MAX_MANIFEST_BYTES {
         return Err("roost manifest is too large".into());
     }
@@ -1307,14 +1367,16 @@ pub async fn delete_roost_index(app: tauri::AppHandle, roost_path: String) -> Re
     // RF-6: FIND the index dirs, never `roost_db_dir` — that writes
     // `.corvux/vault-id.bin` into the folder being removed (a folder this call
     // only knows from a webview-supplied string), just to delete the dir it
-    // names. `existing_index_dirs` is read-only and returns the id-keyed and
-    // the legacy path-hash dir when they exist.
+    // names. `index_dirs_to_delete` is read-only and returns the id-keyed
+    // (by id or by marker) and the legacy path-hash dir when they exist.
     let data = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("app_data_dir: {e}"))?;
     let mut result = Ok(());
-    for dir in crate::paths::existing_index_dirs(&data, &roost_path) {
+    // `index_dirs_to_delete` = `existing_index_dirs` minus any dir another
+    // registered roost still uses (two keys can name one folder).
+    for dir in crate::paths::index_dirs_to_delete(&data, &roost_path) {
         // SYN-I11: this roost's sync credentials live in the keychain under a
         // scope only its `sync/peers.bin` knows — delete them before the file goes.
         crate::sync::store::peer_store::purge_registry_secrets(&dir.join("sync"));
@@ -2438,5 +2500,88 @@ mod rf3_migration_tests {
             !body.contains("did not just choose"),
             "must not tell a normal user to cancel a flow they did not start: {body}"
         );
+    }
+}
+
+/// An unplugged drive is "unknown", not "gone" (2026-12-14).
+#[cfg(test)]
+mod offline_volume_tests {
+    use super::*;
+
+    #[test]
+    fn the_mount_point_comes_from_the_conventional_removable_locations() {
+        for (path, root) in [
+            ("/Volumes/Backup/notes", "/Volumes/Backup"),
+            ("/Volumes/Backup", "/Volumes/Backup"),
+            ("/media/sam/USB/roost/sub", "/media/sam/USB"),
+            ("/run/media/sam/USB/roost", "/run/media/sam/USB"),
+            ("/mnt/nas/notes", "/mnt/nas"),
+            ("E:\\Notes\\roost", "E:/"),
+            ("e:/Notes", "e:/"),
+            ("\\\\server\\share\\roost", "//server/share"),
+            // Verbatim and device prefixes resolve to the drive or the share.
+            ("\\\\?\\E:\\Notes\\roost", "E:/"),
+            ("\\\\?\\UNC\\server\\share\\roost", "//server/share"),
+            ("\\\\.\\E:\\Notes", "E:/"),
+        ] {
+            assert_eq!(volume_root_of(path).as_deref(), Some(root), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_folder_has_no_volume_root() {
+        for path in [
+            "/Users/me/Documents/roost",
+            "/home/me/roost",
+            "/Volumes",
+            "/media/sam",
+            "/run/user/1000/x",
+            "relative/Volumes/x",
+            "",
+        ] {
+            assert_eq!(volume_root_of(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_missing_mount_point_means_the_drive_is_offline() {
+        let connected = |root: &str| root == "/Volumes/Backup";
+        assert!(!volume_is_offline("/Volumes/Backup/notes", connected));
+        assert!(volume_is_offline("/Volumes/Other/notes", connected));
+        // The drive is there but the folder is gone: that IS "does not exist".
+        assert!(!volume_is_offline(
+            "/Volumes/Backup/deleted-folder",
+            connected
+        ));
+        // A folder on the system disk never counts as an offline drive.
+        assert!(!volume_is_offline("/Users/me/roost", |_| false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_roost_on_an_unplugged_drive_says_reconnect_not_missing() {
+        let path = format!("/mnt/corvux-no-such-drive-{}/roost", std::process::id());
+        let err = check_native_root_is_dir(&path).unwrap_err();
+        assert_eq!(err, ROOST_VOLUME_OFFLINE);
+        // The renderer must not read it as a dead path (it would drop the roost
+        // from the list): none of its dead-path phrases may appear.
+        for dead in [
+            "does not exist",
+            "not a directory",
+            "is a symlink",
+            "no such file",
+            "bookmark",
+        ] {
+            assert!(!err.to_lowercase().contains(dead), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_on_a_connected_disk_is_still_reported_as_missing() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let err =
+            check_native_root_is_dir(parent.path().join("gone").to_str().unwrap()).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
     }
 }

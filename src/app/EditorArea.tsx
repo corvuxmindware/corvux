@@ -15,6 +15,7 @@ import TopBar from "../components/TopBar/TopBar";
 import UpdateBanner from "../components/Updater/UpdateBanner";
 import Welcome from "../components/Welcome/Welcome";
 import MobileFormatBar from "../components/MobileFormatBar/MobileFormatBar";
+import { isNoteCovered } from "../components/MobileFormatBar/visibility";
 import type { NoteInfo } from "../components/Editor/extensions/link-autocomplete";
 import type { Frontmatter } from "../lib/frontmatter";
 import { bookmarksStore } from "../stores/bookmarks";
@@ -265,6 +266,12 @@ export default function EditorArea(props: EditorAreaProps) {
         view={editorView}
         onInsertImage={props.onInsertImage}
         chromeHidden={props.chromeHidden}
+        noteCovered={() =>
+          isNoteCovered({
+            sidebarOpen: props.sidebarVisible(),
+            chatOpen: props.showChat(),
+          })
+        }
       />
     </div>
   );

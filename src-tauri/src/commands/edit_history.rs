@@ -11,7 +11,6 @@
 //! to.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use cozo::DbInstance;
@@ -345,11 +344,21 @@ pub async fn revert_edit(
         }
     }
 
-    // Perform the revert: write before_content back atomically.
-    backend
-        .write_atomic(&rel, event.before_content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write {note_path}: {e}"))?;
+    // Perform the revert: write before_content back, only over the text read
+    // above, and hand it to sync in the same step (`write_note_checked`).
+    if !crate::commands::files::write_note_checked(
+        &backend,
+        Some(sync_state.inner()),
+        &rel,
+        Some(current.as_bytes()),
+        &event.before_content,
+    )
+    .await?
+    {
+        return Err(format!(
+            "{note_path} changed while it was being restored (another device or app) — try again"
+        ));
+    }
 
     // If this revert is undoing a delete, the sync doc is still tombstoned
     // (deleted=true). Writing the file back isn't enough — without clearing
@@ -359,20 +368,14 @@ pub async fn revert_edit(
     // restored content via the watcher (live peers) + queue (offline peers).
     if let Some(engine) = sync_state.engine.lock().await.as_ref() {
         engine
-            .restore_note(crate::sync::protocol::NotePath(rel.replace('\\', "/")))
+            .restore_note(crate::sync::protocol::NotePath::canonical(
+                rel.replace('\\', "/"),
+            ))
             .await;
     }
 
-    // Propagate the reverted *content* itself. `restore_note` only clears the
-    // delete tombstone and leans on the file watcher to carry the bytes — but
-    // the watcher is dead on Android SAF, so a revert done on mobile would
-    // never reach the laptop. Route through the same path editor saves use.
-    crate::commands::files::notify_sync_local_write(
-        sync_state.inner(),
-        &rel,
-        &event.before_content,
-    )
-    .await;
+    // The reverted content itself already went to sync with the write above
+    // (`write_note_checked`), which works on Android SAF too (no watcher).
 
     // Record the revert as a new event, then chain the original to it.
     let revert_id = {
@@ -471,6 +474,7 @@ pub async fn record_external_edit(
     content: String,
     db_state: State<'_, GraphDb>,
     search_state: State<'_, crate::commands::search::SearchState>,
+    fs_state: State<'_, RoostFsState>,
 ) -> Result<bool, String> {
     // Only markdown notes carry history (mirrors `save_roost_note`'s gate).
     if !crate::roostfs::walk::is_markdown_name(&note_path) {
@@ -533,14 +537,28 @@ pub async fn record_external_edit(
     //    writes, which otherwise only reconcile lazily). Canonical upsert
     //    (content + note_meta mtime). Best-effort — a missed baseline advance
     //    only means the next external edit's diff spans two writes.
+    //    `content` was read by the frontend earlier, so the row is stamped by
+    //    what is on disk NOW (`stamp_for_indexed_text`): stamping the file's
+    //    current mtime on older text would hide it from every heal for good.
     {
         let title = std::path::Path::new(&note_path)
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let backend = fs_state.current().await;
+        let stamp = crate::commands::graph::stamp_for_indexed_text(
+            backend.as_deref(),
+            &note_path,
+            &content,
+        )
+        .await;
+        drop(backend);
         if let Err(e) = search_state.with_db_for_path(&note_path, |db| {
-            db.upsert_note(&note_path, &title, &content)
+            // Re-checked under the search lock: a write may have landed
+            // since the stamp was decided.
+            let stamp = crate::commands::graph::restamp_if_moved(&note_path, stamp);
+            db.upsert_note_at(&note_path, &title, &content, stamp)
         }) {
             tracing::warn!(%note_path, error = %e, "record_external_edit: FTS baseline advance failed");
         }
@@ -1206,12 +1224,7 @@ pub async fn run_history_maintenance(
 /// Warm-heal hook: schedule the maintenance pass on a detached task. Cheap
 /// when not due (one `kv_meta` read, then the task ends and drops the listing).
 /// `disk_abs` is the heal's markdown listing for `roost_path`.
-pub fn spawn_history_maintenance(
-    app: AppHandle,
-    roost_path: String,
-    backend: Arc<dyn RoostFs>,
-    disk_abs: Vec<String>,
-) {
+pub fn spawn_history_maintenance(app: AppHandle, roost_path: String, disk_abs: Vec<String>) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<GraphDb>();
         let limits = MaintenanceLimits::DEFAULT;
@@ -1222,6 +1235,11 @@ pub fn spawn_history_maintenance(
             return;
         }
         tokio::time::sleep(Duration::from_secs(MAINTENANCE_START_DELAY_SECS)).await;
+        // Fetched AFTER the delay, never held across it: on desktop the
+        // backend owns the roost's OS lock (see `RoostFsState::current_for`).
+        let Some(backend) = app.state::<RoostFsState>().current_for(&roost_path).await else {
+            return;
+        };
         let report = run_history_maintenance(
             &state,
             &roost_path,

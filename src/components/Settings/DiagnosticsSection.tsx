@@ -166,10 +166,9 @@ export default function DiagnosticsSection() {
   }
 
   /// AUDIT-051: rebuild the on-disk graph DB from the roost. Gated by
-  /// a `window.confirm` because the rebuild discards the embeddings
-  /// cache (they re-populate over the next background drain). Markdown
-  /// files are untouched — the IPC only nukes the device-local
-  /// `graph.db` and re-walks the roost.
+  /// a `window.confirm` because the rebuild throws away the device-local
+  /// index. Markdown files are untouched — the IPC only nukes the
+  /// device-local `graph.db` and re-walks the roost before it returns.
   async function handleRepairDatabase() {
     const path = roostStore.roostPath();
     if (!path) {
@@ -180,8 +179,8 @@ export default function DiagnosticsSection() {
       !confirm(
         "Repair the database for this roost?\n\n" +
           "This rebuilds the search index and graph from your Markdown files. " +
-          "Your notes are NOT changed. AI embeddings will re-build in the " +
-          "background — expect search/RAG to be partial for a few minutes.",
+          "Your notes are NOT changed. The first search afterwards may take " +
+          "a little longer while it re-reads your notes.",
       )
     ) {
       return;
@@ -362,8 +361,7 @@ export default function DiagnosticsSection() {
         <p class="text-text-muted text-[11px] mt-1.5">
           Last-resort fix when search or the graph behaves strangely. Deletes the
           on-device index for this roost and rebuilds it by re-reading every
-          Markdown file. Your notes themselves are never touched. Embeddings
-          re-build in the background after.
+          Markdown file. Your notes themselves are never touched.
         </p>
       </section>
 

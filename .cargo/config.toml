@@ -1,0 +1,44 @@
+# Build-time environment for every cargo build in this app.
+#
+# WHY THIS FILE IS HERE and not in `src-tauri/.cargo/`: cargo looks for config
+# in the directory it is STARTED from and that directory's parents. It does not
+# look next to the crate it builds. `pnpm tauri android build` runs Gradle, and
+# Gradle starts cargo from the repository root, so a file in `src-tauri/.cargo/` was never
+# read. Every Android release up to 0.2.11 shipped without full-text search
+# because of that (found 2026-12-22). From here it applies to builds started in
+# the repository root, in `src-tauri/` and in `src-tauri/gen/*`.
+#
+# `src-tauri/build.rs` stops an Android or iOS build that did not get these
+# values. Guard test: `src-tauri/tests/mobile_build_env_guard.rs`.
+#
+# The bundled SQLite (`sqlite` → `sqlite3-src`, compiled by the `cc` crate)
+# leaves FTS5 out by default. Without it `search_db.rs` falls back to a slow
+# `LIKE` search with no ranking and no snippets.
+#
+# `cc` reads the define from `CFLAGS` and `CFLAGS_<triple>`. The mobile targets
+# get their own key with `force = true`, because Xcode or Gradle may already
+# export a value and a plain `[env]` entry does not replace one. The define only
+# adds to the flags `cc` works out from the target, so forcing it is safe.
+[env]
+# Host / desktop builds.
+CFLAGS = "-DSQLITE_ENABLE_FTS5=1"
+# Read directly by newer `sqlite3-src` versions.
+SQLITE_ENABLE_FTS5 = "1"
+
+# llama.cpp's common library auto-detects Homebrew OpenSSL, although Corvux
+# only uses it for local inference (downloads use reqwest with rustls).
+# Its bundled cpp-httplib does not compile against OpenSSL 4, and linking a
+# Homebrew dylib would also make the macOS app depend on the build machine.
+# llama-cpp-sys forwards CMAKE_* variables to its CMake configuration.
+CMAKE_DISABLE_FIND_PACKAGE_OpenSSL = "TRUE"
+
+# iOS targets — device + simulators.
+CFLAGS_aarch64-apple-ios = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+CFLAGS_aarch64-apple-ios-sim = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+CFLAGS_x86_64-apple-ios = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+
+# Android targets.
+CFLAGS_aarch64-linux-android = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+CFLAGS_armv7-linux-androideabi = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+CFLAGS_i686-linux-android = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }
+CFLAGS_x86_64-linux-android = { value = "-DSQLITE_ENABLE_FTS5=1", force = true }

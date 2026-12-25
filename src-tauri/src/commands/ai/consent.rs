@@ -157,6 +157,11 @@ pub fn required_consent(
             let detail = if local {
                 "Ollama runs on this computer, but it can forward requests to other servers (for example its cloud models)."
                     .to_string()
+            } else if host == "ollama.com" || host == "www.ollama.com" {
+                // Direct Ollama Cloud (a URL of https://ollama.com plus an API
+                // key): say plainly that this is not a local server.
+                "This is Ollama Cloud: your messages and the notes Corvux includes are processed on ollama.com, not on your device."
+                    .to_string()
             } else {
                 String::new()
             };
@@ -832,5 +837,21 @@ mod tests {
         );
         let granted: BTreeSet<String> = ["gemini".to_string()].into();
         assert_eq!(pending_consent(&s, &granted), None);
+    }
+
+    #[test]
+    fn a_direct_ollama_cloud_address_says_it_is_not_local() {
+        let t = required_consent(
+            LlmProvider::Ollama,
+            "https://ollama.com",
+            "gpt-oss:120b",
+            "",
+        );
+        assert_eq!(t.id, "ollama:https://ollama.com:443");
+        assert!(
+            t.detail.contains("Ollama Cloud") && t.detail.contains("not on your device"),
+            "{}",
+            t.detail
+        );
     }
 }

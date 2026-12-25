@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::sync::error::TransportError;
 use crate::sync::protocol::Message;
 
-use super::Transport;
+use super::{Progress, SplitTransport, Transport, TransportRx, TransportTx};
 
 pub struct MockTransport {
     tx: Option<mpsc::Sender<Message>>,
@@ -64,6 +64,63 @@ impl Transport for MockTransport {
 
     async fn close(&mut self) -> Result<(), TransportError> {
         // Dropping the sender signals close to the peer's `recv`.
+        self.tx.take();
+        Ok(())
+    }
+}
+
+/// Receive half of a split [`MockTransport`].
+pub struct MockRx {
+    rx: mpsc::Receiver<Message>,
+    progress: Progress,
+}
+
+/// Send half of a split [`MockTransport`].
+pub struct MockTx {
+    tx: Option<mpsc::Sender<Message>>,
+    progress: Progress,
+}
+
+impl SplitTransport for MockTransport {
+    type Rx = MockRx;
+    type Tx = MockTx;
+
+    fn split(self, rx_progress: Progress, tx_progress: Progress) -> (MockRx, MockTx) {
+        (
+            MockRx {
+                rx: self.rx,
+                progress: rx_progress,
+            },
+            MockTx {
+                tx: self.tx,
+                progress: tx_progress,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl TransportRx for MockRx {
+    async fn recv(&mut self) -> Result<Message, TransportError> {
+        // `mpsc::Receiver::recv` is cancel-safe. A message is the unit here.
+        let msg = self.rx.recv().await.ok_or(TransportError::Closed)?;
+        self.progress.touch();
+        Ok(msg)
+    }
+}
+
+#[async_trait]
+impl TransportTx for MockTx {
+    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+        let tx = self.tx.as_ref().ok_or(TransportError::Closed)?;
+        tx.send(msg.clone())
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        self.progress.touch();
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
         self.tx.take();
         Ok(())
     }

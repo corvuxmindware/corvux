@@ -106,9 +106,7 @@ impl NoteDoc {
     /// Variant of `load` that accepts a fully-formed `ActorId`. See
     /// `new_with_actor` for why the docstore uses this.
     pub fn load_with_actor(bytes: &[u8], actor: automerge::ActorId) -> SyncResult<Self> {
-        let mut inner = Automerge::load(bytes)
-            .map_err(CrdtError::from)?
-            .with_actor(actor);
+        let mut inner = load_tolerating_stray_changes(bytes)?.with_actor(actor);
         // Validate schema version before we trust anything else in the doc.
         let version = inner
             .get(automerge::ROOT, FIELD_SCHEMA_VERSION)
@@ -175,11 +173,59 @@ impl NoteDoc {
         Ok(())
     }
 
-    /// Serialize the full doc for storage. Includes every historical change
-    /// (Automerge saves are compressed but retain history for future
-    /// merges). Callers should write this atomically.
+    /// Serialize the full doc, for storage and for other devices. Includes
+    /// every historical change (Automerge saves are compressed but retain
+    /// history for future merges). Callers should write this atomically.
+    ///
+    /// Never includes "stray" changes: changes that arrived without the
+    /// history they build on, which Automerge keeps waiting (and its own save
+    /// writes out). Sync simulation finding, 2026-12-12 — when that history
+    /// belongs to a different, conflicting copy of the note it never arrives,
+    /// and a waiting change:
+    /// - freezes the note's sync for good: while anything waits, Automerge
+    ///   stops telling the peer what it holds, so the peer sends nothing more;
+    /// - spreads in full copies to other devices, including the one that
+    ///   wrote it, where it clashed with that device's next change and left
+    ///   the saved note unloadable ("duplicate seq 1 found for actor").
+    ///
+    /// The receive path fetches the peer's whole copy instead of waiting (see
+    /// `peer.rs`, `Message::SyncMessage`).
     pub fn save(&mut self) -> Vec<u8> {
-        self.inner.save()
+        self.inner.save_with_options(automerge::SaveOptions {
+            retain_orphans: false,
+            ..automerge::SaveOptions::default()
+        })
+    }
+
+    /// Whether any change is waiting for history the doc doesn't hold (see
+    /// [`Self::save`]).
+    pub fn has_stray_changes(&self) -> bool {
+        // A waiting change always has a dependency outside the doc (else it
+        // would have applied), so an empty list means nothing is waiting.
+        !self.inner.get_missing_deps(&[]).is_empty()
+    }
+
+    /// `(sequence number, hash)` of every change in this doc by `actor`.
+    pub fn our_changes(&self, actor: &automerge::ActorId) -> Vec<(u64, automerge::ChangeHash)> {
+        self.inner
+            .get_changes_meta(&[])
+            .into_iter()
+            .filter(|meta| meta.actor.as_ref() == actor)
+            .map(|meta| (meta.seq, meta.hash))
+            .collect()
+    }
+
+    /// Hash of this doc's change by `actor` with sequence number `seq`.
+    pub fn change_hash_at(
+        &self,
+        actor: &automerge::ActorId,
+        seq: u64,
+    ) -> Option<automerge::ChangeHash> {
+        self.inner
+            .get_changes_meta(&[])
+            .into_iter()
+            .find(|meta| meta.actor.as_ref() == actor && meta.seq == seq)
+            .map(|meta| meta.hash)
     }
 
     /// Current rendered text content. This is what we flush to the `.md`
@@ -367,6 +413,90 @@ impl NoteDoc {
     }
 }
 
+/// Load saved bytes without stray changes (see [`NoteDoc::save`]). Saves
+/// written before 2026-12-12, and by peers still on those versions, can carry
+/// them — including ones that clash with the document itself, which plain
+/// Automerge refuses to load ("duplicate seq N found for actor"). The
+/// document part of those bytes is intact; only the stray changes after it
+/// are unusable, so load the document part alone.
+fn load_tolerating_stray_changes(bytes: &[u8]) -> SyncResult<Automerge> {
+    match Automerge::load(bytes) {
+        Ok(doc) if doc.get_missing_deps(&[]).is_empty() => Ok(doc),
+        // Stray changes that load (saves before 2026-12-12 kept them): drop
+        // them too, but only if that loses nothing else — any change after
+        // the document part that DID apply keeps the whole load.
+        Ok(doc) => match leading_document_chunk(bytes).map(Automerge::load) {
+            Some(Ok(document)) if document.get_heads() == doc.get_heads() => Ok(document),
+            _ => Ok(doc),
+        },
+        Err(error @ automerge::AutomergeError::DuplicateSeqNumber(..)) => {
+            let Some(document) = leading_document_chunk(bytes) else {
+                return Err(CrdtError::from(error).into());
+            };
+            let doc = Automerge::load(document).map_err(CrdtError::from)?;
+            tracing::warn!("crdt: loaded a note without stray changes that clash with its history");
+            Ok(doc)
+        }
+        Err(error) => Err(CrdtError::from(error).into()),
+    }
+}
+
+/// The leading document chunk of Automerge save bytes, if they start with one.
+/// Chunk layout (automerge storage format): 4 magic bytes, a 4-byte checksum,
+/// a 1-byte chunk type (0 = document), the body length as unsigned LEB128,
+/// then the body.
+fn leading_document_chunk(bytes: &[u8]) -> Option<&[u8]> {
+    const MAGIC: [u8; 4] = [0x85, 0x6f, 0x4a, 0x83];
+    const DOCUMENT: u8 = 0;
+    if bytes.get(..4)? != MAGIC || *bytes.get(8)? != DOCUMENT {
+        return None;
+    }
+    let mut len: u64 = 0;
+    let mut at = 9;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(at)?;
+        at += 1;
+        len |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            let end = at.checked_add(usize::try_from(len).ok()?)?;
+            return bytes.get(..end);
+        }
+    }
+    None
+}
+
+/// Where two copies of a note forked, decided the same way on every device:
+/// of all the points (actor, sequence number) where both copies hold a
+/// DIFFERENT change, the smallest (actor bytes, then sequence number).
+/// Returns that point's change hash in `a` and in `b`; `None` if the copies
+/// never used one point for different changes.
+///
+/// Not the point in Automerge's "duplicate seq" error: that is the first
+/// clash met while applying, and Automerge doesn't apply changes in the same
+/// order both ways, so two devices could name different points (security
+/// review, 2026-12-12).
+pub fn canonical_fork(
+    a: &NoteDoc,
+    b: &NoteDoc,
+) -> Option<(automerge::ChangeHash, automerge::ChangeHash)> {
+    let ours: std::collections::HashMap<(Vec<u8>, u64), automerge::ChangeHash> = a
+        .inner
+        .get_changes_meta(&[])
+        .into_iter()
+        .map(|meta| ((meta.actor.to_bytes().to_vec(), meta.seq), meta.hash))
+        .collect();
+    b.inner
+        .get_changes_meta(&[])
+        .into_iter()
+        .filter_map(|meta| {
+            let key = (meta.actor.to_bytes().to_vec(), meta.seq);
+            let mine = *ours.get(&key)?;
+            (mine != meta.hash).then_some((key, mine, meta.hash))
+        })
+        .min_by(|x, y| x.0.cmp(&y.0))
+        .map(|(_, mine, theirs)| (mine, theirs))
+}
+
 /// SHA-256 of a UTF-8 string, matching the `md_hash` field stored in
 /// every NoteDoc. Exposed so callers (e.g. the `render_to_roost`
 /// safety guard) can detect the "rendered text doesn't match its own
@@ -396,12 +526,216 @@ fn seed_actor_for_path(note_path: &str) -> automerge::ActorId {
     automerge::ActorId::from(&digest[..24])
 }
 
+/// Test helpers shared by the sync engine's tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Two copies of a note that fork, each built by `make(text)`, with the
+    /// remote copy chosen to win (`remote_wins`) or lose the N3c tie-break
+    /// against the local one. Returns the local doc, the remote doc's bytes
+    /// and the remote's text (a numbered variant of `remote_text`).
+    pub(crate) fn forked_pair(
+        make: impl Fn(&str) -> NoteDoc,
+        local_text: &str,
+        remote_text: &str,
+        remote_wins: bool,
+    ) -> (NoteDoc, Vec<u8>, String) {
+        let local = make(local_text);
+        for n in 0..512 {
+            let text = if n == 0 {
+                remote_text.to_string()
+            } else {
+                format!("{remote_text}({n})")
+            };
+            let mut remote = make(&text);
+            let (l, r) = canonical_fork(&local, &remote).expect("the copies fork");
+            if (r.as_ref() < l.as_ref()) == remote_wins {
+                return (local, remote.save(), text);
+            }
+        }
+        panic!("no remote text gives the wanted tie-break outcome");
+    }
+
+    /// Two copies of a note that fork but hold the SAME text: both under
+    /// `actor`, the local copy reached `text` through an earlier draft, the
+    /// remote wrote it directly, and the remote wins the N3c tie-break — so an
+    /// adopt runs and overwrites nothing that differs (F2). Returns the local
+    /// doc and the remote doc's bytes.
+    pub(crate) fn forked_pair_same_text(
+        actor: automerge::ActorId,
+        text: &str,
+    ) -> (NoteDoc, Vec<u8>) {
+        let make = under(actor);
+        let mut remote = make(text);
+        for n in 0..512 {
+            let mut local = make(&format!("draft {n}\n"));
+            local.apply_markdown(text).unwrap();
+            let (l, r) = canonical_fork(&local, &remote).expect("the copies fork");
+            if r.as_ref() < l.as_ref() {
+                assert_eq!(local.render().unwrap(), text);
+                assert_eq!(remote.render().unwrap(), text);
+                return (local, remote.save());
+            }
+        }
+        panic!("no draft gives the remote copy the tie-break");
+    }
+
+    /// `make` for [`forked_pair`]: a doc under `actor` holding `text`.
+    pub(crate) fn under(actor: automerge::ActorId) -> impl Fn(&str) -> NoteDoc {
+        move |text| {
+            let mut doc = NoteDoc::new_with_actor(actor.clone()).unwrap();
+            doc.apply_markdown(text).unwrap();
+            doc
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn dev(seed: u8) -> DeviceId {
         DeviceId([seed; 16])
+    }
+
+    /// Sync simulation finding (2026-12-12). A change whose base never arrives
+    /// (it was written on a different, conflicting copy of the note) waits in
+    /// Automerge's queue, and a plain Automerge save writes it out after the
+    /// document. When the same actor later writes ITS OWN sequence number 1 on
+    /// our copy, the doc in memory is fine, but the saved bytes no longer load
+    /// ("duplicate seq 1 found for actor …"): the note stops syncing on this
+    /// device for good. Returns the doc and the bytes the old save produced.
+    fn doc_with_a_clashing_leftover() -> (NoteDoc, Vec<u8>) {
+        let copy_a = NoteDoc::seed_from_markdown("n.md", "copy A")
+            .unwrap()
+            .save();
+        let copy_b = NoteDoc::seed_from_markdown("n.md", "copy B")
+            .unwrap()
+            .save();
+        let actor = dev(5).as_actor_id();
+        // The actor edits copy A; that change reaches a device holding copy B.
+        let mut on_a = NoteDoc::load_with_actor(&copy_a, actor.clone()).unwrap();
+        on_a.apply_markdown("copy A + edit").unwrap();
+        let stray = on_a
+            .inner
+            .get_last_local_change()
+            .unwrap()
+            .raw_bytes()
+            .to_vec();
+        let mut ours = NoteDoc::load_with_actor(&copy_b, actor).unwrap();
+        ours.inner.load_incremental(&stray).unwrap();
+        assert!(
+            !ours.inner.get_missing_deps(&[]).is_empty(),
+            "the stray change must be waiting for a base that never comes"
+        );
+        // The same actor now writes on copy B: its sequence number 1 again.
+        ours.apply_markdown("copy B + edit").unwrap();
+        let old_save = ours.inner.save();
+        assert!(
+            Automerge::load(&old_save).is_err(),
+            "precondition: Automerge's own save of this doc can't be loaded back"
+        );
+        (ours, old_save)
+    }
+
+    #[test]
+    fn a_stray_change_never_makes_a_saved_doc_unloadable() {
+        let (mut doc, _) = doc_with_a_clashing_leftover();
+        let bytes = doc.save();
+        // Plain Automerge must read it: an older app on a peer has no fallback.
+        let reloaded = Automerge::load(&bytes).expect("a saved doc must always load again");
+        drop(reloaded);
+        let reloaded = NoteDoc::load_with_actor(&bytes, dev(1).as_actor_id()).unwrap();
+        assert_eq!(reloaded.render().unwrap(), "copy B + edit");
+    }
+
+    #[test]
+    fn a_doc_saved_with_a_clashing_stray_change_still_loads() {
+        // Bytes written by 0.2.8 before the fix are on users' disks and arrive
+        // from not-yet-updated peers. Their document part is intact.
+        let (_, old_save) = doc_with_a_clashing_leftover();
+        let loaded = NoteDoc::load_with_actor(&old_save, dev(1).as_actor_id())
+            .expect("the document part of an old save must still load");
+        assert_eq!(loaded.render().unwrap(), "copy B + edit");
+    }
+
+    #[test]
+    fn a_saved_doc_carries_no_stray_changes() {
+        // Neither on disk nor in a full copy sent to a peer: a waiting change
+        // freezes the note's sync, and a copy spread it to the device whose
+        // own actor it belonged to.
+        let copy_a = NoteDoc::seed_from_markdown("n.md", "copy A")
+            .unwrap()
+            .save();
+        let copy_b = NoteDoc::seed_from_markdown("n.md", "copy B")
+            .unwrap()
+            .save();
+        let mut on_a = NoteDoc::load_with_actor(&copy_a, dev(5).as_actor_id()).unwrap();
+        on_a.apply_markdown("copy A + edit").unwrap();
+        let stray = on_a.inner.get_last_local_change().unwrap();
+        let mut ours = NoteDoc::load_with_actor(&copy_b, dev(6).as_actor_id()).unwrap();
+        ours.inner.load_incremental(stray.raw_bytes()).unwrap();
+        assert!(ours.has_stray_changes());
+        // An old save (0.2.8 kept the waiting change) loads without it.
+        let old_save = ours.inner.save();
+        assert!(!Automerge::load(&old_save)
+            .unwrap()
+            .get_missing_deps(&[])
+            .is_empty());
+        let loaded = NoteDoc::load_with_actor(&old_save, dev(7).as_actor_id()).unwrap();
+        assert!(
+            !loaded.has_stray_changes(),
+            "loading must drop the waiting change"
+        );
+        assert_eq!(loaded.render().unwrap(), "copy B");
+        let saved = ours.save();
+        let received = Automerge::load(&saved).unwrap();
+        assert!(
+            received.get_missing_deps(&[]).is_empty(),
+            "a saved doc must hold only changes whose history it also holds"
+        );
+        assert_eq!(
+            NoteDoc::load_with_actor(&saved, dev(7).as_actor_id())
+                .unwrap()
+                .render()
+                .unwrap(),
+            "copy B"
+        );
+    }
+
+    /// Security review (2026-12-12): two copies that forked at two points.
+    /// Automerge's merge error can name a different point in each direction;
+    /// the canonical fork must be the same both ways, so exactly one copy wins.
+    #[test]
+    fn the_fork_point_is_the_same_from_both_sides() {
+        let device = dev(4).as_actor_id();
+        let one = NoteDoc::seed_from_markdown("n.md", "copy A")
+            .unwrap()
+            .save();
+        let two = NoteDoc::seed_from_markdown("n.md", "copy B")
+            .unwrap()
+            .save();
+        // Both copies were also edited under the same device actor (the S4
+        // bug, still in old data): a second fork point.
+        let mut a = NoteDoc::load_with_actor(&one, device.clone()).unwrap();
+        a.apply_markdown("copy A + edit").unwrap();
+        let mut b = NoteDoc::load_with_actor(&two, device).unwrap();
+        b.apply_markdown("copy B + edit").unwrap();
+
+        let (a_side, b_side) = canonical_fork(&a, &b).expect("they forked");
+        let (b_view_b, b_view_a) = canonical_fork(&b, &a).expect("they forked");
+        assert_ne!(a_side, b_side);
+        assert_eq!(
+            (a_side, b_side),
+            (b_view_a, b_view_b),
+            "same point both ways"
+        );
+        let fresh = NoteDoc::seed_from_markdown("n.md", "copy A").unwrap();
+        assert!(
+            canonical_fork(&a, &fresh).is_none(),
+            "a copy that only lacks later changes did not fork"
+        );
     }
 
     #[test]

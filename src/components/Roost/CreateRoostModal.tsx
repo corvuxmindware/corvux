@@ -5,6 +5,7 @@ import { commands, isTauri, setBrowserRoost, unwrap } from "../../lib/invoke";
 import { errMsg } from "../../lib/error";
 import { log } from "../../lib/log";
 import { reportActionError } from "../../lib/action-error";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { isMobile } from "../../lib/platform";
 import { toastStore } from "../Toast/Toast";
 
@@ -28,6 +29,8 @@ export default function CreateRoostModal(props: CreateRoostModalProps) {
     if (e.key === "Escape") props.onClose();
     if (e.key === "Enter" && !creating() && canCreate()) handleCreate();
   }
+  createAndroidBackClose(() => true, () => props.onClose());
+
   onMount(() => {
     document.addEventListener("keydown", handleKey);
     onCleanup(() => document.removeEventListener("keydown", handleKey));
@@ -118,9 +121,9 @@ export default function CreateRoostModal(props: CreateRoostModalProps) {
     // Portal to <body> — see ManageRoostsModal: a transformed mobile-drawer
     // ancestor would otherwise trap this fixed overlay inside the left pane.
     <Portal>
-    <div class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+    <div class="fixed inset-0 z-[60] flex items-center justify-center p-4 pb-[calc(1rem+var(--corvux-keyboard-inset,0px))]">
       <div class="absolute inset-0 bg-black/60" onClick={props.onClose} />
-      <div class="relative w-full max-w-md bg-bg-primary border border-border rounded-lg shadow-xl overflow-hidden">
+      <div class="relative w-full max-w-md bg-bg-primary border border-border rounded-lg shadow-xl max-h-full overflow-y-auto">
         <div class="flex items-center gap-2 px-4 py-3 border-b border-border">
           <button
             onClick={props.onClose}

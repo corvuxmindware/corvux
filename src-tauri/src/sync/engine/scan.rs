@@ -69,14 +69,24 @@ impl SyncEngine {
         // safe_resolve) stays within the roost even across symlinked dirs; the
         // raw std::fs tree walk that could pull external files into the CRDT is
         // gone.
-        let files: Vec<NotePath> = {
+        let (files, exact_paths) = {
             let fsh = super::peer::resolve_fs(&roost, self.inner.roost_fs.as_deref());
-            super::watcher::list_watchable_paths(fsh.as_fs())
+            let rels: Vec<String> = super::watcher::list_watchable_paths(fsh.as_fs())
                 .await
                 .map_err(std::io::Error::other)?
                 .into_iter()
-                .map(|(_, rel)| NotePath(rel))
-                .collect()
+                .map(|(_, rel)| rel)
+                .collect();
+            // F3: the note identity is the canonical (NFC) path. Two files (or
+            // folders) whose names differ only in Unicode form are ONE identity:
+            // ingest NEITHER, leave both files untouched, tell the user once,
+            // and look again on the next scan (renaming one frees the other).
+            let names = super::note_name::classify_listing(rels);
+            for collision in &names.collisions {
+                self.warn_name_collision(collision);
+            }
+            self.retain_name_warnings(&names.collisions);
+            (names.notes, names.exact)
         };
 
         let total = files.len();
@@ -91,14 +101,23 @@ impl SyncEngine {
                 // Re-read under the note guard so a peer adopt cannot land
                 // between this disk read and the CRDT commit. The initial walk
                 // collects paths only; missing/blocked files are skipped below.
-                let text = match super::peer::resolve_fs(
-                    &self.inner.roost,
-                    self.inner.roost_fs.as_deref(),
-                )
-                .as_fs()
-                .read(&note.0)
-                .await
-                {
+                //
+                // GE-1: for a note whose on-disk spelling differs from its
+                // canonical key, read THAT exact path directly (no miss on the
+                // canonical key and no second folder listing per note). Fall
+                // back to the alias-aware read only if the file moved since.
+                let fsh =
+                    super::peer::resolve_fs(&self.inner.roost, self.inner.roost_fs.as_deref());
+                let read = match exact_paths.get(&note.0) {
+                    Some(exact) => match fsh.raw().read(exact).await {
+                        Err(crate::roostfs::RoostError::NotFound(_)) => {
+                            fsh.as_fs().read(&note.0).await
+                        }
+                        other => other,
+                    },
+                    None => fsh.as_fs().read(&note.0).await,
+                };
+                let text = match read {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(text) => text,
                         Err(_) => {
@@ -141,9 +160,27 @@ impl SyncEngine {
                 //   persisted seed under our device actor on the next
                 //   `load_or_create`, so every subsequent local edit is authored
                 //   normally.
-                let mut doc = if store.exists(&note) {
+                // N4: a note whose received change is still waiting for its
+                // render has a file KNOWN to be stale. Ingesting it would undo
+                // that change (and sync the undo everywhere). The render
+                // replay owns it; leave it alone here.
+                match store.render_pending(&note) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        debug!(note = %note, "scan_roost: skipping a note whose received change is still being written to disk");
+                        return Ok(false);
+                    }
+                    // Can't tell whether this file is stale: don't ingest it.
+                    Err(e) => {
+                        warn!(note = %note, error = %e, "scan_roost: render journal unreadable — not ingesting this note now");
+                        return Ok(false);
+                    }
+                }
+                // F6: an unknown answer fails this note's ingest (told, retried
+                // by the next scan), never "seed a fresh doc over the stored one".
+                let (mut doc, created) = if store.try_exists(&note)? {
                     match store.load_or_create(&note) {
-                        Ok(d) => d,
+                        Ok(d) => (d, false),
                         Err(e) => {
                             warn!(error = %e, note = %note, "scan_roost: load_or_create failed");
                             return Err(e.into());
@@ -151,7 +188,7 @@ impl SyncEngine {
                     }
                 } else {
                     match crate::sync::crdt::NoteDoc::seed_from_markdown(&note.0, &text) {
-                        Ok(d) => d,
+                        Ok(d) => (d, true),
                         Err(e) => {
                             warn!(error = %e, note = %note, "scan_roost: seed_from_markdown failed");
                             return Err(e);
@@ -174,13 +211,18 @@ impl SyncEngine {
                         return Err(e);
                     }
                 }
-                if let Err(e) = doc.apply_markdown(&text) {
-                    warn!(error = %e, note = %note, "scan_roost: apply_markdown failed");
-                    return Err(e);
-                }
-                if let Err(e) = store.save(&note, &mut doc) {
-                    warn!(error = %e, note = %note, "scan_roost: save failed");
-                    return Err(e.into());
+                let changed = match doc.apply_markdown(&text) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!(error = %e, note = %note, "scan_roost: apply_markdown failed");
+                        return Err(e);
+                    }
+                };
+                if created || changed {
+                    if let Err(e) = store.save_authored(&note, &mut doc) {
+                        warn!(error = %e, note = %note, "scan_roost: save failed");
+                        return Err(e.into());
+                    }
                 }
 
                         Ok(true)
@@ -223,7 +265,7 @@ impl SyncEngine {
             .collect();
         for peer in peers {
             if let Err(e) = peer.reannounce_notes().await {
-                debug!(peer = %peer.display_name, error = %e, "scan_roost: reannounce failed");
+                debug!(peer = %peer.device_id, error = %e, "scan_roost: reannounce failed");
             }
         }
 
@@ -281,6 +323,17 @@ impl SyncEngine {
         // stale doc over a file another path is actively writing. See
         // `note_locks`.
         let _note_guard = self.inner.note_locks.lock(note).await;
+        // Finding 2: the user deleted this note and the tombstone is not
+        // committed yet (the commit failed, or the app died before it, or sync
+        // was off). Its doc is still LIVE and its file is missing — exactly what
+        // this pass restores — but the file is missing because the user deleted
+        // it. NEVER re-render it; `resolve_delete_intents` settles the intent
+        // (and a newer file created under the same name is kept, not trashed).
+        // Checked under the note lock, like the commit it waits for.
+        if self.inner.delete_intents.contains(note) {
+            debug!(note = %note, "recover_missing_files: the user deleted this note and its tombstone is still pending — not restoring it");
+            return false;
+        }
         let exists = match self.note_exists_on_disk(note).await {
             Ok(b) => b,
             Err(e) => {
@@ -433,6 +486,15 @@ impl SyncEngine {
         // can't abort recovery of the rest.
         if super::policy::vet_remote_rel(note).is_err() {
             warn!(path = %note, "write_recovered_note: path rejected by write policy — skipping (not materialized)");
+            return Ok(RecoverOutcome::Skipped);
+        }
+        // The user deleted this note and its tombstone is not committed yet: a
+        // CREATE of its missing file would undo the delete. Checked here, at the
+        // creator, as well as by `recover_missing_note` (defence in depth: every
+        // note-file creator consults the intent, like `peer::render_received`).
+        // An overwrite (`create_only == false`, `restore_note`) is the user's
+        // own explicit undo and stays allowed.
+        if create_only && self.inner.delete_intents.contains(note) {
             return Ok(RecoverOutcome::Skipped);
         }
         let rel = &note.0;

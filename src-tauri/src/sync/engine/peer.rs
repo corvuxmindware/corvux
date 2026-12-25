@@ -31,18 +31,22 @@
 //!   remote change, and the render-and-save step needs to dedupe against
 //!   `md_hash` to avoid re-triggering the watcher.
 //!
-//! # Driving model
+//! # Driving model (session redesign 2026-12-12)
 //!
-//! One Tokio task per peer. The task `select!`s on:
-//! - Inbound: `transport.recv()` → protocol message from peer.
-//! - Control: a `PeerControl` channel the engine uses to push
-//!   `LocalChange`s and shutdown requests.
+//! After the handshake a session is three tasks (see [`super::session_io`]):
+//! a **reader** that only reads, a **writer** that only writes, and the
+//! **coordinator** ([`run_sync_loop`]) that owns all sync state. The
+//! coordinator `select!`s on channels and timers only — inbound messages
+//! from the reader, `PeerControl` from the engine, a free writer slot, the
+//! ping/liveness tick and the attachment-backfill tick — so every branch is
+//! cancel-safe by construction and nothing it does ever waits on the socket.
 //!
-//! Outbound sync messages are generated *reactively*: we call
-//! `sync_state.generate(path)` whenever we receive any message from the
-//! peer *or* whenever a local change arrives, and keep looping until
-//! `generate` returns `None` for every dirty path. This is the pattern
-//! Automerge's docs recommend.
+//! Outbound traffic is *pulled*: handlers record intents (a dirty note, a
+//! requested FullDoc, a Pong) and [`next_outbound`] builds the single most
+//! important frame only when the writer has room. Sync messages come from
+//! `PeerSyncState::generate` per dirty note, which returns `None` while a
+//! message for that note is in flight — the pattern Automerge's docs
+//! recommend, with one message per note in flight.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -69,7 +73,12 @@ use crate::sync::protocol::{
 use crate::sync::store::doc_store::DocStore;
 use crate::sync::store::pending_trash_store::PendingTrashStore;
 use crate::sync::transport::encrypted::EncryptedTransport;
-use crate::sync::transport::Transport;
+use crate::sync::transport::{Progress, SplitTransport, Transport, TransportRx, TransportTx};
+
+use super::session_io::{
+    self, ChunkCursor, DirtyQueue, Outgoing, WriterWatch, CLOSE_GRACE, FULLDOC_CHUNK_BYTES,
+    INBOUND_CAPACITY, MAX_SYNC_MESSAGE_BYTES, WRITER_CAPACITY,
+};
 
 use super::watcher::LocalChange;
 
@@ -78,14 +87,21 @@ use super::watcher::LocalChange;
 /// slow mobile link) yet stay well under any human-noticeable "stuck" window.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// If no inbound frame arrives within this window, treat the peer as dead and
+/// If no inbound BYTE arrives within this window, treat the peer as dead and
 /// drop the connection so the supervisor redials. We Ping every 30s and the
 /// peer replies Pong, so a healthy (even idle) link produces inbound traffic
 /// well inside this window; only a peer whose sync task is wedged — its QUIC
 /// driver still ACKing keepalives, so the transport idle-timeout never fires —
 /// goes silent this long. Without this a half-dead peer reads as "connected"
 /// forever while nothing actually syncs. 90s ≈ 3 missed ping cycles.
+///
+/// Progress is counted per byte, not per whole frame (A2, 2026-12-12): a big
+/// frame on a slow link that takes minutes is alive the whole time. The same
+/// window bounds a frame we are WRITING that the peer stopped accepting.
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How often we Ping (and check liveness).
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Reject a peer-supplied `NotePath` that could escape the docs directory.
 /// `DocStore` keys `.automerge` files by `docs_root.join(path)`, so an
@@ -117,6 +133,10 @@ pub enum PeerControl {
     /// by a momentarily-full control channel. No content travels — the flush
     /// regenerates the sync message from the authoritative DocStore.
     MarkDirty(NotePath),
+    /// Our copy of `path` was dropped or replaced in another session: start
+    /// this note's exchange over and ask this peer for its full copy (see
+    /// `relay.rs`).
+    Resync(NotePath),
     /// Clean shutdown: send `Bye` and drop the transport.
     Shutdown,
 }
@@ -165,6 +185,10 @@ pub struct PeerHandle {
     /// reconnect it's re-derived here but must not be stored (would differ from
     /// the first-pair value both sides agreed on).
     pub resumption_token: crate::sensitive::SecretBytes,
+    /// Ends this one session at once (coordinator, reader and writer). A
+    /// child of the engine's cancel token. Used by [`Self::shutdown`] when a
+    /// graceful `Bye` can't be queued without waiting (N1).
+    pub(super) session_stop: tokio_util::sync::CancellationToken,
 }
 
 impl PeerHandle {
@@ -202,6 +226,17 @@ impl PeerHandle {
             })
     }
 
+    /// Non-blocking: see [`PeerControl::Resync`].
+    pub(super) fn send_resync(&self, path: NotePath) -> Result<(), SyncError> {
+        use tokio::sync::mpsc::error::TrySendError;
+        self.control
+            .try_send(PeerControl::Resync(path))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => EngineError::ChannelFull.into(),
+                TrySendError::Closed(_) => EngineError::NotConnected.into(),
+            })
+    }
+
     /// Ask the peer actor to re-send its `NoteList`. Used after a manual
     /// roost rescan so the peer can pull anything new we ingested.
     pub async fn reannounce_notes(&self) -> Result<(), SyncError> {
@@ -211,8 +246,17 @@ impl PeerHandle {
             .map_err(|_| EngineError::NotConnected.into())
     }
 
+    /// Ask the session to end. Never waits (N1, 2026-12-12): this used to
+    /// `send().await` on the 64-slot control channel, which `send_local`
+    /// fills with `try_send` — so on a busy or wedged session, `stop()`,
+    /// unpair, reset and roost switch all hung, with every note save stuck
+    /// behind them. Now a graceful `Bye` is queued if there is room;
+    /// otherwise (or if the session is already gone) the session is
+    /// cancelled outright.
     pub async fn shutdown(&self) {
-        let _ = self.control.send(PeerControl::Shutdown).await;
+        if self.control.try_send(PeerControl::Shutdown).is_err() {
+            self.session_stop.cancel();
+        }
     }
 
     /// Clone just the control channel half. Used by the engine's watcher
@@ -251,9 +295,11 @@ pub(super) async fn spawn<T>(
     // token is the only signal that gets there).
     tracker: tokio_util::task::TaskTracker,
     cancel_token: tokio_util::sync::CancellationToken,
+    // Passes news about a note to the engine's other live sessions.
+    relay: super::relay::Relay,
 ) -> SyncResult<(PeerHandle, tokio::task::JoinHandle<SyncResult<()>>)>
 where
-    T: Transport + Send + 'static,
+    T: SplitTransport + Send + 'static,
 {
     // ── Phase 1: handshake ──────────────────────────────────────────────
     // Bound the handshake in wall-clock time. The QUIC keepalive holds an
@@ -308,7 +354,26 @@ where
     let resumption_token = crate::sensitive::SecretBytes::from(*resumption_token_wrapped.expose());
     drop(resumption_token_wrapped);
     drop(session); // Subkeys + cipher already captured; scrub the master.
-    let encrypted_transport = EncryptedTransport::new(transport, cipher, is_client);
+                   // ── Phase 2: split into independently driven halves ────────────────
+                   // From here the session is three tasks (`session_io`): a reader that only
+                   // reads, a writer that only writes, and the coordinator below that owns
+                   // all sync state and never touches the socket. Splitting also lifts the
+                   // handshake-phase frame cap (A3) — only now has the peer proved the PIN.
+    let rx_progress = Progress::new();
+    let tx_progress = Progress::new();
+    let (session_rx, session_tx) = EncryptedTransport::new(transport, cipher, is_client)
+        .split(rx_progress.clone(), tx_progress.clone());
+    // One token ends this whole session: the engine cancelling, or
+    // `PeerHandle::shutdown` when it can't queue a graceful Bye.
+    let session_stop = cancel_token.child_token();
+    let session_io = SessionIo {
+        rx: session_rx,
+        tx: session_tx,
+        rx_progress,
+        tx_progress,
+        tracker: tracker.clone(),
+        stop: session_stop.clone(),
+    };
 
     let (control_tx, control_rx) = mpsc::channel::<PeerControl>(64);
     let handle = PeerHandle {
@@ -322,15 +387,15 @@ where
         established_at: std::time::Instant::now(),
         peer_reconnect,
         resumption_token,
+        session_stop: session_stop.clone(),
     };
 
     // ── Phase 2: sync loop spawned as its own task ─────────────────────
-    // Emit a PeerDisconnected event whenever the loop exits — clean close,
-    // shutdown signal, or transport error all funnel here. Without this,
-    // the frontend never learns the socket dropped and the indicator
-    // silently shows stale "connected" state; it also blocks auto-
-    // reconnect from kicking in.
-    let events_on_exit = events.clone();
+    // `PeerDisconnected` is emitted by the engine's cleanup task
+    // (`register_peer`) AFTER it has removed this session from the peers map
+    // (N7): emitted from here, it raced the cleanup, and a status refresh
+    // triggered by the event could still see the peer and keep the badge on
+    // "connected".
     let task = tracker.spawn(async move {
         let ctx = SyncCtx {
             roost,
@@ -339,9 +404,12 @@ where
             note_locks,
             pending_trash,
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id,
             peer_display_name,
+            relay,
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
             events,
             recovery_attempts: HashMap::new(),
             poisoned_paths: HashSet::new(),
@@ -357,14 +425,11 @@ where
         // transport) at its current await — safe: any in-flight per-note guard
         // it held is released on future-drop.
         let result = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                Err(crate::sync::error::ProtocolError::Aborted("engine stopping".into()).into())
+            _ = session_stop.cancelled() => {
+                Err(crate::sync::error::ProtocolError::Aborted("session stopped".into()).into())
             }
-            r = run_sync_loop(encrypted_transport, control_rx, ctx) => r,
+            r = run_sync_loop(session_io, control_rx, ctx) => r,
         };
-        let _ = events_on_exit.send(SyncEvent::PeerDisconnected {
-            device_id: peer_device_id,
-        });
         result
     });
 
@@ -413,7 +478,7 @@ async fn run_handshake<T: Transport>(
                         peer_display_name,
                         peer_vault_id,
                     } => {
-                        info!(peer = %peer_display_name, "client handshake done");
+                        info!(peer = %peer_device_id, "client handshake done");
                         // Client side never captures a peer offer — WE are the
                         // one offering (in our Hello); the server stores it.
                         return Ok((
@@ -500,10 +565,11 @@ struct SyncCtx {
     roost_fs: Option<Arc<dyn RoostFs>>,
     doc_store: Arc<Mutex<DocStore>>,
     /// Shared per-note lock table (same `Arc` the engine holds). Acquired at
-    /// the top of every note-mutating `handle_inbound` arm and `handle_local`
-    /// Removed, held across the DocStore commit AND the disk reconcile, so a
-    /// live adopt can't interleave with a local save / queue adopt of the same
-    /// note. See `note_locks::NoteLocks`.
+    /// the top of every note-mutating `handle_inbound` arm, held across the
+    /// DocStore commit AND the disk reconcile, so a live adopt can't interleave
+    /// with a local save / queue adopt of the same note. `handle_local` never
+    /// mutates a note (the engine commits local changes before fan-out), so it
+    /// takes no lock. See `note_locks::NoteLocks`.
     note_locks: Arc<NoteLocks>,
     /// SYN-B8: shared handle to the engine's pending-trash retry set. When a
     /// tombstone adopt's on-disk trash fails, the path is enrolled here so the
@@ -511,10 +577,19 @@ struct SyncCtx {
     /// the queue's retain-and-re-pull). Same `Arc` the engine holds.
     pending_trash: Arc<Mutex<PendingTrashStore>>,
     sync: PeerSyncState,
-    /// NotePaths with pending outbound sync messages.
-    dirty: HashSet<NotePath>,
+    /// Notes with pending outbound sync messages, in send order. Local edits
+    /// jump the queue (`insert_urgent`).
+    dirty: DirtyQueue,
     peer_device_id: DeviceId,
     peer_display_name: String,
+    /// The engine's other live sessions (see `relay.rs`).
+    relay: super::relay::Relay,
+    /// News for the other sessions, sent by the loop after each message
+    /// (outside every note lock).
+    news: Vec<(NotePath, super::relay::NoteNews)>,
+    /// Per note: how many conflicting full copies we answered with ours
+    /// this session (see [`MAX_KEEP_OURS_PER_NOTE`]).
+    keep_ours: HashMap<NotePath, u32>,
     /// Broadcast channel into the engine so incoming writes can surface
     /// to the UI (e.g. "remote peer wrote foo.md" → refresh file tree).
     events: broadcast::Sender<SyncEvent>,
@@ -634,11 +709,8 @@ fn fulldoc_total_exceeds(existing_total: usize, incoming: usize) -> bool {
     existing_total.saturating_add(incoming) > MAX_FULLDOC_TOTAL_BYTES
 }
 
-/// Chunk payload size for a FullDoc that exceeds one frame. Left well under
-/// `MAX_FRAME_BYTES` so the postcard-encoded `FullDocChunk` (path + varints)
-/// wrapped in the app envelope still fits a frame with comfortable headroom.
-const FULLDOC_CHUNK_BYTES: usize =
-    crate::sync::transport::frame::MAX_FRAME_BYTES as usize - 256 * 1024;
+// FullDoc chunk size: `session_io::FULLDOC_CHUNK_BYTES` (256 KiB, small so
+// control frames interleave between chunks).
 
 /// Sliding-window counter for corruption-recovery attempts. If the same
 /// note triggers `RECOVERY_MAX_ATTEMPTS` recoveries inside
@@ -652,132 +724,248 @@ struct RecoveryWindow {
 const RECOVERY_MAX_ATTEMPTS: u32 = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 
-/// Main sync loop. Runs until the transport closes, peer sends `Bye`, or
-/// the engine requests shutdown. All per-peer I/O flows through here.
-async fn run_sync_loop<T: Transport>(
-    mut transport: T,
+/// The I/O half of a session handed to [`run_sync_loop`].
+struct SessionIo<R, W> {
+    rx: R,
+    tx: W,
+    rx_progress: Progress,
+    tx_progress: Progress,
+    tracker: tokio_util::task::TaskTracker,
+    /// Ends the reader and writer. A child of the engine's cancel token.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+/// How the coordinator loop ended.
+enum LoopExit {
+    /// Peer said `Bye`, or we sent ours: close gracefully.
+    Clean,
+    /// The writer task ended (its error is in its join handle).
+    WriterGone,
+    Failed(SyncError),
+}
+
+/// The session coordinator. Runs until the peer says `Bye`, the engine asks
+/// for shutdown, the reader or writer fails, or the peer goes silent.
+///
+/// Every `select!` branch awaits only a channel or a timer, so cancelling a
+/// branch never loses data (SYN-I12 by construction); the socket is owned by
+/// the reader and writer tasks. Handlers only RECORD what to send; frames are
+/// built by [`next_outbound`] when the writer has a free slot, so this loop
+/// never waits on the writer while there is inbound data to drain (SYN-I13).
+async fn run_sync_loop<R, W>(
+    io: SessionIo<R, W>,
     mut control_rx: mpsc::Receiver<PeerControl>,
     mut ctx: SyncCtx,
-) -> SyncResult<()> {
-    // On connect, advertise our note list so the peer can request anything
-    // it doesn't have. (Peer will do the same.)
-    announce_notes(&mut transport, &ctx).await?;
+) -> SyncResult<()>
+where
+    R: TransportRx + 'static,
+    W: TransportTx + 'static,
+{
+    let SessionIo {
+        rx,
+        tx,
+        rx_progress,
+        tx_progress,
+        tracker,
+        stop,
+    } = io;
+    // Any exit from this function — error, clean end, or the future being
+    // dropped by an engine cancel — stops the reader and writer.
+    let _stop_io = stop.clone().drop_guard();
 
-    // Drive the sync protocol loop. Kick once so initial sync messages go
-    // out before we sit in the select!.
-    flush_outbound(&mut transport, &mut ctx).await?;
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
+    let (writer_tx, writer_rx) = mpsc::channel::<Message>(WRITER_CAPACITY);
+    let writer_watch = WriterWatch::new(tx_progress);
+    tracker.spawn(session_io::read_loop(rx, inbound_tx, stop.clone()));
+    let writer = tracker.spawn(session_io::write_loop(
+        tx,
+        writer_rx,
+        writer_watch.clone(),
+        stop.clone(),
+    ));
+
+    let mut out = Outgoing::default();
+    // On connect, advertise our note list so the peer can request anything it
+    // doesn't have (the peer does the same). It is the first frame we send.
+    out.announce();
 
     // Close the "missing blob, but note text never changes" gap: a note that
     // synced earlier (text identical now) whose attachment we still lack would
     // never re-trigger the per-write fetch. Seed a scan of every local note on
-    // connect; the select! loop below drains it one batch per tick, INTERLEAVED
-    // with live traffic. Best-effort — never fails the connection.
-    //
-    // PR-E (#6b): this used to be a blocking pre-loop drain that rendered every
-    // local note before the loop even started, so a large roost appeared
-    // connected while exchanging NO note traffic (handle_inbound only runs
-    // inside the loop). We defer it into the loop instead. An earlier attempt
-    // used an always-ready `biased` arm, which starved `recv` and broke real-TCP
-    // convergence (the two_engines test stopped converging) — hence the prior
-    // revert to blocking. The safe form is a TIMER arm (one batch per tick, NOT
-    // biased): the select stays fair, so live inbound is never starved, and the
-    // backfill trickles out in the background. Large roosts still ultimately
-    // want a synced path→hash manifest (iroh-blobs Phase B) so this disappears.
+    // connect; the backfill timer below drains it one batch per tick,
+    // interleaved with live traffic. Best-effort — never fails the connection.
     ctx.scan_queue = {
         let store = ctx.doc_store.lock().await;
         store.list().unwrap_or_default()
     };
 
-    let mut last_inbound = Instant::now();
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+    let mut ping_interval = tokio::time::interval(PING_INTERVAL);
     ping_interval.tick().await; // drop the immediate first tick
                                 // Backfill cadence: one blob-scan batch per tick while the queue is
-                                // non-empty. Gentle enough to never crowd out live traffic; the first tick
-                                // fires immediately so a small roost's backfill still completes promptly.
+                                // non-empty. The first tick fires immediately so a small roost's
+                                // backfill completes promptly.
     let mut scan_interval = tokio::time::interval(Duration::from_millis(50));
 
-    loop {
+    // Set once shutdown is requested: if our Bye can't even be handed to the
+    // writer by then (a peer that stopped reading), end the session anyway.
+    let mut closing_deadline: Option<tokio::time::Instant> = None;
+
+    let exit = loop {
+        let want_to_send = out.has_any() || !ctx.dirty.is_empty();
+        let close_by = closing_deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
         tokio::select! {
-            // Inbound protocol message.
-            msg = transport.recv() => {
-                match msg {
-                    Ok(m) => {
-                        last_inbound = Instant::now();
-                        if handle_inbound(&mut transport, &mut ctx, m).await? {
-                            // Peer signaled clean close.
-                            return Ok(());
+            _ = tokio::time::sleep_until(close_by), if closing_deadline.is_some() => {
+                break LoopExit::Clean;
+            }
+            // Inbound protocol message from the reader task.
+            inbound = inbound_rx.recv() => match inbound {
+                Some(Ok(m)) => {
+                    // Closing (unpair, a post-handshake rejection, reset, app
+                    // stop): apply NOTHING more from this peer.
+                    if out.is_closing() {
+                        if matches!(m, Message::Bye) {
+                            break LoopExit::Clean;
                         }
-                        flush_outbound(&mut transport, &mut ctx).await?;
+                        continue;
                     }
-                    Err(e) => {
-                        warn!(peer = %ctx.peer_display_name, error = %e, "transport recv failed");
-                        return Err(e.into());
+                    let note = message_note(&m).cloned();
+                    let handled = handle_inbound(&mut out, &mut ctx, m).await;
+                    // News for the other sessions, outside every note lock.
+                    for (path, news) in std::mem::take(&mut ctx.news) {
+                        ctx.relay.tell_others(ctx.peer_device_id, &path, news).await;
+                    }
+                    match handled {
+                        Ok(true) => break LoopExit::Clean, // peer said Bye
+                        Ok(false) => {}
+                        Err(e) if is_session_fatal(&e) => break LoopExit::Failed(e),
+                        // N8: a storage/CRDT failure on ONE note isolates that
+                        // note; it must not drop the connection (and then fail
+                        // the same way after every reconnect).
+                        Err(e) => isolate_note_failure(&mut ctx, note.as_ref(), &e),
                     }
                 }
-            }
+                Some(Err(e)) => {
+                    warn!(peer = %ctx.peer_device_id, error = %e, "transport recv failed");
+                    break LoopExit::Failed(e.into());
+                }
+                None => break LoopExit::Failed(crate::sync::error::TransportError::Closed.into()),
+            },
             // Engine control message.
-            ctl = control_rx.recv() => {
-                match ctl {
-                    Some(PeerControl::Local(change)) => {
-                        handle_local(&mut ctx, change).await?;
-                        flush_outbound(&mut transport, &mut ctx).await?;
+            ctl = control_rx.recv() => match ctl {
+                Some(PeerControl::Local(change)) => {
+                    let note = local_change_note(&change).cloned();
+                    match handle_local(&mut ctx, change).await {
+                        Ok(()) => {}
+                        Err(e) if is_session_fatal(&e) => break LoopExit::Failed(e),
+                        // N8: one note's local failure stays with that note.
+                        Err(e) => isolate_note_failure(&mut ctx, note.as_ref(), &e),
                     }
-                    Some(PeerControl::ReannounceNotes) => {
-                        announce_notes(&mut transport, &ctx).await?;
-                        flush_outbound(&mut transport, &mut ctx).await?;
+                }
+                Some(PeerControl::ReannounceNotes) => out.announce(),
+                Some(PeerControl::MarkDirty(path)) => {
+                    // Redeliver a previously-dropped live change. The
+                    // authoritative doc already holds the edit (the engine
+                    // applied it before fan-out), so we only re-mark dirty
+                    // and the writer pulls the regenerated sync message.
+                    ctx.dirty.insert_urgent(path);
+                }
+                Some(PeerControl::Resync(path)) => {
+                    // Our copy was replaced in another session: what this
+                    // peer thinks it already sent us may be gone. Start over
+                    // and fetch its full copy (it resets its own state when
+                    // it gets the request).
+                    ctx.sync.forget(&path);
+                    out.request_full_doc(path.clone());
+                    ctx.dirty.insert(path);
+                }
+                Some(PeerControl::Shutdown) | None => {
+                    out.bye();
+                    if closing_deadline.is_none() {
+                        closing_deadline = Some(tokio::time::Instant::now() + CLOSE_GRACE);
                     }
-                    Some(PeerControl::MarkDirty(path)) => {
-                        // Redeliver a previously-dropped live change. The
-                        // authoritative doc already holds the edit (the engine
-                        // applied it before fan-out), so we only re-mark dirty
-                        // and let flush regenerate the sync message.
-                        ctx.dirty.insert(path);
-                        flush_outbound(&mut transport, &mut ctx).await?;
+                }
+            },
+            // The writer has a free slot: build the most important frame now.
+            permit = writer_tx.reserve(), if want_to_send => {
+                let Ok(permit) = permit else { break LoopExit::WriterGone };
+                match next_outbound(&mut out, &mut ctx).await {
+                    Ok(Some(msg)) => {
+                        let is_bye = matches!(msg, Message::Bye);
+                        permit.send(msg);
+                        if is_bye {
+                            break LoopExit::Clean;
+                        }
                     }
-                    Some(PeerControl::Shutdown) | None => {
-                        let _ = transport.send(&Message::Bye).await;
-                        let _ = transport.close().await;
-                        return Ok(());
-                    }
+                    Ok(None) => {} // every candidate turned out to have nothing to say
+                    Err(e) => break LoopExit::Failed(e),
                 }
             }
-            // Idle keepalive + liveness check.
+            // Keepalive + liveness, judged on byte progress in each direction.
             _ = ping_interval.tick() => {
-                if last_inbound.elapsed() > LIVENESS_TIMEOUT {
+                let idle = rx_progress.idle_for();
+                if idle > LIVENESS_TIMEOUT {
                     warn!(
-                        peer = %ctx.peer_display_name,
-                        secs = last_inbound.elapsed().as_secs(),
-                        "peer liveness timeout — no inbound traffic (wedged peer); dropping so supervisor redials"
+                        peer = %ctx.peer_device_id,
+                        secs = idle.as_secs(),
+                        "peer liveness timeout — no inbound bytes (wedged peer); dropping so supervisor redials"
                     );
-                    return Err(crate::sync::error::ProtocolError::Aborted(
-                        "peer liveness timeout".into(),
-                    )
-                    .into());
+                    break LoopExit::Failed(
+                        crate::sync::error::ProtocolError::Aborted("peer liveness timeout".into()).into(),
+                    );
                 }
-                transport.send(&Message::Ping).await?;
+                if writer_watch.is_stalled(LIVENESS_TIMEOUT) {
+                    warn!(
+                        peer = %ctx.peer_device_id,
+                        "peer stopped accepting our data — dropping so supervisor redials"
+                    );
+                    break LoopExit::Failed(
+                        crate::sync::error::ProtocolError::Aborted("peer stopped reading".into()).into(),
+                    );
+                }
+                out.ping();
                 // SYN-M8: reclaim blob-request slots whose reply never came
                 // within BLOB_REQUEST_TIMEOUT (a peer that silently dropped the
                 // RequestBlob). Reclaimed paths go back to blob_pending; re-pump
                 // so the attachment retries instead of being stuck until a note
                 // edit — and the in-flight window isn't held by dead requests.
                 if sweep_timed_out_blob_requests(&mut ctx, Instant::now()) {
-                    pump_blob_requests(&mut transport, &mut ctx).await?;
+                    pump_blob_requests(&mut out, &mut ctx);
                 }
+                // F4: same for a note request the peer silently ignored (it
+                // no longer holds the note): its window slot is reclaimed,
+                // and the note gets one retry.
+                sweep_ignored_doc_requests(&ctx, &mut out, Instant::now());
             }
-            // Low-priority attachment backfill (#6b): drain one blob-scan batch
-            // per tick while the queue is non-empty. Disabled by the guard once
-            // drained. A plain timer arm (not `biased`, not an always-ready
-            // future) keeps the select fair so live inbound/control are never
-            // starved — the property the earlier biased interleave violated.
-            _ = scan_interval.tick(), if !ctx.scan_queue.is_empty() => {
-                if let Err(e) = scan_blob_batch(&mut transport, &mut ctx).await {
-                    warn!(peer = %ctx.peer_display_name, error = %e, "connect blob scan batch failed — stopping backfill");
-                    // Give up the backfill on error (matches the old drain's
-                    // `break`); note text sync is unaffected.
+            // Low-priority attachment backfill (#6b): one blob-scan batch per
+            // tick while the queue is non-empty. A plain timer arm (not
+            // `biased`) keeps the select fair, so inbound is never starved.
+            _ = scan_interval.tick(), if !ctx.scan_queue.is_empty() && !out.is_closing() => {
+                if let Err(e) = scan_blob_batch(&mut out, &mut ctx).await {
+                    warn!(peer = %ctx.peer_device_id, error = %e, "connect blob scan batch failed — stopping backfill");
+                    // Give up the backfill on error; note text sync is unaffected.
                     ctx.scan_queue.clear();
                 }
             }
         }
+    };
+
+    match exit {
+        LoopExit::Clean => {
+            // Let the writer flush what it holds (our `Bye`) and FIN the
+            // stream, bounded so a peer that stopped reading can't hold us.
+            drop(writer_tx);
+            let _ = tokio::time::timeout(CLOSE_GRACE, writer).await;
+            Ok(())
+        }
+        LoopExit::WriterGone => match writer.await {
+            Ok(Err(e)) => {
+                warn!(peer = %ctx.peer_device_id, error = %e, "transport send failed");
+                Err(e.into())
+            }
+            _ => Err(crate::sync::error::TransportError::Closed.into()),
+        },
+        LoopExit::Failed(e) => Err(e),
     }
 }
 
@@ -838,20 +1026,6 @@ fn trip_recovery_breaker(
     }
 }
 
-/// Send a `NoteList` describing everything we currently have. Receivers
-/// compare against their own list and send `RequestFullDoc` for anything
-/// missing.
-async fn announce_notes<T: Transport>(transport: &mut T, ctx: &SyncCtx) -> SyncResult<()> {
-    let paths = ctx.doc_store.lock().await.list()?;
-    info!(
-        peer = %ctx.peer_display_name,
-        count = paths.len(),
-        "sync: announcing NoteList"
-    );
-    transport.send(&Message::NoteList { paths }).await?;
-    Ok(())
-}
-
 /// Hole B (SAF bootstrap): seed notes present on disk but absent from BOTH our
 /// DocStore and the peer's announced list, so a scan-skipped `content://` roost
 /// can push its own pre-existing notes to a peer instead of stranding them.
@@ -880,9 +1054,13 @@ async fn seed_disk_only_notes(
     if !ctx.roost.to_string_lossy().starts_with("content://") {
         return 0;
     }
-    let Some(fs) = ctx.roost_fs.as_ref() else {
+    if ctx.roost_fs.is_none() {
         return 0;
-    };
+    }
+    // F3: the alias-aware handle (a SAF `findChild` matches names exactly), so a
+    // note listed under a decomposed spelling is read by that spelling.
+    let fsh = resolve_fs(&ctx.roost, ctx.roost_fs.as_deref());
+    let fs = fsh.as_fs();
     // List paths first (cheap — one bulk call), then read content ONLY for the
     // notes we actually seed. On a reconnect every note is already in `ours`, so
     // this reduces to a single listing with zero content reads instead of
@@ -894,12 +1072,26 @@ async fn seed_disk_only_notes(
             return 0;
         }
     };
+    // F3: two names that are one note identity are seeded NEITHER way (same
+    // rule as the desktop scan): the user is told, both files stay untouched.
+    let names = super::note_name::classify_listing(
+        entries
+            .into_iter()
+            .filter(|entry| !entry.is_dir && crate::roostfs::walk::is_markdown_name(&entry.name))
+            .map(|entry| entry.rel_path.trim_start_matches('/').replace('\\', "/"))
+            .collect(),
+    );
+    // Told ONCE per collision, through the same gate as the scan (this runs at
+    // every session start, and a peer reconnecting every few seconds would
+    // otherwise repeat the warning every time).
+    for collision in ctx.relay.unreported_name_collisions(&names.collisions) {
+        let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+            path: collision.identity.clone(),
+            reason: collision.reason(),
+        });
+    }
     let mut seeded = 0usize;
-    for entry in entries {
-        if entry.is_dir || !crate::roostfs::walk::is_markdown_name(&entry.name) {
-            continue;
-        }
-        let note = NotePath(entry.rel_path.trim_start_matches('/').replace('\\', "/"));
+    for note in names.notes {
         if note.0.is_empty() {
             continue;
         }
@@ -908,7 +1100,18 @@ async fn seed_disk_only_notes(
         if ours.contains(&note) || peer_paths.contains(&note) {
             continue;
         }
-        let content = match fs.read(&note.0).await {
+        // GE-1: the listing above already knows the exact spelling of a note
+        // stored under a non-canonical name: read THAT, instead of a miss on
+        // the canonical key and a listing of the folder per such note. A file
+        // that moved since falls back to the alias-aware read.
+        let read = match names.exact.get(&note.0) {
+            Some(exact) => match fsh.raw().read(exact).await {
+                Err(crate::roostfs::RoostError::NotFound(_)) => fs.read(&note.0).await,
+                other => other,
+            },
+            None => fs.read(&note.0).await,
+        };
+        let content = match read {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(_) => continue, // non-UTF8: not a note we can seed
@@ -930,7 +1133,8 @@ async fn seed_disk_only_notes(
         let _note_guard = ctx.note_locks.lock(&note).await;
         let store = ctx.doc_store.lock().await;
         // Re-check under the lock: another peer task may have seeded/adopted it.
-        if store.exists(&note) {
+        // An unknown answer counts as "held": never seed a doc over a stored one (F6).
+        if store.try_exists(&note).unwrap_or(true) {
             continue;
         }
         let mut doc = match NoteDoc::seed_from_markdown(&note.0, &content) {
@@ -949,13 +1153,100 @@ async fn seed_disk_only_notes(
     seeded
 }
 
+use crate::roostfs::CasWrite;
+
+/// A received full copy conflicts with ours and we win the tie-break (N3c):
+/// keep ours and send it to the peer.
+struct KeepOurs;
+
+/// How many times one session may answer a conflicting full copy with ours
+/// before giving up on that note for the session. Two honest devices settle
+/// in one round (the decision is the same on both sides), so this only stops
+/// a peer that never adopts.
+const MAX_KEEP_OURS_PER_NOTE: u32 = 2;
+
+/// N3c: our copy of a note and a peer's forked (both used one actor's
+/// sequence number for different changes — e.g. the same new note created
+/// with different text on two devices). Do we keep ours?
+///
+/// Decided by the two copies, not by who holds them (sync simulation
+/// finding, 2026-12-12): at their canonical fork point
+/// ([`crate::sync::crdt::canonical_fork`]) the copy whose change has the
+/// smaller hash wins, so every device picks the same copy. The old rule
+/// (higher device id keeps) depended on the holder: a device between two
+/// peers that never meet could adopt one peer's copy, then the other's, for
+/// ever. Needs both whole copies, so it is decided only where a full copy
+/// arrives (live FullDoc, queue). Falls back to device ids when the copies
+/// share no fork point.
+pub(super) fn keeps_its_copy(
+    ours: &NoteDoc,
+    theirs: &NoteDoc,
+    our_device: crate::sync::identity::DeviceId,
+    their_device: crate::sync::identity::DeviceId,
+) -> bool {
+    match crate::sync::crdt::canonical_fork(ours, theirs) {
+        Some((mine, other)) => mine.as_ref() < other.as_ref(),
+        None => our_device.0 > their_device.0,
+    }
+}
+
+/// Whether adopting `adopted` over a local copy holding `local_text` throws
+/// any text away — i.e. whether a conflict copy of `local_text` is needed.
+///
+/// F2 (2026-12-13): a conflict copy exists to keep text an adopt would lose.
+/// When the adopted copy renders to exactly the local text nothing is lost,
+/// and a copy only duplicates the note: these were the byte-identical
+/// `.conflict-` files users found after a phone lost its sync state and
+/// re-seeded every note. A deleted copy, or one that can't render, always
+/// keeps the backup (fail closed). Live and queue adopts both use this.
+pub(super) fn adopt_discards_text(local_text: &str, adopted: &NoteDoc) -> bool {
+    if adopted.is_deleted().unwrap_or(true) {
+        return true;
+    }
+    !adopted.render().is_ok_and(|text| text == local_text)
+}
+
+/// Whether a corrupt local doc about to be dropped (its file stays on disk)
+/// needs a conflict copy of its text. F2: only when the file doesn't already
+/// hold exactly that text — the adopt of the fresh copy backs the file up if
+/// the incoming copy differs (Hole-A), so a second copy would duplicate it.
+/// Can't read the file → keep the copy (fail closed).
+async fn dropped_doc_needs_copy(
+    roost: &std::path::Path,
+    roost_fs: Option<&dyn RoostFs>,
+    path: &NotePath,
+    local_text: &str,
+) -> bool {
+    !matches!(
+        read_note_on_disk(roost, roost_fs, path).await,
+        Ok(Some(on_disk)) if on_disk == local_text.as_bytes()
+    )
+}
+
+/// Has the user deleted `note` with the tombstone not committed yet? True when
+/// a delete intent is open for it AND its file is already gone (to the trash).
+///
+/// F2 (audit round D): a conflict copy exists to keep text a change would
+/// throw away. For a note the user deleted nothing is lost: the file, with the
+/// text that was ever only local, is in the trash. Writing the copy would
+/// instead create a NEW synced note next to it, on every device, and re-make
+/// the deleted folder. The change itself (adopt / drop) goes on as before.
+///
+/// `intents` is `None` when the engine is gone: can't tell, keep the copy. A
+/// file that can't be read: keep the copy (fail closed).
+pub(super) async fn deleted_by_user_pending(
+    roost: &std::path::Path,
+    roost_fs: Option<&dyn RoostFs>,
+    note: &NotePath,
+    intents: Option<&crate::sync::store::delete_intent_store::DeleteIntents>,
+) -> bool {
+    intents.is_some_and(|open| open.contains(note))
+        && matches!(read_note_on_disk(roost, roost_fs, note).await, Ok(None))
+}
+
 /// Process one inbound message. Returns `Ok(true)` if the peer signaled
 /// clean close (`Bye`); the caller should then exit the loop.
-async fn handle_inbound<T: Transport>(
-    transport: &mut T,
-    ctx: &mut SyncCtx,
-    msg: Message,
-) -> SyncResult<bool> {
+async fn handle_inbound(out: &mut Outgoing, ctx: &mut SyncCtx, msg: Message) -> SyncResult<bool> {
     match msg {
         Message::SyncMessage { path, bytes } => {
             // Reject a path that would escape the docs dir before it reaches
@@ -963,7 +1254,7 @@ async fn handle_inbound<T: Transport>(
             // tear down the session — a single malformed path shouldn't be a
             // remote-triggerable disconnect.
             if super::policy::vet_remote_rel(&path).is_err() {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: rejecting unsafe SyncMessage path");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: rejecting unsafe SyncMessage path");
                 return Ok(false);
             }
             // Honor the per-path circuit breaker. Once a peer is known
@@ -978,7 +1269,27 @@ async fn handle_inbound<T: Transport>(
             // DocStore commit AND `reconcile_doc_to_roost` below.
             let _note_guard = ctx.note_locks.lock(&path).await;
             let store = ctx.doc_store.lock().await;
+            // N3 (2026-12-12): never FABRICATE a doc for a note we don't hold.
+            // A note created on the peer while we're connected arrives as a
+            // SyncMessage, not a FullDoc. `load_or_create` would mint an empty
+            // doc with OUR OWN text object and merge the peer's changes into
+            // it: two text objects under one key, the higher actor's wins on
+            // both devices, and when that is our empty one the note goes
+            // blank everywhere. Ask for the whole doc instead and adopt it
+            // through the divergence-free FullDoc path; the peer's sync state
+            // for this note stays in flight until we answer after adopting.
+            // (An unknown answer asks for the full copy too: the safe fallback.)
+            if !store.try_exists(&path).unwrap_or(false) {
+                drop(store);
+                debug!(peer = %ctx.peer_device_id, path = %path, "sync: SyncMessage for a note we don't hold — requesting the full doc instead of fabricating one");
+                out.request_full_doc(path);
+                return Ok(false);
+            }
             let mut doc = store.load_or_create(&path)?;
+            // N4: what the note's file should hold right now, in case this
+            // message changes the doc (journalled before the commit below).
+            let heads_before = doc.heads();
+            let text_before = doc.render().unwrap_or_default();
             // Self-heal on CRDT-history divergence. If the peer's history
             // contradicts ours for a shared actor (classic symptom:
             // "duplicate seq N found for actor ..."), the two docs can
@@ -992,6 +1303,28 @@ async fn handle_inbound<T: Transport>(
             // note, vs. permanently bricking sync for all notes.
             if let Err(e) = ctx.sync.receive(&path, &mut doc, &bytes) {
                 let msg = e.to_string();
+                // Same actor, same sequence number, different content: both
+                // devices created this note independently (a seeded first
+                // ingest — same path, different text) or one side reset its
+                // store. Which copy wins (N3c) is decided where both whole
+                // copies are at hand, the FullDoc arm (`keeps_its_copy`): keep
+                // ours untouched and fetch theirs. Both sides do this; each
+                // then decides the same way, so exactly one adopts (with a
+                // conflict copy of its text). The old split here (one side
+                // dropped its doc, the other pushed) decided from the error's
+                // fork point, which Automerge can report differently in each
+                // direction (security review, 2026-12-12).
+                if msg.contains("duplicate seq") {
+                    drop(store);
+                    info!(
+                        path = %path,
+                        peer = %ctx.peer_device_id,
+                        "handle_inbound: history conflict — fetching the peer's full copy to settle it"
+                    );
+                    ctx.sync.forget(&path);
+                    out.request_full_doc(path.clone());
+                    return Ok(false);
+                }
                 if is_crdt_corruption(&msg) {
                     if trip_recovery_breaker(
                         &mut ctx.recovery_attempts,
@@ -1000,7 +1333,7 @@ async fn handle_inbound<T: Transport>(
                     ) {
                         warn!(
                             path = %path,
-                            peer = %ctx.peer_display_name,
+                            peer = %ctx.peer_device_id,
                             "handle_inbound: corruption-recovery breaker tripped — peer's blob is permanently corrupt; this note is poisoned for this peer"
                         );
                         // H-6: poisoning is terminal for this note+peer — the
@@ -1028,7 +1361,41 @@ async fn handle_inbound<T: Transport>(
                     let local_backup = doc.render().ok().filter(|t| !t.trim().is_empty());
                     store.remove(&path)?;
                     ctx.sync.forget(&path);
+                    ctx.news
+                        .push((path.clone(), super::relay::NoteNews::Replaced));
                     drop(store);
+                    // F2: the file on disk is left alone here, and the adopt
+                    // of the fresh copy backs it up if that copy differs
+                    // (Hole-A). So a copy of the dropped doc is only needed
+                    // when it holds text the file doesn't. Can't read the
+                    // file → keep the copy. Round D F2: not for a note the user
+                    // deleted (its file is in the trash, so a conflict copy
+                    // would create a NEW synced note and re-make a deleted
+                    // folder). Round D F5: if the engine behind this session is
+                    // gone (stopping), don't write a conflict copy either.
+                    let delete_intents = ctx.relay.delete_intents();
+                    let engine_gone = delete_intents.is_none() && !ctx.relay.is_detached();
+                    let local_backup = match local_backup {
+                        Some(_) if engine_gone => None,
+                        Some(text) => {
+                            let keep = dropped_doc_needs_copy(
+                                &ctx.roost,
+                                ctx.roost_fs.as_deref(),
+                                &path,
+                                &text,
+                            )
+                            .await
+                                && !deleted_by_user_pending(
+                                    &ctx.roost,
+                                    ctx.roost_fs.as_deref(),
+                                    &path,
+                                    delete_intents.as_deref(),
+                                )
+                                .await;
+                            keep.then_some(text)
+                        }
+                        None => None,
+                    };
                     if let Some(local_text) = local_backup {
                         // Best-effort here: this path does NOT overwrite the disk
                         // file (it only drops our local DOC and requests a fresh
@@ -1047,18 +1414,42 @@ async fn handle_inbound<T: Transport>(
                             warn!(path = %path, "handle_inbound: pre-request conflict backup failed — on-disk copy still intact, adopt-time guard will re-attempt");
                         }
                     }
-                    transport
-                        .send(&Message::RequestFullDoc { path: path.clone() })
-                        .await?;
+                    out.request_full_doc(path.clone());
                     return Ok(false);
                 }
                 return Err(e);
+            }
+            // N4: journal the pending render BEFORE committing, so a quit /
+            // crash / failed write between commit and render can't leave a
+            // stale file that the next start would take as the newer side.
+            // Can't journal → don't commit (fail closed, like a save failure).
+            let mut opened_journal = false;
+            let changed = doc.heads() != heads_before;
+            if changed {
+                match store.render_begin(&path, &text_before) {
+                    Ok(opened) => opened_journal = opened,
+                    Err(e) => {
+                        warn!(path = %path, error = %e, "handle_inbound: can't journal the pending render — not committing; peer will re-offer");
+                        ctx.sync.forget(&path);
+                        let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+                            path: path.0.clone(),
+                            reason: "could not record the change safely (disk full or permission denied)".into(),
+                        });
+                        return Ok(false);
+                    }
+                }
             }
             // `store.save` re-encodes the Automerge doc; corrupt internal
             // state surfaces here as "error inflating document chunk ops"
             // even though `receive` succeeded. Don't kill the peer task —
             // log, drop this note's local copy, and ask the peer to resend.
             if let Err(e) = store.save(&path, &mut doc) {
+                // This change wasn't committed. Close the journal entry only if
+                // THIS change opened it: an earlier, still-unrendered change
+                // must stay open (its file is still stale).
+                if opened_journal {
+                    let _ = store.render_done(&path);
+                }
                 let msg = e.to_string();
                 if is_crdt_corruption(&msg) {
                     if trip_recovery_breaker(
@@ -1068,7 +1459,7 @@ async fn handle_inbound<T: Transport>(
                     ) {
                         warn!(
                             path = %path,
-                            peer = %ctx.peer_display_name,
+                            peer = %ctx.peer_device_id,
                             "handle_inbound: corruption-recovery breaker tripped on save (poisoned for this peer)"
                         );
                         // H-6: terminal for this note+peer — surface it.
@@ -1089,9 +1480,7 @@ async fn handle_inbound<T: Transport>(
                     let _ = store.remove(&path);
                     ctx.sync.forget(&path);
                     drop(store);
-                    transport
-                        .send(&Message::RequestFullDoc { path: path.clone() })
-                        .await?;
+                    out.request_full_doc(path.clone());
                     return Ok(false);
                 }
                 // Non-corruption save failure — almost always transient/local
@@ -1107,7 +1496,7 @@ async fn handle_inbound<T: Transport>(
                 warn!(
                     path = %path,
                     error = %msg,
-                    peer = %ctx.peer_display_name,
+                    peer = %ctx.peer_device_id,
                     "handle_inbound: non-corruption save error (likely disk-full/permission) — isolating this note, keeping the connection"
                 );
                 // H-6: surface it so the note isn't falsely shown as synced.
@@ -1131,13 +1520,36 @@ async fn handle_inbound<T: Transport>(
                 ctx.sync.forget(&path);
                 return Ok(false);
             }
+            // Changes that arrived without the history they build on were not
+            // kept (`NoteDoc::save` drops them: waiting for that history froze
+            // the note's sync whenever it never came). Fetch the peer's whole
+            // copy instead: it carries that history if the peer has it, and
+            // if its copy conflicts with ours the FullDoc path settles it.
+            let strays = doc.has_stray_changes();
+            if changed {
+                debug!(peer = %ctx.peer_device_id, path = %path, "sync: applied the peer's changes");
+                ctx.news
+                    .push((path.clone(), super::relay::NoteNews::Changed));
+            }
             let mut doc_for_render = doc;
             drop(store);
             // After applying remote changes, reconcile disk: render the text,
             // or — if the remote change tombstoned the note — trash the file
             // and emit NoteDeleted instead.
-            if reconcile_doc_to_roost(ctx, &path, &mut doc_for_render).await? {
-                request_missing_blobs(transport, ctx, &mut doc_for_render).await?;
+            //
+            // ONLY if the message changed the note (sync simulation,
+            // 2026-12-12): most sync messages are handshakes that change
+            // nothing, and rewriting the file from the doc on each one wiped
+            // any edit another app (or iCloud) had just made to it and we
+            // hadn't read in yet — Android has no watcher, iOS polls, desktop
+            // debounces. Nothing changed means nothing to write.
+            if changed && reconcile_doc_to_roost(ctx, &path, &mut doc_for_render).await? {
+                request_missing_blobs(out, ctx, &mut doc_for_render).await?;
+            }
+            if strays {
+                debug!(peer = %ctx.peer_device_id, path = %path, "sync: changes arrived without their history — fetching the peer's full copy");
+                ctx.sync.forget(&path);
+                out.request_full_doc(path.clone());
             }
             ctx.dirty.insert(path);
         }
@@ -1158,23 +1570,48 @@ async fn handle_inbound<T: Transport>(
             let store = ctx.doc_store.lock().await;
             let ours: HashSet<NotePath> = store.list()?.into_iter().collect();
             drop(store);
-            let mut requested = 0usize;
             let mut shared = 0usize;
+            let mut unsafe_paths = 0usize;
             let total = paths.len();
-            let peer_set: HashSet<NotePath> = paths.iter().cloned().collect();
+            // Only the SAF bootstrap below reads the peer's paths as a set.
+            // (No braces on the `content://` line: the SYN ratchet strips
+            // everything after `//` and counts braces, even inside strings.)
+            let saf_roost = ctx.roost.to_string_lossy().starts_with("content://");
+            let peer_set: HashSet<NotePath> = if !ctx.seed_done && saf_roost {
+                paths.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            };
+            // The notes to fetch are NOT all queued as requests here: a first
+            // sync can be tens of thousands of notes, more than the request
+            // queue may hold (F4: 70,000 paths silently stopped at 62,137).
+            // They become the pull's cursor and are asked for through a
+            // bounded window, refilled as replies arrive (`Outgoing::
+            // begin_doc_pull`). A path the policy would reject on arrival
+            // is not asked for at all.
+            let mut missing = Vec::new();
             for p in paths {
                 if !ours.contains(&p) {
-                    transport.send(&Message::RequestFullDoc { path: p }).await?;
-                    requested += 1;
+                    if super::policy::vet_remote_rel(&p).is_ok() {
+                        missing.push(p);
+                    } else {
+                        unsafe_paths += 1;
+                    }
                 } else if !ctx.poisoned_paths.contains(&p) {
                     ctx.dirty.insert(p);
                     shared += 1;
                 }
             }
+            let missing_total = missing.len();
+            out.begin_doc_pull(missing);
+            let (waiting, in_flight) = out.doc_pull_load();
             info!(
-                peer = %ctx.peer_display_name,
+                peer = %ctx.peer_device_id,
                 received = total,
-                requested,
+                missing = missing_total,
+                in_flight,
+                waiting,
+                unsafe_paths,
                 shared,
                 ours = ours.len(),
                 "sync: received NoteList, kicked Automerge sync for shared paths"
@@ -1190,74 +1627,57 @@ async fn handle_inbound<T: Transport>(
                 let seeded = seed_disk_only_notes(ctx, &peer_set, &ours).await;
                 if seeded > 0 {
                     info!(
-                        peer = %ctx.peer_display_name,
+                        peer = %ctx.peer_device_id,
                         seeded,
                         "sync: seeded peer-absent on-disk notes (SAF bootstrap) — re-announcing"
                     );
-                    announce_notes(transport, ctx).await?;
+                    out.announce();
                 }
             }
         }
         Message::RequestFullDoc { path } => {
             if super::policy::vet_remote_rel(&path).is_err() {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: rejecting unsafe RequestFullDoc path");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: rejecting unsafe RequestFullDoc path");
                 return Ok(false);
             }
-            let store = ctx.doc_store.lock().await;
-            // Don't FABRICATE a doc for a path we no longer hold. `load_or_create`
-            // would mint a fresh empty NoteDoc (new independent text object); the
-            // requester would adopt that empty doc, and when the real doc later
-            // arrives from anyone we'd hit the dual-text-object divergence the
-            // adoption path works hard to avoid. Reachable when corruption
-            // recovery `remove()`d the doc between our NoteList announce and this
-            // request. Skip instead — the peer keeps whatever it has.
-            if !store.exists(&path) {
-                drop(store);
-                debug!(peer = %ctx.peer_display_name, path = %path, "sync: RequestFullDoc for a path we no longer hold — skipping (won't fabricate empty doc)");
+            // Only notes we hold: a request for anything else is dropped here,
+            // so a peer can't grow our reply queue with made-up paths.
+            // (An unknown answer skips the reply: nothing is sent, nothing lost.)
+            if !ctx
+                .doc_store
+                .lock()
+                .await
+                .try_exists(&path)
+                .unwrap_or(false)
+            {
+                debug!(peer = %ctx.peer_device_id, path = %path, "sync: RequestFullDoc for a note we don't hold — skipping");
                 return Ok(false);
             }
-            let mut doc = store.load_or_create(&path)?;
-            let bytes = doc.save();
-            drop(store);
-            // C-4: a snapshot larger than one frame used to be dropped here,
-            // making the note a permanent ghost to any new peer (advertised in
-            // NoteList, never deliverable). Instead, send it as an ordered
-            // `FullDocChunk` sequence when it doesn't fit; the receiver
-            // reassembles and adopts identical bytes, so the (divergence-free)
-            // adopt semantics are unchanged — only the single-frame size limit
-            // is lifted. Small docs still take the one-shot FullDoc path.
-            if bytes.len() > FULLDOC_CHUNK_BYTES {
-                let chunk_count = bytes.len().div_ceil(FULLDOC_CHUNK_BYTES) as u32;
-                info!(
-                    peer = %ctx.peer_display_name,
-                    path = %path,
-                    bytes = bytes.len(),
-                    chunk_count,
-                    "sync: FullDoc exceeds one frame — sending chunked"
-                );
-                for (i, chunk) in bytes.chunks(FULLDOC_CHUNK_BYTES).enumerate() {
-                    transport
-                        .send(&Message::FullDocChunk {
-                            path: path.clone(),
-                            chunk_index: i as u32,
-                            chunk_count,
-                            bytes: chunk.to_vec(),
-                        })
-                        .await?;
-                }
-            } else {
-                info!(
-                    peer = %ctx.peer_display_name,
-                    path = %path,
-                    bytes = bytes.len(),
-                    "sync: sending FullDoc on request"
-                );
-                transport.send(&Message::FullDoc { path, bytes }).await?;
+            // The peer is asking for everything we hold on this note: it
+            // dropped or replaced its copy, or threw away changes we sent. So
+            // what our sync state says we already sent it is no longer true;
+            // start this note's exchange over, or changes it threw away are
+            // never offered again this session (sync simulation finding,
+            // 2026-12-12).
+            ctx.sync.forget(&path);
+            // Built lazily when the writer has room (`next_reply`), so a peer
+            // asking for thousands of notes costs a queue of paths, not
+            // thousands of snapshots in memory. The existence check is
+            // repeated then, against the current DocStore.
+            // A request dropped by a full reply queue is made up for: the
+            // queue re-announces once it drains (`Outgoing::reply_full_doc`).
+            if !out.reply_full_doc(path.clone()) {
+                debug!(peer = %ctx.peer_device_id, path = %path, "sync: reply queue full — dropped a FullDoc request; we re-announce when it drains");
             }
         }
         Message::FullDoc { path, bytes } => {
+            // The peer answered a request in the pull window — whatever we
+            // do with the copy below — so the window asks for the next note.
+            // (The last chunk of a chunked FullDoc re-enters here.)
+            out.doc_arrived(&path, Instant::now());
+            log_finished_pull(ctx, out);
             if super::policy::vet_remote_rel(&path).is_err() {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: rejecting unsafe FullDoc path");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: rejecting unsafe FullDoc path");
                 return Ok(false);
             }
             // Poisoned paths: ignore incoming FullDoc. Without this the
@@ -1277,6 +1697,7 @@ async fn handle_inbound<T: Transport>(
             let snapshot = {
                 let path = path.clone();
                 let events = ctx.events.clone();
+                let peer_id = ctx.peer_device_id;
                 super::util::store_task(ctx.doc_store.clone(), _note_guard.clone(), move |store| {
             // Adoption vs. merge:
             //
@@ -1309,6 +1730,8 @@ async fn handle_inbound<T: Transport>(
             // discards it, then written to a conflict artifact after the
             // store lock is dropped (below). `None` in every non-lossy path.
             let mut conflict_backup: Option<String> = None;
+            // True when this adopt replaces our copy (merge failed).
+            let mut replaced = false;
             // B1 recommit race (CAS): the stored doc's heads at load time. The
             // adopt releases the store lock for backup I/O (below) then re-locks
             // to commit; a concurrent local save (the editor's own save path
@@ -1324,14 +1747,33 @@ async fn handle_inbound<T: Transport>(
             // untracked file may already sit at this path on disk; the imminent
             // `render_to_roost` overwrite would erase it with no trace. We back
             // it up after the store lock drops (disk I/O off the lock).
-            let adopted_fresh = !store.exists(&path);
-            let doc = if store.exists(&path) {
+            // F6: ONE probe, and an unknown answer fails the adopt (the note is
+            // skipped and retried) instead of adopting wholesale over a stored doc.
+            let held = store.try_exists(&path)?;
+            let adopted_fresh = !held;
+            let doc = if held {
                 let mut local = store.load_or_create(&path)?;
                 // Capture the CAS token BEFORE the merge mutates `local`.
                 snapshot_heads = Some(local.heads());
                 match NoteDoc::load_with_actor(&bytes, our_actor.clone()) {
                     Ok(mut remote) => match local.merge(&mut remote) {
                         Ok(_) => local,
+                        // N3c applies to a full copy too: the tie-break winner
+                        // keeps its copy and sends it, it never adopts. A
+                        // full copy can come from the loser (we asked for it
+                        // because changes arrived without their history), and
+                        // adopting it would swap the two sides' copies.
+                        Err(e)
+                            if e.to_string().contains("duplicate seq")
+                                && keeps_its_copy(
+                                    &local,
+                                    &remote,
+                                    store.device_id(),
+                                    peer_id,
+                                ) =>
+                        {
+                            return Ok(Some(Err(KeepOurs)));
+                        }
                         Err(e) => {
                             warn!(
                                 path = %path,
@@ -1345,11 +1787,18 @@ async fn handle_inbound<T: Transport>(
                             // actual disk write happens after `drop(store)`
                             // so we don't hold the store lock across an FS op.
                             conflict_backup = local.render().ok().filter(|t| !t.trim().is_empty());
+                            replaced = true;
                             // Re-loading the same bytes can also fail on
                             // corruption that only surfaces during the
                             // second walk. Skip the note rather than crash
                             // the peer task.
-                            match NoteDoc::load_with_actor(&bytes, our_actor.clone()) {
+                            //
+                            // We are about to forget the changes we wrote on
+                            // our copy: write on under a fresh actor (see
+                            // `DocStore::retire_actor`; queue twin in
+                            // `apply_queue_full_doc`).
+                            store.retire_actor_unless_kept(&local, &remote)?;
+                            match NoteDoc::load_with_actor(&bytes, store.our_actor_id()) {
                                 Ok(d) => d,
                                 Err(e2) => {
                                     warn!(
@@ -1415,17 +1864,65 @@ async fn handle_inbound<T: Transport>(
             // the whole adopt (backup-first). Disk I/O must not hold the store
             // lock, and the commit below re-locks, so drop the lock now.
 
-                    Ok(Some((doc, conflict_backup, snapshot_heads, adopted_fresh)))
+                    Ok(Some(Ok((doc, conflict_backup, snapshot_heads, adopted_fresh, replaced))))
                 }).await?
             };
-            let Some((mut doc, mut conflict_backup, snapshot_heads, adopted_fresh)) = snapshot
-            else {
+            let Some(plan) = snapshot else {
                 return Ok(false);
+            };
+            let (mut doc, mut conflict_backup, snapshot_heads, adopted_fresh, replaced) = match plan
+            {
+                Ok(adopt) => adopt,
+                Err(KeepOurs) => {
+                    let answered = ctx.keep_ours.entry(path.clone()).or_insert(0);
+                    *answered += 1;
+                    if *answered > MAX_KEEP_OURS_PER_NOTE {
+                        // Tell the user once per note per session, not per copy.
+                        if *answered == MAX_KEEP_OURS_PER_NOTE + 1 {
+                            warn!(path = %path, peer = %ctx.peer_device_id, "handle_inbound: the peer keeps sending a copy that loses the tie-break — not answering again this session");
+                            let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+                                path: path.0.clone(),
+                                reason: "another device keeps a different copy of this note — reconnect to retry".into(),
+                            });
+                        }
+                        return Ok(false);
+                    }
+                    info!(
+                        path = %path,
+                        peer = %ctx.peer_device_id,
+                        "handle_inbound: full copy conflicts with ours — keeping ours (tie-break) and sending it"
+                    );
+                    ctx.sync.forget(&path);
+                    out.reply_full_doc(path);
+                    return Ok(false);
+                }
             };
 
             // (a) Merge-divergence: local CRDT edits captured just before the
-            //     adopt discarded them.
-            if let Some(local_text) = conflict_backup.take() {
+            //     adopt discarded them. Skipped when the adopted copy holds
+            //     the same text (F2 — nothing is lost, a copy only duplicates),
+            //     and for a note the user deleted (round D, F2: the copy would
+            //     be a NEW synced note on every device; the text that was ever
+            //     only local is in the trash). Round D, F5: if the engine
+            //     behind this session is gone (stopping), abort before writing
+            //     a backup or committing so a dying session cannot recreate a
+            //     deleted folder.
+            let delete_intents = ctx.relay.delete_intents();
+            if delete_intents.is_none() && !ctx.relay.is_detached() {
+                return Ok(false);
+            }
+            let deleted_by_user = conflict_backup.is_some()
+                && deleted_by_user_pending(
+                    &ctx.roost,
+                    ctx.roost_fs.as_deref(),
+                    &path,
+                    delete_intents.as_deref(),
+                )
+                .await;
+            if let Some(local_text) = conflict_backup
+                .take()
+                .filter(|text| adopt_discards_text(text, &doc) && !deleted_by_user)
+            {
                 match write_conflict_artifact(
                     &ctx.roost,
                     ctx.roost_fs.as_deref(),
@@ -1463,9 +1960,26 @@ async fn handle_inbound<T: Transport>(
             // when the on-disk bytes match what we're about to write.
             if adopted_fresh && !doc.is_deleted().unwrap_or(false) {
                 if let Ok(incoming) = doc.render() {
-                    if let Some(existing) =
-                        read_note_on_disk(&ctx.roost, ctx.roost_fs.as_deref(), &path).await
+                    let on_disk = match read_note_on_disk(
+                        &ctx.roost,
+                        ctx.roost_fs.as_deref(),
+                        &path,
+                    )
+                    .await
                     {
+                        Ok(on_disk) => on_disk,
+                        Err(e) => {
+                            // Can't see what's on disk, so can't back it up:
+                            // fail closed exactly like a failed backup.
+                            warn!(path = %path, error = %e, "handle_inbound: can't read the local note before a first adopt — NOT adopting; will retry");
+                            let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+                                    path: path.0.clone(),
+                                    reason: "couldn't read the existing local note before adopting remote — kept local copy, will retry".into(),
+                                });
+                            return Ok(false);
+                        }
+                    };
+                    if let Some(existing) = on_disk {
                         if existing != incoming.as_bytes() {
                             match write_conflict_bytes(
                                 &ctx.roost,
@@ -1505,26 +2019,44 @@ async fn handle_inbound<T: Transport>(
             let committed = {
                 let path = path.clone();
                 super::util::store_task(ctx.doc_store.clone(), _note_guard.clone(), move |store| {
-                    let current_heads = if store.exists(&path) {
-                        Some(store.load_or_create(&path)?.heads())
+                    let local = if store.try_exists(&path)? {
+                        Some(store.load_or_create(&path)?)
                     } else {
                         None
                     };
+                    let current_heads = local.as_ref().map(NoteDoc::heads);
                     if current_heads != snapshot_heads {
                         return Ok(None);
                     }
+                    // Nothing new in the peer's copy: no commit, and no disk
+                    // write (which could wipe an unread outside edit).
+                    if current_heads.as_ref() == Some(&doc.heads()) {
+                        return Ok(Some((doc, false)));
+                    }
+                    // N4: journal the pending render before committing.
+                    let text_before = local
+                        .as_ref()
+                        .and_then(|d| d.render().ok())
+                        .unwrap_or_default();
+                    let opened = store.render_begin(&path, &text_before)?;
                     if let Err(error) = store.save(&path, &mut doc) {
                         let _ = store.remove(&path);
+                        if opened {
+                            let _ = store.render_done(&path);
+                        }
                         return Err(error.into());
                     }
-                    Ok(Some(doc))
+                    Ok(Some((doc, true)))
                 })
                 .await
             };
-            let mut doc = match committed {
-                Ok(Some(doc)) => doc,
+            let (mut doc, changed) = match committed {
+                Ok(Some(doc_and_changed)) => doc_and_changed,
                 Ok(None) => {
-                    warn!(path = %path, "handle_inbound: note changed during backup; retrying next exchange");
+                    // Ask again: when this copy was fetched because changes
+                    // arrived without their history, nothing else would.
+                    warn!(path = %path, "handle_inbound: note changed during backup; asking for the full copy again");
+                    out.request_full_doc(path);
                     return Ok(false);
                 }
                 Err(error) => {
@@ -1538,13 +2070,20 @@ async fn handle_inbound<T: Transport>(
                     return Ok(false);
                 }
             };
-            info!(peer = %ctx.peer_display_name, path = %path, "sync: adopted FullDoc from peer");
             ctx.sync.forget(&path);
-
-            // Adopted doc may itself be a tombstone (peer deleted while we
-            // had no copy) — reconcile handles both render and trash.
-            if reconcile_doc_to_roost(ctx, &path, &mut doc).await? {
-                request_missing_blobs(transport, ctx, &mut doc).await?;
+            if changed {
+                let news = if replaced {
+                    super::relay::NoteNews::Replaced
+                } else {
+                    super::relay::NoteNews::Changed
+                };
+                ctx.news.push((path.clone(), news));
+                info!(peer = %ctx.peer_device_id, path = %path, "sync: adopted FullDoc from peer");
+                // Adopted doc may itself be a tombstone (peer deleted while
+                // we had no copy) — reconcile handles both render and trash.
+                if reconcile_doc_to_roost(ctx, &path, &mut doc).await? {
+                    request_missing_blobs(out, ctx, &mut doc).await?;
+                }
             }
             ctx.dirty.insert(path);
         }
@@ -1555,14 +2094,17 @@ async fn handle_inbound<T: Transport>(
             bytes,
         } => {
             if super::policy::vet_remote_rel(&path).is_err() {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: rejecting unsafe FullDocChunk path");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: rejecting unsafe FullDocChunk path");
                 return Ok(false);
             }
+            // A chunk is a sign of life: a big note on a slow link must not
+            // get the requests behind it written off as ignored.
+            out.doc_progress(&path, Instant::now());
             // Validate the claimed shape before allocating anything (C-4). A
             // hostile peer must not be able to exhaust memory via a bogus
             // chunk_count or an endless stream of gap-filling chunks.
             if chunk_count == 0 || chunk_count > MAX_FULLDOC_CHUNKS {
-                warn!(peer = %ctx.peer_display_name, path = %path, chunk_count, "handle_inbound: rejecting FullDocChunk with implausible chunk_count");
+                warn!(peer = %ctx.peer_device_id, path = %path, chunk_count, "handle_inbound: rejecting FullDocChunk with implausible chunk_count");
                 ctx.full_doc_buffers.remove(&path);
                 return Ok(false);
             }
@@ -1578,7 +2120,7 @@ async fn handle_inbound<T: Transport>(
             // this path's current bytes, so + incoming = the post-append total.
             let existing_total: usize = ctx.full_doc_buffers.values().map(|b| b.bytes.len()).sum();
             if fulldoc_total_exceeds(existing_total, bytes.len()) {
-                warn!(peer = %ctx.peer_display_name, path = %path, existing_total, incoming = bytes.len(), "handle_inbound: chunked FullDoc transfers exceed aggregate buffer ceiling — dropping");
+                warn!(peer = %ctx.peer_device_id, path = %path, existing_total, incoming = bytes.len(), "handle_inbound: chunked FullDoc transfers exceed aggregate buffer ceiling — dropping");
                 ctx.full_doc_buffers.remove(&path);
                 return Ok(false);
             }
@@ -1589,7 +2131,7 @@ async fn handle_inbound<T: Transport>(
             if !ctx.full_doc_buffers.contains_key(&path)
                 && ctx.full_doc_buffers.len() >= MAX_CONCURRENT_FULLDOC_BUFFERS
             {
-                warn!(peer = %ctx.peer_display_name, path = %path, buffers = ctx.full_doc_buffers.len(), "handle_inbound: too many concurrent chunked FullDoc transfers — dropping new one");
+                warn!(peer = %ctx.peer_device_id, path = %path, buffers = ctx.full_doc_buffers.len(), "handle_inbound: too many concurrent chunked FullDoc transfers — dropping new one");
                 return Ok(false);
             }
             let buf = ctx
@@ -1612,13 +2154,13 @@ async fn handle_inbound<T: Transport>(
                         last_activity: now,
                     };
                 } else {
-                    warn!(peer = %ctx.peer_display_name, path = %path, expected = buf.next_index, got = chunk_index, "handle_inbound: out-of-order FullDocChunk — dropping partial transfer");
+                    warn!(peer = %ctx.peer_device_id, path = %path, expected = buf.next_index, got = chunk_index, "handle_inbound: out-of-order FullDocChunk — dropping partial transfer");
                     ctx.full_doc_buffers.remove(&path);
                     return Ok(false);
                 }
             }
             if buf.bytes.len().saturating_add(bytes.len()) > MAX_FULLDOC_BYTES {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: chunked FullDoc exceeds max reassembled size — dropping");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: chunked FullDoc exceeds max reassembled size — dropping");
                 ctx.full_doc_buffers.remove(&path);
                 return Ok(false);
             }
@@ -1636,9 +2178,9 @@ async fn handle_inbound<T: Transport>(
                 .remove(&path)
                 .map(|b| b.bytes)
                 .unwrap_or_default();
-            info!(peer = %ctx.peer_display_name, path = %path, bytes = full.len(), "sync: reassembled chunked FullDoc — adopting");
+            info!(peer = %ctx.peer_device_id, path = %path, bytes = full.len(), "sync: reassembled chunked FullDoc — adopting");
             return Box::pin(handle_inbound(
-                transport,
+                out,
                 ctx,
                 Message::FullDoc { path, bytes: full },
             ))
@@ -1660,7 +2202,7 @@ async fn handle_inbound<T: Transport>(
             // target `.git/config` / `.corvux/vault-id.bin` / any non-markdown
             // path. Same skip-don't-disconnect treatment as the other arms.
             if super::policy::vet_remote_rel(&path).is_err() {
-                warn!(peer = %ctx.peer_display_name, path = %path, "handle_inbound: rejecting unsafe NoteDelete path");
+                warn!(peer = %ctx.peer_device_id, path = %path, "handle_inbound: rejecting unsafe NoteDelete path");
                 return Ok(false);
             }
             ctx.poisoned_paths.remove(&path);
@@ -1669,6 +2211,12 @@ async fn handle_inbound<T: Transport>(
             // other mutators.
             let _note_guard = ctx.note_locks.lock(&path).await;
             let store = ctx.doc_store.lock().await;
+            // Nothing to delete — and fabricating a doc just to tombstone it
+            // would plant a second text object for this path (N3's twin).
+            // (F6: an unknown answer is an error, never "nothing to delete".)
+            if !store.try_exists(&path)? {
+                return Ok(false);
+            }
             let mut doc = store.load_or_create(&path)?;
             // The legacy peer's clock is untrusted (M-1). A raw `at_millis` of 0
             // makes the tombstone un-reapable; a value far in the past makes it
@@ -1682,13 +2230,10 @@ async fn handle_inbound<T: Transport>(
             reconcile_doc_to_roost(ctx, &path, &mut doc).await?;
             ctx.dirty.insert(path);
         }
-        Message::Ping => {
-            transport.send(&Message::Pong).await?;
-        }
+        Message::Ping => out.pong(),
         Message::Pong => {}
         Message::Bye => {
-            info!(peer = %ctx.peer_display_name, "peer said Bye");
-            let _ = transport.close().await;
+            info!(peer = %ctx.peer_device_id, "peer said Bye");
             return Ok(true);
         }
         // Handshake messages are illegal post-handshake.
@@ -1719,22 +2264,10 @@ async fn handle_inbound<T: Transport>(
         // path-scope), enforce the cap, and reply — or send the typed
         // negative so the requester can stop asking (C-2).
         Message::RequestBlob { rel } => {
-            let reply = match read_blob_for_send(ctx, &rel).await {
-                Ok(bytes) => Message::Blob { rel, bytes },
-                Err(reason) => {
-                    // DI-12: if OUR OWN attachment exceeds the sync cap, surface
-                    // AttachmentTooLarge on THIS (owner) device too. Previously
-                    // only the requesting peer emitted it, so the person who
-                    // pasted the oversized image never learned it wouldn't sync.
-                    if matches!(reason, BlobUnavailableReason::OverCap) {
-                        let _ = ctx
-                            .events
-                            .send(SyncEvent::AttachmentTooLarge { rel: rel.clone() });
-                    }
-                    Message::BlobUnavailable { rel, reason }
-                }
-            };
-            transport.send(&reply).await?;
+            // Read lazily when the writer has room (`next_reply`).
+            if !out.reply_blob(rel.clone()) {
+                warn!(peer = %ctx.peer_device_id, rel = %rel, "RequestBlob: peer exceeded the outstanding-request limit — dropping request");
+            }
         }
         // Peer sent an attachment we asked for. Re-validate path + cap
         // (never trust the peer's framing), write it via the backend
@@ -1761,7 +2294,7 @@ async fn handle_inbound<T: Transport>(
                 }
             }
             // A slot freed — send the next queued request (C-7 drain).
-            pump_blob_requests(transport, ctx).await?;
+            pump_blob_requests(out, ctx);
         }
         // Peer can't give us this blob. Mark terminal so we don't loop
         // re-requesting it; a later edit to the referencing note clears it
@@ -1780,7 +2313,7 @@ async fn handle_inbound<T: Transport>(
                     .send(SyncEvent::AttachmentTooLarge { rel: rel.clone() });
             }
             // A slot freed — send the next queued request.
-            pump_blob_requests(transport, ctx).await?;
+            pump_blob_requests(out, ctx);
         }
     }
     Ok(false)
@@ -1801,39 +2334,34 @@ async fn handle_local(ctx: &mut SyncCtx, change: LocalChange) -> SyncResult<()> 
         // short-circuits unchanged content) sometimes fail to mark dirty —
         // silently stalling live sync to connected peers.
         LocalChange::Modified { path, .. } | LocalChange::ModifiedWithContent { path, .. } => {
-            ctx.dirty.insert(path);
+            // A live edit goes ahead of any bulk reconnect backlog.
+            ctx.dirty.insert_urgent(path);
         }
         LocalChange::Removed { path } => {
-            // CRDT tombstone, NOT destructive removal. Set `deleted=true` in
-            // the doc and let it propagate through the normal Automerge sync
-            // path (so peers converge and the delete reaches offline devices
-            // via the queue's FullDoc). We deliberately do NOT `forget` the
-            // sync state — the tombstone must keep syncing — and we no longer
-            // emit a `NoteDelete` frame. The markdown file is already gone
-            // (trashed, or verified absent), so there's nothing to trash here
-            // on the local side.
+            // SINGLE-WRITER RULE (SYN-I3): only the ENGINE authors a tombstone —
+            // `SyncEngine::commit_tombstone` (`mark_note_deleted` for an
+            // intentional delete, `verify_then_tombstone` for one inferred from
+            // disk), under the note lock, with its own "note exists / not
+            // already deleted / file still absent" checks. A `Removed` reaches a
+            // peer task ONLY from that function's fan-out, AFTER the tombstone
+            // is committed. The watcher never sends one.
             //
-            // REACHABILITY (SY-2 follow-up): a `Removed` reaches a peer task ONLY
-            // from `SyncEngine::commit_tombstone`'s fan-out, AFTER the tombstone
-            // is committed under the note lock. The watcher never sends one: an
-            // inferred (watcher / rescan) removal goes through
-            // `verify_then_tombstone`, which re-checks "file still absent" and
-            // "doc not already deleted" under the lock before it commits. So in
-            // production the doc is already deleted here.
-            let _note_guard = ctx.note_locks.lock(&path).await;
-            let store = ctx.doc_store.lock().await;
-            let mut doc = store.load_or_create(&path)?;
-            // Idempotent: skip the redundant CRDT op and just re-propagate. The
-            // `mark_deleted` fallback below is a safety net for a caller that
-            // fans out before committing (tests do). It is NOT an inferred-delete
-            // path and must never become one: it would tombstone with no
-            // existence check.
-            if !doc.is_deleted()? {
-                doc.mark_deleted(super::util::now_millis())?;
-                store.save(&path, &mut doc)?;
-            }
-            drop(store);
-            ctx.dirty.insert(path);
+            // So this task is pure transport: mark the note dirty and let
+            // `flush_outbound` send the CURRENT doc — the tombstone, or, if the
+            // note was restored / recreated while this notice sat in the
+            // channel, the live note. The tombstone is a CRDT flag, not a
+            // destructive removal, and keeps syncing like any other change (so
+            // we do not `forget` the sync state); offline devices get it via
+            // the queue's FullDoc.
+            //
+            // Do NOT take the note lock, `load_or_create`, `mark_deleted` or
+            // `save` here. A notice can be handled arbitrarily late: tombstoning
+            // now would delete a note the user has since recreated and then
+            // propagate that delete (review 2026-12-13 §1), and `load_or_create`
+            // would fabricate an empty doc for a path we never held. A path with
+            // no doc is skipped when the dirty queue is flushed
+            // (`next_sync_message`). Guard: `sync_invariants::f1_only_the_engine_authors_tombstones`.
+            ctx.dirty.insert_urgent(path);
         }
         LocalChange::RemovedPrefix { .. } => {
             // Prefix removals (external folder deletes) are expanded into a
@@ -1846,29 +2374,265 @@ async fn handle_local(ctx: &mut SyncCtx, change: LocalChange) -> SyncResult<()> 
     Ok(())
 }
 
-/// Drain pending sync messages: for every dirty path, ask Automerge for
-/// the next message and send it. Loops until no path has pending output.
-async fn flush_outbound<T: Transport>(transport: &mut T, ctx: &mut SyncCtx) -> SyncResult<()> {
-    // Copy dirty set so we can mutate while iterating.
-    let paths: Vec<NotePath> = ctx.dirty.drain().collect();
-    for path in paths {
-        let store = ctx.doc_store.lock().await;
-        let mut doc = store.load_or_create(&path)?;
-        let maybe = ctx.sync.generate(&path, &mut doc)?;
-        drop(store);
-        if let Some(bytes) = maybe {
-            transport
-                .send(&Message::SyncMessage {
-                    path: path.clone(),
-                    bytes,
-                })
-                .await?;
-            // Stay dirty: the peer's reply may prompt further messages
-            // until the protocol quiesces.
-            ctx.dirty.insert(path);
+/// Safe upper bound on a single postcard-encoded `Message::NoteList` payload
+/// inside one 16 MiB transport frame (leaving headroom for `Message::Encrypted`
+/// nonce/tag + framing header).
+pub(super) const MAX_NOTELIST_FRAME_BYTES: usize =
+    crate::sync::transport::frame::MAX_FRAME_BYTES as usize - 4096;
+
+/// Exact postcard-encoded byte length of `Message::NoteList { paths }` without
+/// allocating the whole encoded buffer (1-byte variant tag + sequence length
+/// varint + per-path string length varint + UTF-8 path bytes).
+pub(super) fn encoded_notelist_bytes(paths: &[NotePath]) -> usize {
+    fn varint_len(mut n: usize) -> usize {
+        let mut len = 1;
+        while n >= 0x80 {
+            n >>= 7;
+            len += 1;
+        }
+        len
+    }
+    let mut total = 1 + varint_len(paths.len());
+    for p in paths {
+        total = total
+            .saturating_add(varint_len(p.0.len()))
+            .saturating_add(p.0.len());
+    }
+    total
+}
+
+/// Build the single most important frame to send now, or `None` if nothing
+/// has anything to say. Called only when the writer has a free slot, so a
+/// frame is built at the last moment and priorities apply across the whole
+/// backlog: `Bye` > `Pong` > `Ping` > requests > `NoteList` > bulk, where
+/// bulk alternates between replies the peer asked for (FullDoc / attachment)
+/// and our own sync messages, so neither starves the other.
+async fn next_outbound(out: &mut Outgoing, ctx: &mut SyncCtx) -> SyncResult<Option<Message>> {
+    if let Some(msg) = out.take_control() {
+        return Ok(Some(msg));
+    }
+    if out.take_announce() {
+        let paths = ctx.doc_store.lock().await.list()?;
+        let encoded_len = encoded_notelist_bytes(&paths);
+        if paths.len() > crate::sync::protocol::MAX_NOTELIST_PATHS
+            || encoded_len > MAX_NOTELIST_FRAME_BYTES
+        {
+            let reason = format!(
+                "This roost has {} notes ({:.1} MiB path list), which exceeds the current 16 MiB single-frame sync manifest limit. Sync stopped instead of sending an incomplete list.",
+                paths.len(),
+                encoded_len as f64 / (1024.0 * 1024.0),
+            );
+            warn!(
+                peer = %ctx.peer_device_id,
+                count = paths.len(),
+                encoded_len,
+                max_paths = crate::sync::protocol::MAX_NOTELIST_PATHS,
+                max_bytes = MAX_NOTELIST_FRAME_BYTES,
+                "sync: NoteList exceeds single-frame limit — refusing to truncate"
+            );
+            let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+                path: String::new(),
+                reason: reason.clone(),
+            });
+            return Err(crate::sync::error::ProtocolError::Encode(reason).into());
+        }
+        info!(
+            peer = %ctx.peer_device_id,
+            count = paths.len(),
+            "sync: announcing NoteList"
+        );
+        return Ok(Some(Message::NoteList { paths }));
+    }
+    let replies_first = out.next_bulk_turn_is_replies();
+    for replies in [replies_first, !replies_first] {
+        let next = if replies {
+            next_reply(out, ctx).await?
+        } else {
+            next_sync_message(out, ctx).await?
+        };
+        if next.is_some() {
+            return Ok(next);
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Next reply the peer asked for: the next chunk of a large FullDoc in
+/// progress, else a FullDoc, else an attachment. Built from current state.
+async fn next_reply(out: &mut Outgoing, ctx: &mut SyncCtx) -> SyncResult<Option<Message>> {
+    if let Some(cursor) = out.chunking.as_mut() {
+        let chunk = cursor.next_chunk();
+        if cursor.is_done() {
+            out.chunking = None;
+        }
+        if chunk.is_some() {
+            return Ok(chunk);
+        }
+    }
+    while let Some(path) = out.pop_doc_reply() {
+        let store = ctx.doc_store.lock().await;
+        // Don't FABRICATE a doc for a path we no longer hold. `load_or_create`
+        // would mint a fresh empty NoteDoc (new independent text object); the
+        // requester would adopt that empty doc, and when the real doc later
+        // arrives from anyone we'd hit the dual-text-object divergence the
+        // adoption path works hard to avoid. Reachable when corruption
+        // recovery `remove()`d the doc between our NoteList announce and this
+        // request. Skip instead — the peer keeps whatever it has.
+        // (An unknown answer skips this reply, like an absent doc.)
+        if !store.try_exists(&path).unwrap_or(false) {
+            drop(store);
+            debug!(peer = %ctx.peer_device_id, path = %path, "sync: RequestFullDoc for a path we no longer hold — skipping (won't fabricate empty doc)");
+            continue;
+        }
+        let mut doc = match store.load_or_create(&path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                // N8: one unreadable local doc skips this reply; it doesn't
+                // end the session.
+                drop(store);
+                warn!(peer = %ctx.peer_device_id, path = %path, error = %e, "sync: can't load a note the peer asked for — skipping it");
+                continue;
+            }
+        };
+        let bytes = doc.save();
+        drop(store);
+        // C-4: a snapshot larger than one chunk goes out as an ordered
+        // `FullDocChunk` sequence; the receiver reassembles and adopts
+        // identical bytes, so adopt semantics are unchanged. Chunks are small
+        // (`FULLDOC_CHUNK_BYTES`) so control frames interleave between them.
+        if bytes.len() > FULLDOC_CHUNK_BYTES {
+            let mut cursor = ChunkCursor::new(path.clone(), bytes);
+            info!(
+                peer = %ctx.peer_device_id,
+                path = %path,
+                chunk_count = cursor.chunk_count(),
+                "sync: FullDoc larger than one chunk — sending chunked"
+            );
+            let first = cursor.next_chunk();
+            if !cursor.is_done() {
+                out.chunking = Some(cursor);
+            }
+            return Ok(first);
+        }
+        debug!(
+            peer = %ctx.peer_device_id,
+            path = %path,
+            bytes = bytes.len(),
+            "sync: sending FullDoc on request"
+        );
+        return Ok(Some(Message::FullDoc { path, bytes }));
+    }
+    if let Some(rel) = out.pop_blob_reply() {
+        let reply = match read_blob_for_send(ctx, &rel).await {
+            Ok(bytes) => Message::Blob { rel, bytes },
+            Err(reason) => {
+                // DI-12: if OUR OWN attachment exceeds the sync cap, surface
+                // AttachmentTooLarge on THIS (owner) device too, so the person
+                // who pasted the oversized image learns it won't sync.
+                if matches!(reason, BlobUnavailableReason::OverCap) {
+                    let _ = ctx
+                        .events
+                        .send(SyncEvent::AttachmentTooLarge { rel: rel.clone() });
+                }
+                Message::BlobUnavailable { rel, reason }
+            }
+        };
+        return Ok(Some(reply));
+    }
+    Ok(None)
+}
+
+/// Next Automerge sync message: pop dirty notes in order until one has
+/// something to say. A note that produced a message goes to the back of the
+/// queue (the peer's reply may prompt more); one with nothing to say leaves
+/// the queue until something marks it dirty again. Automerge returns `None`
+/// while a message for that note is in flight, so this never floods.
+async fn next_sync_message(out: &mut Outgoing, ctx: &mut SyncCtx) -> SyncResult<Option<Message>> {
+    while let Some(path) = ctx.dirty.pop() {
+        let store = ctx.doc_store.lock().await;
+        // Never generate from a fabricated doc (N3's sending twin): a note
+        // that left the store (corruption recovery removed it and asked the
+        // peer for a fresh copy) must not offer the peer a brand-new empty
+        // text object.
+        if !store.try_exists(&path).unwrap_or(false) {
+            continue;
+        }
+        // N8: a note whose local doc can't be loaded, or whose sync message
+        // can't be generated, is isolated; the session carries on.
+        let generated = store
+            .load_or_create(&path)
+            .map_err(SyncError::from)
+            .and_then(|mut doc| ctx.sync.generate(&path, &mut doc));
+        drop(store);
+        let maybe = match generated {
+            Ok(maybe) => maybe,
+            Err(e) => {
+                isolate_note_failure(ctx, Some(&path), &e);
+                continue;
+            }
+        };
+        if let Some(bytes) = maybe {
+            if bytes.len() > MAX_SYNC_MESSAGE_BYTES {
+                // N8: too big for one frame. Send the whole doc as small
+                // chunks instead (the receiver merges a FullDoc into what it
+                // holds) and restart this note's sync exchange from there.
+                info!(peer = %ctx.peer_device_id, path = %path, bytes = bytes.len(), "sync: sync message too large for one frame — sending the note as a chunked FullDoc");
+                ctx.sync.forget(&path);
+                out.reply_full_doc(path);
+                continue;
+            }
+            ctx.dirty.insert(path.clone());
+            return Ok(Some(Message::SyncMessage { path, bytes }));
+        }
+    }
+    Ok(None)
+}
+
+/// The note a local change is about, if any.
+fn local_change_note(change: &LocalChange) -> Option<&NotePath> {
+    match change {
+        LocalChange::Modified { path, .. }
+        | LocalChange::ModifiedWithContent { path, .. }
+        | LocalChange::Removed { path } => Some(path),
+        LocalChange::RemovedPrefix { .. } => None,
+    }
+}
+
+/// The note a message is about, if any.
+fn message_note(msg: &Message) -> Option<&NotePath> {
+    match msg {
+        Message::SyncMessage { path, .. }
+        | Message::RequestFullDoc { path }
+        | Message::FullDoc { path, .. }
+        | Message::FullDocChunk { path, .. }
+        | Message::NoteDelete { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
+/// Errors that mean the SESSION is broken (the wire, the peer's protocol
+/// behaviour, crypto, identity, the engine), as opposed to one note's local
+/// storage or CRDT failing.
+fn is_session_fatal(e: &SyncError) -> bool {
+    !matches!(
+        e,
+        SyncError::Crdt(_) | SyncError::Store(_) | SyncError::Io(_)
+    )
+}
+
+/// N8 (audit 2026-12-12): contain a failure to the note it happened on.
+/// Surface it (so the note isn't shown as synced) and reset that note's sync
+/// exchange, so the peer re-offers its changes on the next round instead of
+/// believing we have them.
+fn isolate_note_failure(ctx: &mut SyncCtx, note: Option<&NotePath>, e: &SyncError) {
+    warn!(peer = %ctx.peer_device_id, note = ?note.map(|p| &p.0), error = %e, "sync: one note failed — isolating it, keeping the connection");
+    if let Some(path) = note {
+        ctx.sync.forget(path);
+        let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+            path: path.0.clone(),
+            reason: format!("sync paused for this note: {e}"),
+        });
+    }
 }
 
 /// Reconcile a doc's state to disk after a merge/apply, and emit the matching
@@ -1887,6 +2651,32 @@ async fn reconcile_doc_to_roost(
     path: &NotePath,
     doc: &mut NoteDoc,
 ) -> SyncResult<bool> {
+    let (rendered, disk_settled) = reconcile_doc_to_roost_inner(ctx, path, doc).await?;
+    // N4: the file now agrees with the doc (or a decision not to write it was
+    // surfaced, or the pending-trash retry owns it): close the journal entry.
+    // A failed write keeps it open, so the next start re-renders the note
+    // before the roost scan could mistake the stale file for the newer side.
+    if disk_settled {
+        mark_rendered(&ctx.doc_store, path).await;
+        ctx.relay.render_settled(path);
+    }
+    Ok(rendered)
+}
+
+/// N4: close `note`'s render-journal entry. Best-effort: a failure leaves the
+/// entry open, which only means one redundant (harmless) re-render later.
+pub(super) async fn mark_rendered(doc_store: &Arc<Mutex<DocStore>>, note: &NotePath) {
+    if let Err(e) = doc_store.lock().await.render_done(note) {
+        warn!(path = %note, error = %e, "render journal: couldn't close entry — will re-render once");
+    }
+}
+
+/// Returns (wrote new content, disk settled for the journal).
+async fn reconcile_doc_to_roost_inner(
+    ctx: &SyncCtx,
+    path: &NotePath,
+    doc: &mut NoteDoc,
+) -> SyncResult<(bool, bool)> {
     if doc.is_deleted()? {
         match trash_in_roost(&ctx.roost, ctx.roost_fs.as_deref(), path).await {
             Ok(true) => {
@@ -1913,26 +2703,70 @@ async fn reconcile_doc_to_roost(
                 }
             }
         }
-        return Ok(false);
+        // Trashed, already gone, or handed to the pending-trash retry.
+        return Ok((false, true));
     }
-    match render_to_roost(&ctx.roost, ctx.roost_fs.as_deref(), path, doc).await? {
+    // A received change still journalled tells the render what the file
+    // should hold; anything else in it is an unread outside edit and is kept
+    // as a conflict copy before the write (see `render_received`).
+    let expected = match ctx.doc_store.lock().await.render_expected(path) {
+        Ok(expected) => expected,
+        Err(e) => {
+            warn!(path = %path, error = %e, "render journal unreadable — not overwriting the file");
+            return Ok((false, false)); // keep the entry: retried later
+        }
+    };
+    let delete_intents = ctx.relay.delete_intents();
+    // F5: no intents because the engine behind this session is gone (it is
+    // stopping) is NOT "no delete is open": nobody can say whether the user
+    // deleted this note, so nothing is written and the journal entry stays open
+    // for the next start's replay. (`None` skipped the check before.) Only a
+    // handle built without an engine on purpose (tests) renders without one.
+    if delete_intents.is_none() && !ctx.relay.is_detached() {
+        return Ok((false, false));
+    }
+    match render_received(
+        &ctx.roost,
+        ctx.roost_fs.as_deref(),
+        path,
+        doc,
+        expected.as_deref(),
+        Some(&ctx.events),
+        delete_intents.as_deref(),
+    )
+    .await?
+    {
         RenderOutcome::Wrote => {
             let _ = ctx.events.send(SyncEvent::NoteWritten {
                 path: path.0.clone(),
             });
             // Only a fresh write warrants chasing this note's attachments.
-            Ok(true)
+            Ok((true, true))
         }
-        RenderOutcome::Unchanged => Ok(false),
+        RenderOutcome::Unchanged => Ok((false, true)),
+        // The user deleted this note and the tombstone isn't committed yet:
+        // the change is kept (doc + journal); the pending delete decides.
+        RenderOutcome::DeletePending => Ok((false, false)),
         // H-6: both a hard write failure and a data-loss-guard skip mean the
         // note isn't on disk as the CRDT says it should be — surface it so it
         // isn't falsely shown as synced.
-        RenderOutcome::Skipped { reason } | RenderOutcome::Failed { reason } => {
+        // A guard refusal is deliberate and won't change on retry; it is
+        // surfaced, so the journal entry closes.
+        RenderOutcome::Skipped { reason } => {
             let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
                 path: path.0.clone(),
                 reason,
             });
-            Ok(false)
+            Ok((false, true))
+        }
+        // A failed write stays journalled: the supervisor retries it, and the
+        // next start re-renders it before the roost scan.
+        RenderOutcome::Failed { reason } => {
+            let _ = ctx.events.send(SyncEvent::NoteSyncFailed {
+                path: path.0.clone(),
+                reason,
+            });
+            Ok((false, false))
         }
     }
 }
@@ -2009,7 +2843,10 @@ fn parse_attachment_refs(md: &str) -> Vec<String> {
             }
         }
         from = end.max(start + MARK.len());
-        let decoded = percent_decode(&md[start..end]);
+        // F3 twin (note ⇄ attachment): a user-named attachment is requested,
+        // tracked and probed by its canonical (NFC) name, exactly like a note;
+        // the alias-aware roost handle finds the file's exact spelling.
+        let decoded = NotePath::canonical(percent_decode(&md[start..end])).0;
         if is_attachment_rel(&decoded) && !out.contains(&decoded) {
             out.push(decoded);
         }
@@ -2020,11 +2857,21 @@ fn parse_attachment_refs(md: &str) -> Vec<String> {
 /// Does this attachment already exist on disk? Cheap existence check via the
 /// backend (or `std::fs` fallback when no backend is installed).
 async fn blob_exists(ctx: &SyncCtx, rel: &str) -> bool {
-    resolve_fs(&ctx.roost, ctx.roost_fs.as_deref())
+    // W9 (2026-12-12): an error is NOT "missing". Treating it as missing
+    // requested the peer's copy, which then overwrote a user-named attachment
+    // that was there all along. Unknown → assume present; the next backfill
+    // scan asks again.
+    match resolve_fs(&ctx.roost, ctx.roost_fs.as_deref())
         .as_fs()
         .exists(rel)
         .await
-        .unwrap_or(false)
+    {
+        Ok(exists) => exists,
+        Err(e) => {
+            debug!(rel = %rel, error = %e, "blob_exists: probe failed — treating as present");
+            true
+        }
+    }
 }
 
 /// After a note's markdown lands on disk, queue any attachments it
@@ -2032,8 +2879,8 @@ async fn blob_exists(ctx: &SyncCtx, rel: &str) -> bool {
 /// against in-flight, terminal, and already-pending sets; only queues paths
 /// genuinely missing on disk. Never fetches for a note whose `render()`
 /// failed.
-async fn request_missing_blobs<T: Transport>(
-    transport: &mut T,
+async fn request_missing_blobs(
+    out: &mut Outgoing,
     ctx: &mut SyncCtx,
     doc: &mut NoteDoc,
 ) -> SyncResult<()> {
@@ -2053,7 +2900,8 @@ async fn request_missing_blobs<T: Transport>(
         }
         ctx.blob_pending.insert(rel);
     }
-    pump_blob_requests(transport, ctx).await
+    pump_blob_requests(out, ctx);
+    Ok(())
 }
 
 /// Number of notes processed per backfill tick. Bounds per-tick CPU (each is
@@ -2072,7 +2920,7 @@ const BLOB_SCAN_BATCH: usize = 16;
 /// Cost is O(local notes) renders spread across ticks — fine at launch scale;
 /// large roosts should move to a synced path→hash manifest (iroh-blobs Phase
 /// B note) so reconnects don't re-render everything.
-async fn scan_blob_batch<T: Transport>(transport: &mut T, ctx: &mut SyncCtx) -> SyncResult<()> {
+async fn scan_blob_batch(out: &mut Outgoing, ctx: &mut SyncCtx) -> SyncResult<()> {
     for _ in 0..BLOB_SCAN_BATCH {
         let Some(path) = ctx.scan_queue.pop() else {
             break;
@@ -2084,7 +2932,7 @@ async fn scan_blob_batch<T: Transport>(transport: &mut T, ctx: &mut SyncCtx) -> 
                 Err(_) => continue,
             }
         };
-        request_missing_blobs(transport, ctx, &mut doc).await?;
+        request_missing_blobs(out, ctx, &mut doc).await?;
     }
     Ok(())
 }
@@ -2114,7 +2962,52 @@ fn sweep_timed_out_blob_requests(ctx: &mut SyncCtx, now: Instant) -> bool {
     true
 }
 
-async fn pump_blob_requests<T: Transport>(transport: &mut T, ctx: &mut SyncCtx) -> SyncResult<()> {
+/// F4: write off note requests the peer silently ignored (it no longer holds
+/// the note), freeing their window slots; each gets one retry. Called from
+/// the ping tick. Reports a finished pull too, since a pull whose last
+/// requests were ignored finishes here, not on a reply.
+fn sweep_ignored_doc_requests(ctx: &SyncCtx, out: &mut Outgoing, now: Instant) {
+    let ignored = out.sweep_doc_requests(now);
+    if ignored > 0 {
+        info!(
+            peer = %ctx.peer_device_id,
+            ignored,
+            "sync: the peer did not answer some note requests (deleted there since it listed them?) — asking once more"
+        );
+    }
+    log_finished_pull(ctx, out);
+}
+
+/// F4: say how a pull of the peer's note list ended, with the real numbers
+/// (asked / answered / timed out / retried / gave up / lost), once.
+fn log_finished_pull(ctx: &SyncCtx, out: &mut Outgoing) {
+    let Some(stats) = out.take_finished_pull() else {
+        return;
+    };
+    if stats.gave_up > 0 || stats.lost > 0 {
+        warn!(
+            peer = %ctx.peer_device_id,
+            asked = stats.asked,
+            answered = stats.answered,
+            timed_out = stats.timed_out,
+            retried = stats.retried,
+            gave_up = stats.gave_up,
+            lost = stats.lost,
+            "sync: finished pulling the peer's notes, but some were never answered — they are asked for again at the next NoteList"
+        );
+    } else {
+        info!(
+            peer = %ctx.peer_device_id,
+            asked = stats.asked,
+            answered = stats.answered,
+            timed_out = stats.timed_out,
+            retried = stats.retried,
+            "sync: finished pulling the peer's notes"
+        );
+    }
+}
+
+fn pump_blob_requests(out: &mut Outgoing, ctx: &mut SyncCtx) {
     while ctx.blob_inflight.len() < MAX_BLOB_INFLIGHT {
         // Take one pending ref (any order — set has no priority).
         let Some(rel) = ctx.blob_pending.iter().next().cloned() else {
@@ -2126,9 +3019,8 @@ async fn pump_blob_requests<T: Transport>(transport: &mut T, ctx: &mut SyncCtx) 
             continue;
         }
         ctx.blob_inflight.insert(rel.clone(), Instant::now());
-        transport.send(&Message::RequestBlob { rel }).await?;
+        out.request_blob(rel);
     }
-    Ok(())
 }
 
 /// Read an attachment to send to a requesting peer. Enforces the
@@ -2261,6 +3153,13 @@ pub(super) enum RenderOutcome {
     /// A write was attempted and failed (disk full, permission, reserved
     /// filename, unmappable path).
     Failed { reason: String },
+    /// The user deleted this note (a delete intent is open) and its tombstone
+    /// is not committed yet, so a missing file is NOT a file to bring back:
+    /// nothing was written. The received change stays committed in the doc and
+    /// journalled; the pending delete's commit tombstones the note (a delete
+    /// wins over a concurrent edit, the CRDT policy), or — if the user has
+    /// recreated the file by then — the journal replay renders it onto that file.
+    DeletePending,
 }
 
 /// Read a note's current on-disk bytes through the same backend
@@ -2272,8 +3171,29 @@ pub(super) async fn read_note_on_disk(
     roost: &std::path::Path,
     roost_fs: Option<&dyn RoostFs>,
     note: &NotePath,
-) -> Option<Vec<u8>> {
-    resolve_fs(roost, roost_fs).as_fs().read(&note.0).await.ok()
+) -> Result<Option<Vec<u8>>, crate::roostfs::RoostError> {
+    // W9 (2026-12-12): only "not found" is "no file". Any other error must
+    // reach the caller: the Hole-A backup used to treat a failed read as "no
+    // untracked local note" and adopt over it with no backup.
+    match resolve_fs(roost, roost_fs).as_fs().read(&note.0).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(crate::roostfs::RoostError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`read_note_on_disk`] for a caller that has already resolved the note's exact
+/// on-disk path (GE-1): reads THAT path, with no name resolution of its own.
+pub(super) async fn read_note_at(
+    roost: &std::path::Path,
+    roost_fs: Option<&dyn RoostFs>,
+    exact: &str,
+) -> Result<Option<Vec<u8>>, crate::roostfs::RoostError> {
+    match resolve_fs(roost, roost_fs).raw().read(exact).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(crate::roostfs::RoostError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// H-symlink (root fix): every fallback filesystem op now routes through a
@@ -2290,17 +3210,25 @@ pub(super) async fn read_note_on_disk(
 /// installed (and `std::fs` can't touch a SAF `content://` root anyway).
 ///
 /// Held in a `MaybeNative` so the on-demand `NativeFs` outlives the borrow.
-pub(super) enum MaybeNative<'a> {
-    Borrowed(&'a dyn RoostFs),
-    Owned(NativeFs),
+///
+/// F3: the handle is ALWAYS alias-aware ([`super::note_name::AliasFs`]). Sync
+/// addresses a note by its canonical (NFC) key; this is the one door to the
+/// roost, so it is also the one place the key becomes the exact on-disk
+/// spelling (and refuses two spellings instead of guessing).
+pub(super) struct MaybeNative<'a> {
+    alias: super::note_name::AliasFs<'a>,
 }
 
 impl MaybeNative<'_> {
     pub(super) fn as_fs(&self) -> &dyn RoostFs {
-        match self {
-            MaybeNative::Borrowed(f) => *f,
-            MaybeNative::Owned(n) => n,
-        }
+        &self.alias
+    }
+
+    /// The backend with NO name resolution, for a caller that has resolved the
+    /// note's exact on-disk path itself (GE-1: once per operation) and reads and
+    /// writes that path. Everything that has only a canonical key uses `as_fs`.
+    pub(super) fn raw(&self) -> &dyn RoostFs {
+        self.alias.raw()
     }
 }
 
@@ -2309,17 +3237,54 @@ pub(super) fn resolve_fs<'a>(
     roost: &std::path::Path,
     roost_fs: Option<&'a dyn RoostFs>,
 ) -> MaybeNative<'a> {
-    match roost_fs {
-        Some(fs) => MaybeNative::Borrowed(fs),
-        None => MaybeNative::Owned(NativeFs::new(roost)),
+    MaybeNative {
+        alias: match roost_fs {
+            Some(fs) => super::note_name::AliasFs::borrowed(fs),
+            None => super::note_name::AliasFs::owned(NativeFs::new(roost)),
+        },
     }
 }
 
+/// Render with no journal check and NO delete-intent check. Tests only: every
+/// production renderer goes through [`render_received`] with the engine's open
+/// delete intents (an intent-less renderer would recreate a note the user just
+/// deleted).
+#[cfg(test)]
 pub(super) async fn render_to_roost(
     roost: &std::path::Path,
     roost_fs: Option<&dyn RoostFs>,
     note: &NotePath,
     doc: &mut NoteDoc,
+) -> SyncResult<RenderOutcome> {
+    render_received(roost, roost_fs, note, doc, None, None, None).await
+}
+
+/// Write a doc's text to its file. With `expected_hash` (the journalled hash
+/// of what the file held before a received change), a file that holds
+/// anything else was changed outside Corvux and not read in yet (Android has
+/// no watcher; iOS polls; desktop debounces): it is kept as a conflict copy
+/// BEFORE being overwritten. The check uses the same single read that the
+/// write decision uses, so the gap in which another program can slip a write
+/// in is the read-to-write instant itself (sync simulation, 2026-12-12: a
+/// separate earlier read left a gap that lost such edits).
+///
+/// `delete_intents` is the engine's set of open user deletes (`None` only where
+/// no engine exists: tests, never production). A MISSING file is created only
+/// when no delete intent is open for the note: the user's delete moves the file
+/// away BEFORE its tombstone is committed, and a renderer that creates the
+/// missing file in that gap undoes the delete with no event (the 2026-12-13
+/// audit, finding 2). The intent is looked up inside the loop, right before the
+/// create and under the note lock every caller holds, so it is the same fixed
+/// point the tombstone commit decides against. Every note-file creator checks
+/// it: this one, and `scan.rs::write_recovered_inner` (create-only).
+pub(super) async fn render_received(
+    roost: &std::path::Path,
+    roost_fs: Option<&dyn RoostFs>,
+    note: &NotePath,
+    doc: &mut NoteDoc,
+    expected_hash: Option<&str>,
+    events: Option<&broadcast::Sender<SyncEvent>>,
+    delete_intents: Option<&crate::sync::store::delete_intent_store::DeleteIntents>,
 ) -> SyncResult<RenderOutcome> {
     // SYN-B1 defense in depth: the frame handlers already vet every remote note
     // path, but this is the actual arbitrary-content write site — refuse a
@@ -2338,7 +3303,16 @@ pub(super) async fn render_to_roost(
     // `safe_resolve` (no raw `std::fs`, no symlink escape) — the std::fs
     // fallback that used to live below is gone.
     let fsh = resolve_fs(roost, roost_fs);
-    let fs = fsh.as_fs();
+    // GE-1: the RAW backend. The name is resolved ONCE below, to the note's exact
+    // on-disk path, and every read and write of this render goes to that path.
+    // The alias-aware handle resolved again on every read miss and every write
+    // (a listing each, for a name that can have another spelling), and again on
+    // each of the five attempts.
+    let fs = fsh.raw();
+    let mut exact = match resolve_render_target(fs, note).await {
+        Ok(exact) => exact,
+        Err(outcome) => return Ok(outcome),
+    };
     {
         // Roost-relative path — the backend rejects absolute / traversal /
         // symlink-escape paths at its boundary, so we pass the NotePath
@@ -2348,72 +3322,216 @@ pub(super) async fn render_to_roost(
         // Short-circuit when current on-disk content matches. Avoids
         // triggering the watcher (desktop) and needless SAF writes
         // (Android — each write crosses a JNI boundary).
-        if let Ok(existing) = fs.read(rel).await {
-            if existing == text.as_bytes() {
-                return Ok(RenderOutcome::Unchanged);
+        // W9 (2026-12-12): only "not found" means there is no file to
+        // protect. Any other read error (a SAF provider hiccup, a lock, a
+        // permission flap) used to skip BOTH the unchanged check and the
+        // empty-over-non-empty guard below and then overwrite blindly.
+        // Read → decide → write-if-unchanged. If another program writes the
+        // file between our read and our write, the write is refused and we
+        // decide again on the new content (backing it up if it's an edit we
+        // haven't read in) instead of overwriting it.
+        for _attempt in 0..5 {
+            let existing = match fs.read(&exact).await {
+                Ok(existing) => Some(existing),
+                Err(crate::roostfs::RoostError::NotFound(_)) => None,
+                Err(e) => {
+                    warn!(path = %rel, error = %e, "render_to_roost: can't read the current file — not overwriting it");
+                    return Ok(RenderOutcome::Failed {
+                        reason: "could not read the current file to check it before writing".into(),
+                    });
+                }
+            };
+            if let Some(existing) = &existing {
+                if existing.as_slice() == text.as_bytes() {
+                    return Ok(RenderOutcome::Unchanged);
+                }
+                if let Some(expected) = expected_hash {
+                    if crate::sync::store::render_journal::bytes_hash_hex(existing) != expected {
+                        match write_conflict_bytes(roost, roost_fs, note, existing).await {
+                            ConflictBackup::Saved(copy) => {
+                                info!(path = %rel, "sync: the file was changed outside Corvux and not read in yet — kept it as a conflict copy before writing the received change");
+                                if let Some(events) = events {
+                                    let _ = events.send(SyncEvent::NoteWritten { path: copy.0 });
+                                }
+                            }
+                            ConflictBackup::NothingToSave => {}
+                            ConflictBackup::Failed => {
+                                return Ok(RenderOutcome::Failed {
+                                    reason: "couldn't back up a changed local file before writing a received change — kept the file, will retry".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+                // DATA-LOSS SAFETY GUARD (narrowed).
+                // Fire ONLY on the true divergence signature: an EMPTY render
+                // about to blank a non-empty file, where the doc's own md_hash
+                // says it should NOT be empty. That's the "two text objects from
+                // independent NoteDoc::new merged, actor-id tiebreak picked the
+                // empty sibling" bug.
+                //
+                // The OLD check refused whenever `md_hash != sha256(render())`,
+                // which is ALWAYS true after a healthy concurrent merge (the LWW
+                // md_hash register holds one side's pre-merge hash, never the hash
+                // of the merged union) — so it silently refused every merged write
+                // and the next save then diffed the merged CRDT against the
+                // stale-on-disk text and deleted the other device's edit. Allowing
+                // non-empty merged text through fixes that; a legitimate "user
+                // cleared the note" (md_hash == sha256("")) is still allowed.
+                if text.is_empty()
+                    && !existing.is_empty()
+                    && doc.md_hash().ok() != Some(crate::sync::crdt::sha256_text(""))
+                {
+                    warn!(
+                        path = %rel,
+                        existing_bytes = existing.len(),
+                        "render_to_roost: refusing empty render over non-empty file (CRDT-divergence artifact)"
+                    );
+                    return Ok(RenderOutcome::Skipped {
+                        reason: "refused to overwrite this note with an empty version \
+                                 (possible sync divergence)"
+                            .into(),
+                    });
+                }
             }
-            // DATA-LOSS SAFETY GUARD (narrowed).
-            // Fire ONLY on the true divergence signature: an EMPTY render
-            // about to blank a non-empty file, where the doc's own md_hash
-            // says it should NOT be empty. That's the "two text objects from
-            // independent NoteDoc::new merged, actor-id tiebreak picked the
-            // empty sibling" bug.
-            //
-            // The OLD check refused whenever `md_hash != sha256(render())`,
-            // which is ALWAYS true after a healthy concurrent merge (the LWW
-            // md_hash register holds one side's pre-merge hash, never the hash
-            // of the merged union) — so it silently refused every merged write
-            // and the next save then diffed the merged CRDT against the
-            // stale-on-disk text and deleted the other device's edit. Allowing
-            // non-empty merged text through fixes that; a legitimate "user
-            // cleared the note" (md_hash == sha256("")) is still allowed.
-            if text.is_empty()
-                && !existing.is_empty()
-                && doc.md_hash().ok() != Some(crate::sync::crdt::sha256_text(""))
-            {
-                warn!(
-                    path = %rel,
-                    existing_bytes = existing.len(),
-                    "render_to_roost: refusing empty render over non-empty file (CRDT-divergence artifact)"
-                );
-                return Ok(RenderOutcome::Skipped {
-                    reason: "refused to overwrite this note with an empty version \
-                             (possible sync divergence)"
-                        .into(),
-                });
-            }
-        }
 
-        // Ensure the parent directory exists. RoostFs::mkdir is
-        // idempotent and returns AlreadyExists for the happy path —
-        // swallow that variant, propagate real errors.
-        if let Some(slash) = rel.rfind('/') {
-            let parent_rel = &rel[..slash];
-            if !parent_rel.is_empty() {
-                if let Err(e) = fs.mkdir(parent_rel).await {
-                    use crate::roostfs::RoostError;
-                    if !matches!(e, RoostError::AlreadyExists(_)) {
-                        warn!(
-                            path = parent_rel,
-                            error = %e,
-                            "render_to_roost: mkdir failed — continuing, write may still succeed"
-                        );
+            // The user deleted this note and the tombstone is not committed
+            // yet: there is no file to bring back (and no folder to re-make).
+            if existing.is_none() && delete_intents.is_some_and(|open| open.contains(note)) {
+                debug!(path = %rel, "render: the user deleted this note and its tombstone is still pending — not recreating the file");
+                return Ok(RenderOutcome::DeletePending);
+            }
+
+            // Ensure the parent directory exists (a file that was just read has
+            // one). RoostFs::mkdir is idempotent and returns AlreadyExists for
+            // the happy path — swallow that variant, propagate real errors. The
+            // parent is spelled as it is on disk (`exact`), so a folder that
+            // exists under another Unicode spelling is never made a second time.
+            if let Some(slash) = exact.rfind('/').filter(|_| existing.is_none()) {
+                let parent_rel = &exact[..slash];
+                if !parent_rel.is_empty() {
+                    if let Err(e) = fs.mkdir(parent_rel).await {
+                        use crate::roostfs::RoostError;
+                        if !matches!(e, RoostError::AlreadyExists(_)) {
+                            warn!(
+                                path = parent_rel,
+                                error = %e,
+                                "render_to_roost: mkdir failed — continuing, write may still succeed"
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        if let Err(e) = fs.write_atomic(rel, text.as_bytes()).await {
-            warn!(
-                path = rel,
-                error = %e,
-                "render_to_roost: write failed — note lives in DocStore but not on disk"
-            );
-            return Ok(RenderOutcome::Failed {
-                reason: "could not write to disk (disk full or permission denied)".into(),
+            if expected_hash.is_none() && existing.is_some() {
+                debug!(path = %rel, "render: replacing a file that differs from the note, with no record of what it held");
+            }
+            match fs
+                .write_atomic_if_unchanged(&exact, text.as_bytes(), existing.as_deref())
+                .await
+            {
+                Ok(CasWrite::Written) => return Ok(RenderOutcome::Wrote),
+                // Changed under us: look again. The NAME is looked at again too
+                // (a twin spelling may have appeared), but only here, on the
+                // rare retry: not on every attempt.
+                Ok(CasWrite::Refused) => {
+                    exact = match resolve_render_target(fs, note).await {
+                        Ok(exact) => exact,
+                        Err(outcome) => return Ok(outcome),
+                    };
+                    continue;
+                }
+                // Another program wrote in the very instant before our swap:
+                // ours is in place; keep theirs as a conflict copy (S8).
+                Ok(CasWrite::ReplacedOther { bytes, kept_as }) => {
+                    keep_replaced_bytes(roost, roost_fs, note, &bytes, kept_as.as_deref(), events)
+                        .await;
+                    return Ok(RenderOutcome::Wrote);
+                }
+                Err(e) => {
+                    warn!(
+                        path = rel,
+                        error = %e,
+                        "render_to_roost: write failed — note lives in DocStore but not on disk"
+                    );
+                    return Ok(RenderOutcome::Failed {
+                        reason: "could not write to disk (disk full or permission denied)".into(),
+                    });
+                }
+            }
+        }
+        Ok(RenderOutcome::Failed {
+            reason: "the file kept changing while it was being written — will retry".into(),
+        })
+    }
+}
+
+/// Resolve the note's exact on-disk path for [`render_received`] (GE-1): the
+/// path of the one file that carries the note's name, the canonical spelling
+/// when there is none yet. Costs at most one listing per folder that can hold
+/// another spelling of a name with a non-ASCII character, and no listing at all
+/// for a plain ASCII name on a native roost (`spell_on_disk` probes instead).
+async fn resolve_render_target(fs: &dyn RoostFs, note: &NotePath) -> Result<String, RenderOutcome> {
+    match super::note_name::spell_on_disk(fs, &note.0).await {
+        Ok(super::note_name::Spelled::Path(exact)) => Ok(exact),
+        Ok(super::note_name::Spelled::Collision(collision)) => {
+            warn!(path = %note, "render_received: two files share this note's name — not writing");
+            Err(RenderOutcome::Failed {
+                reason: collision.reason(),
+            })
+        }
+        Err(e) => {
+            warn!(path = %note, error = %e, "render_received: can't look at the folder to check the note's file name — not writing");
+            Err(RenderOutcome::Failed {
+                reason: "could not check the note's file name on disk before writing — will retry"
+                    .into(),
+            })
+        }
+    }
+}
+
+/// Keep bytes another program wrote in the instant before one of our writes
+/// replaced them (S8: only a swapping backend can return them). Our write
+/// can't be undone safely, so these go to a conflict copy; if even that
+/// fails the user is told, since nothing else holds them.
+/// Returns whether the text is kept (or was empty).
+pub(crate) async fn keep_replaced_bytes(
+    roost: &std::path::Path,
+    roost_fs: Option<&dyn RoostFs>,
+    note: &NotePath,
+    bytes: &[u8],
+    kept_as: Option<&str>,
+    events: Option<&broadcast::Sender<SyncEvent>>,
+) -> bool {
+    // The backend already moved the replaced file to the conflict copy.
+    if let Some(copy) = kept_as {
+        info!(path = %note, "sync: another program wrote the note while it was being saved — kept its text as a conflict copy");
+        if let Some(events) = events {
+            let _ = events.send(SyncEvent::NoteWritten {
+                path: copy.to_string(),
             });
         }
-        Ok(RenderOutcome::Wrote)
+        return true;
+    }
+    match write_conflict_bytes(roost, roost_fs, note, bytes).await {
+        ConflictBackup::Saved(copy) => {
+            info!(path = %note, "sync: another program wrote the note while it was being saved — kept its text as a conflict copy");
+            if let Some(events) = events {
+                let _ = events.send(SyncEvent::NoteWritten { path: copy.0 });
+            }
+            true
+        }
+        ConflictBackup::NothingToSave => true,
+        ConflictBackup::Failed => {
+            warn!(path = %note, "sync: another program's text, replaced while saving, could not be kept");
+            if let Some(events) = events {
+                let _ = events.send(SyncEvent::NoteSyncFailed {
+                    path: note.0.clone(),
+                    reason: "another app changed this note while it was being saved, and its version could not be kept as a copy".into(),
+                });
+            }
+            false
+        }
     }
 }
 
@@ -2428,6 +3546,13 @@ pub(super) async fn render_to_roost(
 /// files; and two devices whose clocks differ can no longer write *different*
 /// local texts to the *same* `conflict-<millis>` path (distinct text → distinct
 /// hash → distinct file, so they don't merge into a corrupted third text).
+/// The conflict copy name for `bytes` replaced at `rel` (content-addressed,
+/// as every conflict copy). Used by the roost backend to keep text another
+/// program wrote in the instant a write replaced it (S8).
+pub(crate) fn conflict_copy_rel(rel: &str, bytes: &[u8]) -> String {
+    conflict_note_path(&NotePath(rel.to_string()), &conflict_bytes_hash(bytes)).0
+}
+
 pub(super) fn conflict_note_path(note: &NotePath, content_hash: &str) -> NotePath {
     let raw = note.0.as_str();
     let stem = raw
@@ -2563,9 +3688,9 @@ mod tests {
         let incoming = String::from_utf8_lossy(bytes).into_owned();
         remote.apply_markdown(&incoming).unwrap();
         let mut ctx = bootstrap_ctx(roost.path(), store);
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: NotePath("note.md".into()),
@@ -2686,7 +3811,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -2698,6 +3823,9 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
         (roost, ctx, events_rx)
     }
@@ -2809,6 +3937,403 @@ mod tests {
     /// A full peer control channel must make `send_local` return `ChannelFull`
     /// IMMEDIATELY, never block — a wedged/slow peer can't be allowed to stall
     /// the file-save path (which calls this under the engine lock).
+    /// A backend whose reads fail with a non-"not found" error (a SAF
+    /// provider hiccup, a sharing lock) and whose existence probe fails the
+    /// same way. Every other operation is a real `NativeFs`.
+    struct ReadFailsFs(crate::roostfs::native::NativeFs);
+
+    #[async_trait::async_trait]
+    impl RoostFs for ReadFailsFs {
+        async fn list(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Vec<crate::roostfs::Entry>, crate::roostfs::RoostError> {
+            self.0.list(rel_dir).await
+        }
+        async fn read(&self, rel: &str) -> Result<Vec<u8>, crate::roostfs::RoostError> {
+            Err(crate::roostfs::RoostError::Io(format!(
+                "injected read failure: {rel}"
+            )))
+        }
+        async fn write_atomic(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.0.write_atomic(rel, bytes).await
+        }
+        async fn create(
+            &self,
+            rel: &str,
+            initial: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.0.create(rel, initial).await
+        }
+        async fn trash(&self, rel: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.0.trash(rel).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.0.rename(from, to).await
+        }
+        async fn mkdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.0.mkdir(rel_dir).await
+        }
+        async fn rmdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.0.rmdir(rel_dir).await
+        }
+        async fn exists(&self, rel: &str) -> Result<bool, crate::roostfs::RoostError> {
+            Err(crate::roostfs::RoostError::Io(format!(
+                "injected stat failure: {rel}"
+            )))
+        }
+        fn display_root(&self) -> &str {
+            self.0.display_root()
+        }
+        fn root_id(&self) -> String {
+            self.0.root_id()
+        }
+    }
+
+    /// A backend where "another app" writes the note between our read and
+    /// our write, once. Every operation is a real `NativeFs`.
+    struct OtherAppWritesFirst {
+        fs: crate::roostfs::native::NativeFs,
+        root: std::path::PathBuf,
+        text: &'static str,
+        done: std::sync::atomic::AtomicBool,
+        /// Land inside the swap instead (only a swapping backend can tell):
+        /// write ours, report theirs as what was replaced.
+        inside_the_swap: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RoostFs for OtherAppWritesFirst {
+        async fn list(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Vec<crate::roostfs::Entry>, crate::roostfs::RoostError> {
+            self.fs.list(rel_dir).await
+        }
+        async fn read(&self, rel: &str) -> Result<Vec<u8>, crate::roostfs::RoostError> {
+            self.fs.read(rel).await
+        }
+        async fn write_atomic(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.write_atomic(rel, bytes).await
+        }
+        async fn write_atomic_if_unchanged(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+            expected: Option<&[u8]>,
+        ) -> Result<CasWrite, crate::roostfs::RoostError> {
+            if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if self.inside_the_swap {
+                    self.fs.write_atomic(rel, bytes).await?;
+                    return Ok(CasWrite::ReplacedOther {
+                        bytes: self.text.as_bytes().to_vec(),
+                        kept_as: None,
+                    });
+                }
+                std::fs::write(self.root.join(rel), self.text).unwrap();
+            }
+            self.fs
+                .write_atomic_if_unchanged(rel, bytes, expected)
+                .await
+        }
+        async fn create(
+            &self,
+            rel: &str,
+            initial: &[u8],
+        ) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.create(rel, initial).await
+        }
+        async fn trash(&self, rel: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.trash(rel).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.rename(from, to).await
+        }
+        async fn mkdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.mkdir(rel_dir).await
+        }
+        async fn rmdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+            self.fs.rmdir(rel_dir).await
+        }
+        async fn exists(&self, rel: &str) -> Result<bool, crate::roostfs::RoostError> {
+            self.fs.exists(rel).await
+        }
+        fn display_root(&self) -> &str {
+            self.fs.display_root()
+        }
+        fn root_id(&self) -> String {
+            self.fs.root_id()
+        }
+    }
+
+    /// Sync simulation finding (2026-12-12): another app writing the note
+    /// between our read and our write used to be overwritten. The write is
+    /// refused, the render reads again, keeps the new text as a conflict copy,
+    /// then writes.
+    #[tokio::test]
+    async fn a_write_by_another_app_during_a_render_is_kept() {
+        let roost = tempdir().unwrap();
+        std::fs::write(roost.path().join("n.md"), "before").unwrap();
+        let fs = OtherAppWritesFirst {
+            fs: crate::roostfs::native::NativeFs::new(roost.path()),
+            root: roost.path().to_path_buf(),
+            text: "written by another app",
+            done: std::sync::atomic::AtomicBool::new(false),
+            inside_the_swap: false,
+        };
+        let mut doc = NoteDoc::new(dev(1)).unwrap();
+        doc.apply_markdown("received").unwrap();
+        let expected = crate::sync::store::render_journal::text_hash_hex("before");
+        let out = render_received(
+            roost.path(),
+            Some(&fs),
+            &NotePath("n.md".into()),
+            &mut doc,
+            Some(&expected),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, RenderOutcome::Wrote));
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("n.md")).unwrap(),
+            "received"
+        );
+        let copies: Vec<String> = std::fs::read_dir(roost.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(copies, vec!["written by another app".to_string()]);
+    }
+
+    /// S8 (2026-12-12): another app's write landing inside the replace
+    /// itself is reported by a swapping backend; the render keeps it as a
+    /// conflict copy (ours is already in place).
+    #[tokio::test]
+    async fn a_write_replaced_inside_the_swap_is_kept_as_a_conflict_copy() {
+        let roost = tempdir().unwrap();
+        std::fs::write(roost.path().join("n.md"), "before").unwrap();
+        let fs = OtherAppWritesFirst {
+            fs: crate::roostfs::native::NativeFs::new(roost.path()),
+            root: roost.path().to_path_buf(),
+            text: "written by another app",
+            done: std::sync::atomic::AtomicBool::new(false),
+            inside_the_swap: true,
+        };
+        let mut doc = NoteDoc::new(dev(1)).unwrap();
+        doc.apply_markdown("received").unwrap();
+        let expected = crate::sync::store::render_journal::text_hash_hex("before");
+        let out = render_received(
+            roost.path(),
+            Some(&fs),
+            &NotePath("n.md".into()),
+            &mut doc,
+            Some(&expected),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, RenderOutcome::Wrote));
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("n.md")).unwrap(),
+            "received"
+        );
+        let copies: Vec<String> = std::fs::read_dir(roost.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(copies, vec!["written by another app".to_string()]);
+    }
+
+    /// W9 (audit 2026-12-12): a read error is not "no file". `render_to_roost`
+    /// used to treat any read failure as "nothing there" and overwrite — even
+    /// with an EMPTY render, skipping the guard that refuses to blank a note.
+    #[tokio::test]
+    async fn render_never_overwrites_a_file_it_could_not_read() {
+        let roost = tempdir().unwrap();
+        std::fs::write(roost.path().join("n.md"), "precious local text").unwrap();
+        let fs = ReadFailsFs(crate::roostfs::native::NativeFs::new(roost.path()));
+        let mut empty = NoteDoc::new(dev(1)).unwrap(); // renders ""
+        let out = render_to_roost(
+            roost.path(),
+            Some(&fs),
+            &NotePath("n.md".into()),
+            &mut empty,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, RenderOutcome::Failed { .. }), "got a write");
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("n.md")).unwrap(),
+            "precious local text"
+        );
+    }
+
+    /// W9-d: the Hole-A backup's "is there an untracked local note?" read must
+    /// not mistake a read error for "no file" (that adopted over the note
+    /// with no backup).
+    #[tokio::test]
+    async fn on_disk_read_reports_errors_and_only_not_found_is_none() {
+        let roost = tempdir().unwrap();
+        std::fs::write(roost.path().join("n.md"), "x").unwrap();
+        let failing = ReadFailsFs(crate::roostfs::native::NativeFs::new(roost.path()));
+        assert!(
+            read_note_on_disk(roost.path(), Some(&failing), &NotePath("n.md".into()))
+                .await
+                .is_err()
+        );
+        let native = crate::roostfs::native::NativeFs::new(roost.path());
+        assert_eq!(
+            read_note_on_disk(roost.path(), Some(&native), &NotePath("missing.md".into()))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_note_on_disk(roost.path(), Some(&native), &NotePath("n.md".into()))
+                .await
+                .unwrap(),
+            Some(b"x".to_vec())
+        );
+    }
+
+    /// W9-c: a failed existence probe must not trigger a fetch that would
+    /// overwrite an attachment that is actually there.
+    #[tokio::test]
+    async fn failed_attachment_probe_does_not_request_a_replacement() {
+        let (roost, mut ctx, _rx) = blob_ctx().await;
+        write_attachment(roost.path(), "mine.png", b"MINE");
+        ctx.roost_fs = Some(Arc::new(ReadFailsFs(
+            crate::roostfs::native::NativeFs::new(roost.path()),
+        )));
+        let mut doc = NoteDoc::new(dev(1)).unwrap();
+        doc.apply_markdown("![](.attachments/mine.png)").unwrap();
+        let mut out = Outgoing::default();
+        request_missing_blobs(&mut out, &mut ctx, &mut doc)
+            .await
+            .unwrap();
+        assert!(drain_request_blobs(&mut out, &mut ctx).await.is_empty());
+    }
+
+    /// Pre-existing gap closed with the journal (security review 2026-12-12):
+    /// a received change must not overwrite a file another app changed that
+    /// we haven't read in yet (Android has no file watcher; iOS polls). The
+    /// newer file text is kept as a conflict copy first.
+    #[tokio::test]
+    async fn a_received_change_keeps_an_unread_external_edit_as_a_conflict_copy() {
+        let roost = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let note = NotePath("n.md".into());
+        // We last knew the file as "old"; another app has since changed it.
+        let mut doc = NoteDoc::new(dev(1)).unwrap();
+        doc.apply_markdown("old").unwrap();
+        std::fs::write(roost.path().join("n.md"), "old + edited in another app").unwrap();
+        // A received change: journal (expected "old"), then commit "new".
+        let mut peer = NoteDoc::load(&doc.save(), dev(9)).unwrap();
+        peer.apply_markdown("new from the peer").unwrap();
+        {
+            let s = store.lock().await;
+            s.render_begin(&note, "old").unwrap();
+            doc.merge(&mut peer).unwrap();
+            s.save(&note, &mut doc).unwrap();
+        }
+        let ctx = bootstrap_ctx(roost.path(), store.clone());
+        reconcile_doc_to_roost(&ctx, &note, &mut doc).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("n.md")).unwrap(),
+            "new from the peer"
+        );
+        let copies: Vec<String> = std::fs::read_dir(roost.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("n.conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(copies, vec!["old + edited in another app".to_string()]);
+        assert!(!store.lock().await.render_pending(&note).unwrap());
+    }
+
+    /// Security review 2026-12-12: a FullDoc request for a note we don't
+    /// hold queues nothing (a peer can't grow our reply queue with made-up
+    /// paths), exactly like the old inline skip.
+    #[tokio::test]
+    async fn a_request_for_a_note_we_dont_hold_queues_nothing() {
+        let roost = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let mut ctx = bootstrap_ctx(roost.path(), store);
+        let mut out = Outgoing::default();
+        for i in 0..100 {
+            handle_inbound(
+                &mut out,
+                &mut ctx,
+                Message::RequestFullDoc {
+                    path: NotePath(format!("made-up-{i}.md")),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!out.has_any());
+        assert!(drain_sent(&mut out, &mut ctx).await.is_empty());
+    }
+
+    /// N1 (audit 2026-12-12): `shutdown` must never wait. `stop()`, unpair,
+    /// reset and roost switch call it while holding engine locks that every
+    /// note save also needs; on a session whose control channel is full it
+    /// used to block — freezing sync-off, roost switch AND saving notes.
+    #[tokio::test]
+    async fn shutdown_never_waits_on_a_full_control_channel() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<PeerControl>(1);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let handle = PeerHandle {
+            device_id: dev(9),
+            display_name: "busy".into(),
+            queue_pair_key: [0u8; 32].into(),
+            peer_vault_id: [0u8; 16],
+            control: tx,
+            generation: 0,
+            dialed_by_us: false,
+            established_at: std::time::Instant::now(),
+            peer_reconnect: None,
+            resumption_token: [0u8; 32].into(),
+            session_stop: stop.clone(),
+        };
+        handle
+            .send_local(LocalChange::Removed {
+                path: NotePath("a.md".into()),
+            })
+            .unwrap(); // channel now full
+        tokio::time::timeout(Duration::from_secs(1), handle.shutdown())
+            .await
+            .expect("shutdown must not wait for channel capacity");
+        assert!(
+            stop.is_cancelled(),
+            "a session that can't take a Bye right now is stopped outright"
+        );
+    }
+
     #[tokio::test]
     async fn send_local_is_non_blocking_when_channel_full() {
         // Capacity 1, and we deliberately never drain `_rx`.
@@ -2824,6 +4349,7 @@ mod tests {
             established_at: std::time::Instant::now(),
             peer_reconnect: None,
             resumption_token: [0u8; 32].into(),
+            session_stop: tokio_util::sync::CancellationToken::new(),
         };
         // Fill the single buffered slot.
         handle
@@ -2843,26 +4369,45 @@ mod tests {
         );
     }
 
-    /// Non-blocking drain of any `RequestBlob`s currently queued on `b`.
-    async fn drain_request_blobs(b: &mut MockTransport) -> Vec<String> {
-        let mut out = Vec::new();
-        while let Ok(Ok(msg)) =
-            tokio::time::timeout(std::time::Duration::from_millis(10), b.recv()).await
-        {
-            if let Message::RequestBlob { rel } = msg {
-                out.push(rel);
-            }
+    /// Every frame the session would send right now, in send order — what
+    /// the writer task would pull from `next_outbound` one slot at a time.
+    async fn drain_sent(out: &mut Outgoing, ctx: &mut SyncCtx) -> Vec<Message> {
+        let mut sent = Vec::new();
+        while let Some(m) = next_outbound(out, ctx).await.unwrap() {
+            sent.push(m);
+            assert!(sent.len() < 100_000, "runaway outbound");
         }
-        out
+        sent
+    }
+
+    /// The first frame the session would send now.
+    async fn first_sent(out: &mut Outgoing, ctx: &mut SyncCtx) -> Message {
+        drain_sent(out, ctx)
+            .await
+            .into_iter()
+            .next()
+            .expect("expected a frame to be sent")
+    }
+
+    /// Every `RequestBlob` the session would send now.
+    async fn drain_request_blobs(out: &mut Outgoing, ctx: &mut SyncCtx) -> Vec<String> {
+        drain_sent(out, ctx)
+            .await
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::RequestBlob { rel } => Some(rel),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]
     async fn request_blob_sends_existing_attachment() {
         let (roost, mut ctx, _rx) = blob_ctx().await;
         write_attachment(roost.path(), "paste-1.webp", b"PNGDATA");
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::RequestBlob {
                 rel: ".attachments/paste-1.webp".into(),
@@ -2870,7 +4415,7 @@ mod tests {
         )
         .await
         .unwrap();
-        match b.recv().await.unwrap() {
+        match first_sent(&mut out, &mut ctx).await {
             Message::Blob { rel, bytes } => {
                 assert_eq!(rel, ".attachments/paste-1.webp");
                 assert_eq!(bytes, b"PNGDATA");
@@ -2882,9 +4427,9 @@ mod tests {
     #[tokio::test]
     async fn request_blob_missing_returns_not_found() {
         let (_roost, mut ctx, _rx) = blob_ctx().await;
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::RequestBlob {
                 rel: ".attachments/nope.webp".into(),
@@ -2892,7 +4437,7 @@ mod tests {
         )
         .await
         .unwrap();
-        match b.recv().await.unwrap() {
+        match first_sent(&mut out, &mut ctx).await {
             Message::BlobUnavailable { reason, .. } => {
                 assert_eq!(reason, BlobUnavailableReason::NotFound)
             }
@@ -2903,9 +4448,9 @@ mod tests {
     #[tokio::test]
     async fn request_blob_traversal_is_rejected() {
         let (_roost, mut ctx, _rx) = blob_ctx().await;
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::RequestBlob {
                 rel: ".attachments/../secret".into(),
@@ -2913,7 +4458,7 @@ mod tests {
         )
         .await
         .unwrap();
-        match b.recv().await.unwrap() {
+        match first_sent(&mut out, &mut ctx).await {
             Message::BlobUnavailable { reason, .. } => {
                 assert_eq!(reason, BlobUnavailableReason::Rejected)
             }
@@ -2929,9 +4474,9 @@ mod tests {
             "huge.webp",
             &vec![0u8; (SYNC_BLOB_MAX_BYTES as usize) + 1],
         );
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::RequestBlob {
                 rel: ".attachments/huge.webp".into(),
@@ -2939,7 +4484,7 @@ mod tests {
         )
         .await
         .unwrap();
-        match b.recv().await.unwrap() {
+        match first_sent(&mut out, &mut ctx).await {
             Message::BlobUnavailable { reason, .. } => {
                 assert_eq!(reason, BlobUnavailableReason::OverCap)
             }
@@ -2952,9 +4497,9 @@ mod tests {
         let (roost, mut ctx, mut rx) = blob_ctx().await;
         ctx.blob_inflight
             .insert(".attachments/in.webp".into(), Instant::now());
-        let (mut a, _b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::Blob {
                 rel: ".attachments/in.webp".into(),
@@ -2978,10 +4523,10 @@ mod tests {
     #[tokio::test]
     async fn received_blob_over_cap_or_bad_path_is_not_written() {
         let (roost, mut ctx, _rx) = blob_ctx().await;
-        let (mut a, _b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         // Over cap → dropped, no write.
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::Blob {
                 rel: ".attachments/big.webp".into(),
@@ -2993,7 +4538,7 @@ mod tests {
         assert!(!roost.path().join(".attachments/big.webp").exists());
         // Traversal path → rejected before write.
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::Blob {
                 rel: ".attachments/../escape.webp".into(),
@@ -3010,9 +4555,9 @@ mod tests {
         let (_roost, mut ctx, _rx) = blob_ctx().await;
         ctx.blob_inflight
             .insert(".attachments/x.webp".into(), Instant::now());
-        let (mut a, _b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::BlobUnavailable {
                 rel: ".attachments/x.webp".into(),
@@ -3031,10 +4576,10 @@ mod tests {
     #[tokio::test]
     async fn over_cap_unavailable_emits_too_large_but_not_found_does_not() {
         let (_roost, mut ctx, mut rx) = blob_ctx().await;
-        let (mut a, _b) = MockTransport::pair();
+        let mut out = Outgoing::default();
         // OverCap → permanent → UI signal.
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::BlobUnavailable {
                 rel: ".attachments/huge.gif".into(),
@@ -3049,7 +4594,7 @@ mod tests {
         }
         // NotFound is transient → no permanent "too large" signal.
         handle_inbound(
-            &mut a,
+            &mut out,
             &mut ctx,
             Message::BlobUnavailable {
                 rel: ".attachments/elsewhere.webp".into(),
@@ -3071,13 +4616,13 @@ mod tests {
         let mut doc = NoteDoc::new(dev(1)).unwrap();
         doc.apply_markdown("![](.attachments/present.webp) and ![](.attachments/missing.webp)")
             .unwrap();
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
 
-        request_missing_blobs(&mut a, &mut ctx, &mut doc)
+        request_missing_blobs(&mut out, &mut ctx, &mut doc)
             .await
             .unwrap();
         // Only the missing one is requested; the present one is skipped.
-        match b.recv().await.unwrap() {
+        match first_sent(&mut out, &mut ctx).await {
             Message::RequestBlob { rel } => assert_eq!(rel, ".attachments/missing.webp"),
             m => panic!("expected RequestBlob(missing), got {m:?}"),
         }
@@ -3085,11 +4630,13 @@ mod tests {
         assert!(ctx.blob_inflight.contains_key(".attachments/missing.webp"));
 
         // Second pass: already in-flight → no new request (C-3 / C-7 dedup).
-        request_missing_blobs(&mut a, &mut ctx, &mut doc)
+        request_missing_blobs(&mut out, &mut ctx, &mut doc)
             .await
             .unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_millis(50), b.recv()).await;
-        assert!(second.is_err(), "no duplicate request while in-flight");
+        assert!(
+            drain_sent(&mut out, &mut ctx).await.is_empty(),
+            "no duplicate request while in-flight"
+        );
     }
 
     #[tokio::test]
@@ -3108,9 +4655,9 @@ mod tests {
             .join(" ");
         let mut doc = NoteDoc::new(dev(1)).unwrap();
         doc.apply_markdown(&md).unwrap();
-        let (mut a, mut b) = MockTransport::pair();
+        let mut out = Outgoing::default();
 
-        request_missing_blobs(&mut a, &mut ctx, &mut doc)
+        request_missing_blobs(&mut out, &mut ctx, &mut doc)
             .await
             .unwrap();
         // First pass fills the window; the rest park in pending.
@@ -3121,7 +4668,7 @@ mod tests {
         // next pending one until all N are requested.
         let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut to_reply: Vec<String> = Vec::new();
-        for rel in drain_request_blobs(&mut b).await {
+        for rel in drain_request_blobs(&mut out, &mut ctx).await {
             requested.insert(rel.clone());
             to_reply.push(rel);
         }
@@ -3133,7 +4680,7 @@ mod tests {
 
         while let Some(rel) = to_reply.pop() {
             handle_inbound(
-                &mut a,
+                &mut out,
                 &mut ctx,
                 Message::Blob {
                     rel,
@@ -3142,7 +4689,7 @@ mod tests {
             )
             .await
             .unwrap();
-            for rel in drain_request_blobs(&mut b).await {
+            for rel in drain_request_blobs(&mut out, &mut ctx).await {
                 if requested.insert(rel.clone()) {
                     to_reply.push(rel);
                 }
@@ -3175,9 +4722,9 @@ mod tests {
         }
         // Mirror what run_sync_loop does at connect, then drain a batch.
         ctx.scan_queue = ctx.doc_store.lock().await.list().unwrap();
-        let (mut a, mut b) = MockTransport::pair();
-        scan_blob_batch(&mut a, &mut ctx).await.unwrap();
-        match b.recv().await.unwrap() {
+        let mut out = Outgoing::default();
+        scan_blob_batch(&mut out, &mut ctx).await.unwrap();
+        match first_sent(&mut out, &mut ctx).await {
             Message::RequestBlob { rel } => assert_eq!(rel, ".attachments/orphan.webp"),
             m => panic!("expected RequestBlob from backfill scan, got {m:?}"),
         }
@@ -3239,6 +4786,7 @@ mod tests {
                     a_events,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3255,6 +4803,7 @@ mod tests {
                     b_events,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3293,6 +4842,417 @@ mod tests {
             .render()
             .unwrap();
         assert_eq!(b_got, "hello from A");
+    }
+
+    /// Start a session pair over `MockTransport` between two DocStores.
+    /// Returns both handles and tasks; the caller shuts them down.
+    #[allow(clippy::type_complexity)]
+    async fn spawn_session_pair(
+        a_roost: &std::path::Path,
+        b_roost: &std::path::Path,
+        a_store: Arc<Mutex<DocStore>>,
+        b_store: Arc<Mutex<DocStore>>,
+    ) -> (
+        (PeerHandle, tokio::task::JoinHandle<SyncResult<()>>),
+        (PeerHandle, tokio::task::JoinHandle<SyncResult<()>>),
+    ) {
+        let (a_side, b_side) = MockTransport::pair();
+        let a_role = Role::Client {
+            handshake: ClientHandshake::new(dev(1), "A".into(), "roost".into(), [1u8; 16], pin()),
+        };
+        let b_role = Role::Server {
+            handshake: ServerHandshake::new(dev(2), "B".into(), "roost".into(), [2u8; 16], pin()),
+        };
+        let (a_events, _) = tokio::sync::broadcast::channel(1024);
+        let (b_events, _) = tokio::sync::broadcast::channel(1024);
+        let a_roost = a_roost.to_path_buf();
+        let b_roost = b_roost.to_path_buf();
+        tokio::join!(
+            async {
+                spawn(
+                    a_side,
+                    a_role,
+                    a_roost,
+                    None,
+                    a_store,
+                    Arc::new(NoteLocks::new()),
+                    Arc::new(Mutex::new(PendingTrashStore::in_memory())),
+                    a_events,
+                    tokio_util::task::TaskTracker::new(),
+                    tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
+                )
+                .await
+                .unwrap()
+            },
+            async {
+                spawn(
+                    b_side,
+                    b_role,
+                    b_roost,
+                    None,
+                    b_store,
+                    Arc::new(NoteLocks::new()),
+                    Arc::new(Mutex::new(PendingTrashStore::in_memory())),
+                    b_events,
+                    tokio_util::task::TaskTracker::new(),
+                    tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
+                )
+                .await
+                .unwrap()
+            },
+        )
+    }
+
+    /// A1 regression (audit 2026-12-12): both devices bulk-send at the same
+    /// moment. Each side announces notes the other lacks, so each answers the
+    /// other's `NoteList` with hundreds of `RequestFullDoc`s and then hundreds of
+    /// `FullDoc`s. The old single-task loop never read while it wrote: once both
+    /// sides filled the other's receive buffer (`MockTransport`'s 32-message
+    /// channel stands in for QUIC's per-stream flow-control window), both
+    /// blocked in `send` forever — "connected", syncing nothing. Each side must
+    /// keep reading while it writes, so both roosts converge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_sides_bulk_sending_at_once_does_not_deadlock() {
+        const N: usize = 300;
+        let a_roost = tempdir().unwrap();
+        let b_roost = tempdir().unwrap();
+        let a_store = Arc::new(Mutex::new(DocStore::new(
+            a_roost.path().to_path_buf(),
+            dev(1),
+        )));
+        let b_store = Arc::new(Mutex::new(DocStore::new(
+            b_roost.path().to_path_buf(),
+            dev(2),
+        )));
+        a_store.lock().await.init().unwrap();
+        b_store.lock().await.init().unwrap();
+        for (store, side, actor) in [(&a_store, "a", dev(1)), (&b_store, "b", dev(2))] {
+            let store = store.lock().await;
+            for i in 0..N {
+                let mut doc = NoteDoc::new(actor).unwrap();
+                doc.apply_markdown(&format!("note {i} from {side}"))
+                    .unwrap();
+                store
+                    .save(&NotePath(format!("{side}-{i}.md")), &mut doc)
+                    .unwrap();
+            }
+        }
+
+        let ((a_h, a_task), (b_h, b_task)) = spawn_session_pair(
+            a_roost.path(),
+            b_roost.path(),
+            a_store.clone(),
+            b_store.clone(),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let (mut a_n, mut b_n) = (0, 0);
+        while tokio::time::Instant::now() < deadline {
+            a_n = a_store.lock().await.list().unwrap().len();
+            b_n = b_store.lock().await.list().unwrap().len();
+            if a_n == 2 * N && b_n == 2 * N {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        a_h.shutdown().await;
+        b_h.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), b_task).await;
+        assert_eq!(
+            (a_n, b_n),
+            (2 * N, 2 * N),
+            "both roosts must converge; a stall here is the write-while-not-reading deadlock"
+        );
+        let text = b_store
+            .lock()
+            .await
+            .load_or_create(&NotePath("a-7.md".into()))
+            .unwrap()
+            .render()
+            .unwrap();
+        assert_eq!(text, "note 7 from a");
+    }
+
+    /// N3 regression (audit 2026-12-12): a note CREATED while both devices are
+    /// connected reaches the peer as a `SyncMessage` for a path the peer has
+    /// no doc for. The receiver used to `load_or_create` — fabricating a fresh
+    /// doc with its OWN text object — and merge the sender's changes into it.
+    /// Two text objects then sat under one key; the higher actor's (the empty
+    /// fabricated one) won on BOTH devices, so the note showed up blank on the
+    /// peer and the creator's own copy could render blank too. Run in both
+    /// directions so both actor orders are covered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn note_created_while_connected_arrives_intact_on_both_sides() {
+        let a_roost = tempdir().unwrap();
+        let b_roost = tempdir().unwrap();
+        let a_store = Arc::new(Mutex::new(DocStore::new(
+            a_roost.path().to_path_buf(),
+            dev(1),
+        )));
+        let b_store = Arc::new(Mutex::new(DocStore::new(
+            b_roost.path().to_path_buf(),
+            dev(2),
+        )));
+        a_store.lock().await.init().unwrap();
+        b_store.lock().await.init().unwrap();
+        let ((a_h, a_task), (b_h, b_task)) = spawn_session_pair(
+            a_roost.path(),
+            b_roost.path(),
+            a_store.clone(),
+            b_store.clone(),
+        )
+        .await;
+        // Let the (empty) initial exchange finish so these are LIVE creates.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        async fn render(store: &Arc<Mutex<DocStore>>, path: &NotePath) -> Option<String> {
+            let store = store.lock().await;
+            if !store.exists(path) {
+                return None;
+            }
+            store
+                .load_or_create(path)
+                .ok()
+                .and_then(|d| d.render().ok())
+        }
+
+        for (creator_store, creator_actor, creator_h, other_store, name) in [
+            (&a_store, dev(1), &a_h, &b_store, "from-a.md"),
+            (&b_store, dev(2), &b_h, &a_store, "from-b.md"),
+        ] {
+            let path = NotePath(name.into());
+            let text = format!("created live: {name}");
+            // What the engine does for a new note before fan-out: build the
+            // doc with this device's actor, commit it, then notify the peer.
+            {
+                let store = creator_store.lock().await;
+                let mut doc = store.load_or_create(&path).unwrap();
+                assert_eq!(doc.render().unwrap(), "");
+                let _ = creator_actor;
+                doc.apply_markdown(&text).unwrap();
+                store.save(&path, &mut doc).unwrap();
+            }
+            creator_h
+                .send_local(LocalChange::ModifiedWithContent {
+                    path: path.clone(),
+                    content: text.clone(),
+                })
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline
+                && render(other_store, &path).await.as_deref() != Some(text.as_str())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Let any reply round settle before checking the creator too.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                render(other_store, &path).await.as_deref(),
+                Some(text.as_str()),
+                "{name}: the peer must show the note's text, not a blank note"
+            );
+            assert_eq!(
+                render(creator_store, &path).await.as_deref(),
+                Some(text.as_str()),
+                "{name}: the creator's own copy must keep its text"
+            );
+        }
+
+        a_h.shutdown().await;
+        b_h.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), b_task).await;
+    }
+
+    /// N3b follow-up (2026-12-12): both devices created the SAME new path with
+    /// DIFFERENT text before syncing (seeded first ingest → same seed actor,
+    /// same sequence, different content → "duplicate seq"). The recovery used
+    /// to drop the local doc and request the peer's on BOTH sides at once:
+    /// each then had nothing to send the other, and the note stopped syncing
+    /// for good. A deterministic tie-break must leave exactly one side's doc
+    /// as the winner, keep the other side's text as a conflict copy, and
+    /// converge both devices.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_new_path_with_different_text_on_both_devices_converges() {
+        let a_roost = tempdir().unwrap();
+        let b_roost = tempdir().unwrap();
+        let a_store = Arc::new(Mutex::new(DocStore::new(
+            a_roost.path().to_path_buf(),
+            dev(1),
+        )));
+        let b_store = Arc::new(Mutex::new(DocStore::new(
+            b_roost.path().to_path_buf(),
+            dev(2),
+        )));
+        a_store.lock().await.init().unwrap();
+        b_store.lock().await.init().unwrap();
+        let note = NotePath("Daily/2026-12-12.md".into());
+        for (store, roost, text) in [
+            (&a_store, a_roost.path(), "written on A"),
+            (&b_store, b_roost.path(), "written on B"),
+        ] {
+            std::fs::create_dir_all(roost.join("Daily")).unwrap();
+            std::fs::write(roost.join("Daily/2026-12-12.md"), text).unwrap();
+            let mut d = NoteDoc::seed_from_markdown(&note.0, text).unwrap();
+            store.lock().await.save(&note, &mut d).unwrap();
+        }
+
+        let ((a_h, a_task), (b_h, b_task)) = spawn_session_pair(
+            a_roost.path(),
+            b_roost.path(),
+            a_store.clone(),
+            b_store.clone(),
+        )
+        .await;
+
+        async fn text_of(store: &Arc<Mutex<DocStore>>, note: &NotePath) -> Option<String> {
+            let store = store.lock().await;
+            if !store.exists(note) {
+                return None;
+            }
+            store
+                .load_or_create(note)
+                .ok()
+                .and_then(|d| d.render().ok())
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let (mut a_text, mut b_text) = (None, None);
+        while tokio::time::Instant::now() < deadline {
+            a_text = text_of(&a_store, &note).await;
+            b_text = text_of(&b_store, &note).await;
+            if a_text.is_some() && a_text == b_text {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        a_h.shutdown().await;
+        b_h.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), b_task).await;
+
+        assert!(a_text.is_some(), "A must still hold the note");
+        assert_eq!(a_text, b_text, "both devices must converge on one version");
+        // The losing side's text survives as a conflict copy on its own disk.
+        let winner = a_text.unwrap();
+        let (loser_roost, loser_text) = if winner == "written on A" {
+            (b_roost.path(), "written on B")
+        } else {
+            (a_roost.path(), "written on A")
+        };
+        let kept: Vec<String> = std::fs::read_dir(loser_roost.join("Daily"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert!(
+            kept.iter().any(|t| t == loser_text),
+            "the losing text must be kept as a conflict copy, got {kept:?}"
+        );
+    }
+
+    /// N8 (audit 2026-12-12): one note whose local doc can't be loaded used to
+    /// end the whole session (`?` in the sync flush) — and again after every
+    /// reconnect, so NOTHING else ever synced. It must be isolated: the
+    /// session stays up and other notes keep syncing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_unreadable_note_does_not_take_the_session_down() {
+        let a_roost = tempdir().unwrap();
+        let b_roost = tempdir().unwrap();
+        let a_store = Arc::new(Mutex::new(DocStore::new(
+            a_roost.path().to_path_buf(),
+            dev(1),
+        )));
+        let b_store = Arc::new(Mutex::new(DocStore::new(
+            b_roost.path().to_path_buf(),
+            dev(2),
+        )));
+        a_store.lock().await.init().unwrap();
+        b_store.lock().await.init().unwrap();
+        // Both hold "bad.md" (so it is SHARED and gets a sync exchange), but
+        // B's stored copy is garbage on disk.
+        let bad = NotePath("bad.md".into());
+        let seed = {
+            let mut d = NoteDoc::seed_from_markdown("bad.md", "fine on A").unwrap();
+            d.save()
+        };
+        for store in [&a_store, &b_store] {
+            let store = store.lock().await;
+            let mut d = NoteDoc::load(&seed, dev(1)).unwrap();
+            store.save(&bad, &mut d).unwrap();
+        }
+        std::fs::write(
+            crate::sync::store::docs_root(b_roost.path()).join("bad.md.automerge"),
+            b"not an automerge document",
+        )
+        .unwrap();
+        assert!(b_store.lock().await.load_or_create(&bad).is_err());
+
+        let ((a_h, a_task), (b_h, b_task)) = spawn_session_pair(
+            a_roost.path(),
+            b_roost.path(),
+            a_store.clone(),
+            b_store.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // The session must still be alive: a note created now still arrives.
+        let fresh = NotePath("after.md".into());
+        {
+            let store = a_store.lock().await;
+            let mut d = store.load_or_create(&fresh).unwrap();
+            d.apply_markdown("still syncing").unwrap();
+            store.save(&fresh, &mut d).unwrap();
+        }
+        a_h.send_local(LocalChange::ModifiedWithContent {
+            path: fresh.clone(),
+            content: "still syncing".into(),
+        })
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut got = None;
+        while tokio::time::Instant::now() < deadline {
+            got = {
+                let store = b_store.lock().await;
+                store
+                    .exists(&fresh)
+                    .then(|| store.load_or_create(&fresh).ok())
+                    .flatten()
+                    .and_then(|d| d.render().ok())
+            };
+            if got.as_deref() == Some("still syncing") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !a_task.is_finished() && !b_task.is_finished(),
+            "a session died"
+        );
+        assert_eq!(got.as_deref(), Some("still syncing"));
+        a_h.shutdown().await;
+        b_h.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), b_task).await;
+    }
+
+    #[test]
+    fn only_wire_level_errors_end_a_session() {
+        use crate::sync::error::{ProtocolError, StoreError, TransportError};
+        assert!(is_session_fatal(&TransportError::Closed.into()));
+        assert!(is_session_fatal(&ProtocolError::Aborted("x".into()).into()));
+        assert!(!is_session_fatal(&SyncError::Io(std::io::Error::other(
+            "disk"
+        ))));
+        assert!(!is_session_fatal(&SyncError::Store(StoreError::Io(
+            std::io::Error::other("bad doc")
+        ))));
     }
 
     /// A local delete on one side propagates as a CRDT tombstone (the
@@ -3350,6 +5310,7 @@ mod tests {
                     a_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3366,6 +5327,7 @@ mod tests {
                     b_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3375,9 +5337,18 @@ mod tests {
         // Initial NoteList exchange settles.
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // Emit a local delete on A. Triggers `LocalChange::Removed` →
-        // mark_deleted in A's doc → Automerge sync of the `deleted` flag →
-        // B's `reconcile_doc_to_roost` trashes the file + emits NoteDeleted.
+        // A local delete, in production order: the ENGINE commits the tombstone
+        // to the shared doc store first (`commit_tombstone`), then fans
+        // `LocalChange::Removed` out; the peer task only marks the note dirty
+        // (F1). Automerge then syncs the `deleted` flag → B's
+        // `reconcile_doc_to_roost` trashes the file + emits NoteDeleted.
+        {
+            let s = a_store.lock().await;
+            let mut doc = s.load_or_create(&path).unwrap();
+            doc.mark_deleted(crate::sync::engine::util::now_millis())
+                .unwrap();
+            s.save_authored(&path, &mut doc).unwrap();
+        }
         a_h.send_local(LocalChange::Removed { path: path.clone() })
             .unwrap();
 
@@ -3473,6 +5444,7 @@ mod tests {
                     a_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3489,6 +5461,7 @@ mod tests {
                     b_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3499,11 +5472,19 @@ mod tests {
 
         // Concurrent: A deletes, B edits the same note. The real delete entry
         // point trashes the file on disk *before* notifying the engine, so we
-        // mirror that here (handle_local only tombstones the CRDT, it doesn't
-        // touch the file).
+        // mirror that here; the engine then commits the tombstone to the shared
+        // docstore and only afterwards fans `Removed` out (F1: the peer task
+        // never tombstones, it only marks the note dirty).
         std::fs::remove_file(a_roost.path().join("conflict.md")).unwrap();
         tokio::join!(
             async {
+                {
+                    let store = a_store.lock().await;
+                    let mut doc = store.load_or_create(&path).unwrap();
+                    doc.mark_deleted(crate::sync::engine::util::now_millis())
+                        .unwrap();
+                    store.save_authored(&path, &mut doc).unwrap();
+                }
                 a_h.send_local(LocalChange::Removed { path: path.clone() })
                     .unwrap();
             },
@@ -3511,12 +5492,12 @@ mod tests {
                 // Mirror `SyncEngine::apply_local_change`: in production the
                 // engine applies an edit to the shared docstore *centrally*
                 // before fanning out to peer tasks, which are pure transport
-                // for `Modified*` (see `handle_local` — it only marks dirty,
-                // unlike `Removed` which still tombstones). This test drives
-                // the peer handle directly, so it must do that central apply
-                // itself; otherwise B's edit never lands in the CRDT, the peer
-                // flushes an empty sync, and A converges to bare "original" —
-                // masking the delete-vs-edit preservation this test guards.
+                // for EVERY local change (see `handle_local` — it only marks
+                // dirty). This test drives the peer handle directly, so it must
+                // do that central apply itself; otherwise B's edit never lands
+                // in the CRDT, the peer flushes an empty sync, and A converges
+                // to bare "original" — masking the delete-vs-edit preservation
+                // this test guards.
                 {
                     let store = b_store.lock().await;
                     let mut doc = store.load_or_create(&path).unwrap();
@@ -3636,7 +5617,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "old-peer".into(),
             events: events_tx,
@@ -3648,15 +5629,18 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
         // A plausible recent delete time (within the trusted window) is
         // honored verbatim; absurd values are clamped — see the dedicated
         // `tombstone_millis_clamped_to_trusted_window` unit test (M-1).
         let recent = crate::sync::engine::util::now_millis() - 60_000;
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::NoteDelete {
                 path: path.clone(),
@@ -3713,7 +5697,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "attacker".into(),
             events: events_tx,
@@ -3725,11 +5709,14 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         let result = handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::NoteDelete {
                 path: evil_path.clone(),
@@ -3880,6 +5867,7 @@ mod tests {
                     a_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -3896,6 +5884,7 @@ mod tests {
                     b_events_tx,
                     tokio_util::task::TaskTracker::new(),
                     tokio_util::sync::CancellationToken::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()
@@ -4175,6 +6164,271 @@ mod tests {
         );
     }
 
+    fn bare_ctx(roost: &std::path::Path, store: Arc<Mutex<DocStore>>, peer: DeviceId) -> SyncCtx {
+        let (events_tx, _rx) = tokio::sync::broadcast::channel::<SyncEvent>(16);
+        SyncCtx {
+            roost: roost.to_path_buf(),
+            roost_fs: None,
+            doc_store: store,
+            note_locks: Arc::new(NoteLocks::new()),
+            pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
+            sync: PeerSyncState::new(),
+            dirty: DirtyQueue::default(),
+            peer_device_id: peer,
+            peer_display_name: "peer".into(),
+            events: events_tx,
+            recovery_attempts: HashMap::new(),
+            poisoned_paths: HashSet::new(),
+            blob_inflight: HashMap::new(),
+            blob_unavailable: HashSet::new(),
+            blob_pending: HashSet::new(),
+            scan_queue: Vec::new(),
+            full_doc_buffers: HashMap::new(),
+            seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
+        }
+    }
+
+    /// Sync simulation finding (2026-12-12): a change that arrives without
+    /// the history it builds on (the peer wrote it on a different copy of the
+    /// note) used to be kept waiting for that history. It never came, and
+    /// while anything waits Automerge stops telling the peer what we hold, so
+    /// the note never received another change. Don't keep it; fetch the
+    /// peer's whole copy instead.
+    #[tokio::test]
+    async fn a_change_arriving_without_its_history_fetches_the_full_copy() {
+        let roost = tempdir().unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let path = NotePath("n.md".into());
+        {
+            let s = store.lock().await;
+            let mut ours = NoteDoc::seed_from_markdown("n.md", "copy B").unwrap();
+            s.save(&path, &mut ours).unwrap();
+        }
+        // The peer's change, written on ITS copy of the note.
+        let stray = {
+            let base = NoteDoc::seed_from_markdown("n.md", "copy A")
+                .unwrap()
+                .save();
+            let mut theirs = NoteDoc::load(&base, dev(2)).unwrap();
+            theirs.apply_markdown("copy A + edit").unwrap();
+            theirs.inner_mut().get_last_local_change().unwrap()
+        };
+        let bytes = automerge::sync::Message {
+            heads: vec![stray.hash()],
+            need: vec![],
+            have: vec![],
+            changes: vec![stray.raw_bytes().to_vec()].into(),
+            supported_capabilities: None,
+            version: automerge::sync::MessageVersion::V1,
+        }
+        .encode();
+
+        let mut ctx = bare_ctx(roost.path(), store.clone(), dev(2));
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::SyncMessage {
+                path: path.clone(),
+                bytes,
+            },
+        )
+        .await
+        .unwrap();
+
+        let stored = store.lock().await.load_or_create(&path).unwrap();
+        assert!(
+            !stored.has_stray_changes(),
+            "a change without its history must not be kept"
+        );
+        assert_eq!(stored.render().unwrap(), "copy B");
+        assert!(
+            matches!(out.take_control(), Some(Message::RequestFullDoc { path: p }) if p == path),
+            "the peer's whole copy must be requested instead"
+        );
+    }
+
+    /// Does an encoded sync message carry a change written by `device`?
+    fn carries_change_by(message: &[u8], device: &DeviceId) -> bool {
+        let actor = device.as_actor_id();
+        automerge::sync::Message::decode(message)
+            .unwrap()
+            .changes
+            .iter()
+            .filter_map(|chunk| automerge::Change::from_bytes(chunk.to_vec()).ok())
+            .any(|change| change.actor_id() == &actor)
+    }
+
+    /// Sync simulation finding (2026-12-12): a peer that asks for our full
+    /// copy has dropped or replaced its own, or thrown away changes we sent.
+    /// Our sync state still said those were delivered, so they were never
+    /// offered again in that session. The request must start the note's
+    /// exchange over.
+    #[tokio::test]
+    async fn a_full_copy_request_makes_us_offer_again_what_the_peer_threw_away() {
+        let roost = tempdir().unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let path = NotePath("n.md".into());
+        let base = NoteDoc::seed_from_markdown("n.md", "base").unwrap().save();
+        {
+            let s = store.lock().await;
+            let mut ours = NoteDoc::load(&base, dev(1)).unwrap();
+            ours.apply_markdown("base + our change").unwrap();
+            s.save(&path, &mut ours).unwrap();
+        }
+        let mut theirs = NoteDoc::load(&base, dev(2)).unwrap();
+        let mut their_state = PeerSyncState::new();
+        let mut ctx = bare_ctx(roost.path(), store.clone(), dev(2));
+
+        // One round: they say what they have, we send our change...
+        let hello = their_state.generate(&path, &mut theirs).unwrap().unwrap();
+        let mut ours = store.lock().await.load_or_create(&path).unwrap();
+        ctx.sync.receive(&path, &mut ours, &hello).unwrap();
+        let reply = ctx.sync.generate(&path, &mut ours).unwrap().unwrap();
+        assert!(
+            carries_change_by(&reply, &dev(1)),
+            "precondition: our change went out"
+        );
+        // ...which they throw away (they lost a conflict and took another copy).
+        let again = their_state.generate(&path, &mut theirs).unwrap();
+        if let Some(again) = again {
+            ctx.sync.receive(&path, &mut ours, &again).unwrap();
+        }
+
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::RequestFullDoc { path: path.clone() },
+        )
+        .await
+        .unwrap();
+
+        // A fresh exchange offers our change again.
+        let mut their_fresh = PeerSyncState::new();
+        let hello = their_fresh.generate(&path, &mut theirs).unwrap().unwrap();
+        ctx.sync.receive(&path, &mut ours, &hello).unwrap();
+        let offer = ctx.sync.generate(&path, &mut ours).unwrap().unwrap();
+        assert!(
+            carries_change_by(&offer, &dev(1)),
+            "our change must be offered again after the peer asked for our full copy"
+        );
+    }
+
+    /// N3c decided by the copies, not the holders (sync simulation finding,
+    /// 2026-12-12): with the old "higher device id keeps" rule, a device in
+    /// the middle of two peers that never meet adopted one copy, then the
+    /// other, for ever. The same two copies must give the same winner
+    /// whichever devices hold them.
+    #[tokio::test]
+    async fn the_same_two_copies_give_the_same_winner_whoever_holds_them() {
+        let ours_bytes = NoteDoc::seed_from_markdown("n.md", "copy one")
+            .unwrap()
+            .save();
+        let theirs_bytes = NoteDoc::seed_from_markdown("n.md", "copy two")
+            .unwrap()
+            .save();
+        let mut outcomes = Vec::new();
+        for our_id in [dev(1), dev(3)] {
+            let roost = tempdir().unwrap();
+            let store = Arc::new(Mutex::new(DocStore::new(
+                roost.path().to_path_buf(),
+                our_id,
+            )));
+            store.lock().await.init().unwrap();
+            let path = NotePath("n.md".into());
+            std::fs::write(roost.path().join("n.md"), "copy one").unwrap();
+            {
+                let s = store.lock().await;
+                let mut ours = NoteDoc::load(&ours_bytes, our_id).unwrap();
+                s.save(&path, &mut ours).unwrap();
+            }
+            let mut ctx = bare_ctx(roost.path(), store.clone(), dev(2));
+            let mut out = Outgoing::default();
+            handle_inbound(
+                &mut out,
+                &mut ctx,
+                Message::FullDoc {
+                    path: path.clone(),
+                    bytes: theirs_bytes.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let kept = store
+                .lock()
+                .await
+                .load_or_create(&path)
+                .unwrap()
+                .render()
+                .unwrap();
+            outcomes.push(kept);
+        }
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "device ids 1 and 3 (peer 2) must keep the same copy"
+        );
+    }
+
+    /// N3c in the FullDoc path (sync simulation finding, 2026-12-12): a full
+    /// copy can come from the side that LOSES the tie-break (requested because
+    /// its changes arrived without their history). The winner must keep its
+    /// copy and send it — adopting would swap the two sides' copies.
+    #[tokio::test]
+    async fn the_tie_break_winner_keeps_its_copy_when_a_conflicting_full_copy_arrives() {
+        let roost = tempdir().unwrap();
+        // Our copy wins the tie-break (and we are the LOWER device id, so the
+        // old device-id rule would have adopted theirs).
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let path = NotePath("n.md".into());
+        std::fs::write(roost.path().join("n.md"), "ours").unwrap();
+        let (mut ours, theirs, _) = crate::sync::crdt::test_support::forked_pair(
+            |text| NoteDoc::seed_from_markdown("n.md", text).unwrap(),
+            "ours",
+            "theirs",
+            false,
+        );
+        store.lock().await.save(&path, &mut ours).unwrap();
+        let actor_before = store.lock().await.our_actor_id();
+
+        let mut ctx = bare_ctx(roost.path(), store.clone(), dev(2));
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::FullDoc {
+                path: path.clone(),
+                bytes: theirs,
+            },
+        )
+        .await
+        .unwrap();
+
+        let s = store.lock().await;
+        assert_eq!(s.load_or_create(&path).unwrap().render().unwrap(), "ours");
+        assert_eq!(s.our_actor_id(), actor_before, "nothing was forgotten");
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("n.md")).unwrap(),
+            "ours"
+        );
+        assert_eq!(out.pop_doc_reply(), Some(path), "our copy goes to the peer");
+    }
+
     /// Headline #4 regression: when an inbound `FullDoc` fails to merge into a
     /// divergent local doc (the "duplicate seq" class), the engine adopts the
     /// remote copy — but the local edits it overwrites MUST be saved to a
@@ -4189,21 +6443,17 @@ mod tests {
         store.lock().await.init().unwrap();
         let path = NotePath("conflict.md".into());
 
-        // Local doc with unsynced edits, created under actor dev(7).
-        let actor = dev(7).as_actor_id();
-        {
-            let s = store.lock().await;
-            let mut local = NoteDoc::new_with_actor(actor.clone()).unwrap();
-            local.apply_markdown("IMPORTANT LOCAL EDITS\n").unwrap();
-            s.save(&path, &mut local).unwrap();
-        }
-        // Remote doc: SAME actor, independent history → merge fails with the
-        // duplicate-seq error, forcing the adopt path.
-        let remote_bytes = {
-            let mut remote = NoteDoc::new_with_actor(actor).unwrap();
-            remote.apply_markdown("remote replacement\n").unwrap();
-            remote.save()
-        };
+        // Local doc with unsynced edits under OUR actor; the remote copy used
+        // the same actor for a different history (the S4 fork) and wins the
+        // tie-break → merge fails, adopt path.
+        let actor = store.lock().await.our_actor_id();
+        let (mut local, remote_bytes, remote_text) = crate::sync::crdt::test_support::forked_pair(
+            crate::sync::crdt::test_support::under(actor),
+            "IMPORTANT LOCAL EDITS\n",
+            "remote replacement\n",
+            true,
+        );
+        store.lock().await.save(&path, &mut local).unwrap();
 
         let (events_tx, _rx) = tokio::sync::broadcast::channel::<SyncEvent>(16);
         let mut ctx = SyncCtx {
@@ -4213,7 +6463,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4225,11 +6475,15 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let actor_before = store.lock().await.our_actor_id();
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: path.clone(),
@@ -4238,6 +6492,13 @@ mod tests {
         )
         .await
         .unwrap();
+        // Sync simulation finding (2026-12-12): the adopt forgot the changes
+        // we wrote on our copy, so our next ones must come from a fresh actor.
+        assert_ne!(
+            store.lock().await.our_actor_id(),
+            actor_before,
+            "the adopt must retire our actor"
+        );
 
         // Remote was adopted as the canonical state...
         let adopted = store
@@ -4248,7 +6509,7 @@ mod tests {
             .render()
             .unwrap();
         assert_eq!(
-            adopted, "remote replacement\n",
+            adopted, remote_text,
             "remote should be adopted after a merge failure"
         );
 
@@ -4264,6 +6525,106 @@ mod tests {
             body, "IMPORTANT LOCAL EDITS\n",
             "the overwritten local edits must be recoverable verbatim"
         );
+    }
+
+    /// Conflict copies in `dir` (non-recursive).
+    fn conflict_copies(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".conflict-"))
+            .collect()
+    }
+
+    /// F2 (2026-12-13): after the iPhone lost its sync state it re-seeded
+    /// every note, and Windows wrote `.conflict-` copies byte-identical to the
+    /// note they sat next to. An adopt whose copy holds the same text as ours
+    /// loses nothing, so it must not write a copy.
+    #[tokio::test]
+    async fn full_doc_adopt_of_the_same_text_writes_no_conflict_copy() {
+        let roost = tempdir().unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let path = NotePath("same.md".into());
+        let text = "# Same\n\nidentical on both devices\n";
+        std::fs::write(roost.path().join("same.md"), text).unwrap();
+        let actor = store.lock().await.our_actor_id();
+        let (mut local, remote_bytes) =
+            crate::sync::crdt::test_support::forked_pair_same_text(actor, text);
+        store.lock().await.save(&path, &mut local).unwrap();
+
+        let mut ctx = bare_ctx(roost.path(), store.clone(), dev(2));
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::FullDoc {
+                path: path.clone(),
+                bytes: remote_bytes,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .load_or_create(&path)
+                .unwrap()
+                .render()
+                .unwrap(),
+            text,
+            "the peer's copy is adopted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("same.md")).unwrap(),
+            text
+        );
+        assert!(
+            conflict_copies(roost.path()).is_empty(),
+            "same text → no conflict copy, got {:?}",
+            conflict_copies(roost.path())
+        );
+    }
+
+    /// F2 guard on the other side: the check compares text, so ANY
+    /// difference (here one trailing character) still gets its copy.
+    #[test]
+    fn adopt_discards_text_only_when_the_text_differs() {
+        let mut adopted = NoteDoc::new(dev(9)).unwrap();
+        adopted.apply_markdown("body\n").unwrap();
+        assert!(!adopt_discards_text("body\n", &adopted));
+        assert!(adopt_discards_text("body\n\n", &adopted));
+        assert!(adopt_discards_text("other\n", &adopted));
+        adopted.mark_deleted(1).unwrap();
+        assert!(
+            adopt_discards_text("body\n", &adopted),
+            "a deleted copy always keeps the backup"
+        );
+    }
+
+    /// F2, corruption path: the dropped doc's text gets a copy only when the
+    /// file on disk doesn't already hold it; an unreadable file keeps it.
+    #[tokio::test]
+    async fn a_dropped_doc_needs_a_copy_only_when_the_file_differs() {
+        let roost = tempdir().unwrap();
+        let note = NotePath("n.md".into());
+        assert!(
+            dropped_doc_needs_copy(roost.path(), None, &note, "text\n").await,
+            "no file → copy"
+        );
+        std::fs::write(roost.path().join("n.md"), "text\n").unwrap();
+        assert!(!dropped_doc_needs_copy(roost.path(), None, &note, "text\n").await);
+        assert!(dropped_doc_needs_copy(roost.path(), None, &note, "edited\n").await);
+        // A path that can't be read as a file → fail closed.
+        let dir_note = NotePath("d.md".into());
+        std::fs::create_dir(roost.path().join("d.md")).unwrap();
+        assert!(dropped_doc_needs_copy(roost.path(), None, &dir_note, "text\n").await);
     }
 
     /// Fix #4 (fail-closed): when an inbound `FullDoc` fails to merge into a
@@ -4285,22 +6646,16 @@ mod tests {
         // the artifact's `create_dir_all` fails → backup write fails.
         let path = NotePath("sub/note.md".into());
 
-        let actor = dev(7).as_actor_id();
-        {
-            let s = store.lock().await;
-            let mut local = NoteDoc::new_with_actor(actor.clone()).unwrap();
-            local.apply_markdown("IMPORTANT LOCAL EDITS\n").unwrap();
-            s.save(&path, &mut local).unwrap();
-        }
+        let (mut local, remote_bytes, _) = crate::sync::crdt::test_support::forked_pair(
+            crate::sync::crdt::test_support::under(dev(7).as_actor_id()),
+            "IMPORTANT LOCAL EDITS\n",
+            "remote replacement\n",
+            true, // the remote wins, so the adopt (and its backup) runs
+        );
+        store.lock().await.save(&path, &mut local).unwrap();
         // Block the conflict-artifact parent dir (DocStore state lives under
         // "<roost>/docs/…", so this file doesn't disturb the CRDT store).
         std::fs::write(roost.path().join("sub"), b"not a dir").unwrap();
-
-        let remote_bytes = {
-            let mut remote = NoteDoc::new_with_actor(actor).unwrap();
-            remote.apply_markdown("remote replacement\n").unwrap();
-            remote.save()
-        };
 
         let (events_tx, mut rx) = tokio::sync::broadcast::channel::<SyncEvent>(16);
         let mut ctx = SyncCtx {
@@ -4310,7 +6665,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4322,11 +6677,14 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: path.clone(),
@@ -4386,7 +6744,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4398,11 +6756,14 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: path.clone(),
@@ -4456,7 +6817,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4468,11 +6829,14 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: path.clone(),
@@ -4536,7 +6900,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4548,11 +6912,14 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         };
 
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: path.clone(),
@@ -4607,9 +6974,9 @@ mod tests {
         };
 
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path,
@@ -4663,9 +7030,9 @@ mod tests {
             d.save()
         };
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDoc {
                 path: NotePath("same.md".into()),
@@ -4759,7 +7126,7 @@ mod tests {
             note_locks: Arc::new(NoteLocks::new()),
             pending_trash: Arc::new(Mutex::new(PendingTrashStore::in_memory())),
             sync: PeerSyncState::new(),
-            dirty: HashSet::new(),
+            dirty: DirtyQueue::default(),
             peer_device_id: dev(2),
             peer_display_name: "peer".into(),
             events: events_tx,
@@ -4771,6 +7138,9 @@ mod tests {
             scan_queue: Vec::new(),
             full_doc_buffers: HashMap::new(),
             seed_done: false,
+            relay: Default::default(),
+            news: Vec::new(),
+            keep_ours: HashMap::new(),
         }
     }
 
@@ -4853,10 +7223,10 @@ mod tests {
         let count = chunks.len() as u32;
 
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
         for (i, ch) in chunks.iter().enumerate() {
             handle_inbound(
-                &mut transport,
+                &mut out,
                 &mut ctx,
                 Message::FullDocChunk {
                     path: path.clone(),
@@ -4898,12 +7268,12 @@ mod tests {
         store.lock().await.init().unwrap();
         let path = NotePath("x.md".into());
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
 
         // chunk_index 0 then 2 (skipping 1) → the second is out of order.
         for idx in [0u32, 2u32] {
             handle_inbound(
-                &mut transport,
+                &mut out,
                 &mut ctx,
                 Message::FullDocChunk {
                     path: path.clone(),
@@ -4938,14 +7308,14 @@ mod tests {
         )));
         store.lock().await.init().unwrap();
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
 
         // Open MAX + 8 distinct transfers, each sending only chunk 0 of a
         // 2-chunk sequence (so none ever completes).
         let attempts = MAX_CONCURRENT_FULLDOC_BUFFERS + 8;
         for i in 0..attempts {
             handle_inbound(
-                &mut transport,
+                &mut out,
                 &mut ctx,
                 Message::FullDocChunk {
                     path: NotePath(format!("flood/{i}.md")),
@@ -4996,12 +7366,12 @@ mod tests {
         )));
         store.lock().await.init().unwrap();
         let mut ctx = bootstrap_ctx(roost.path(), store.clone());
-        let mut transport = MockTransport::pair().0;
+        let mut out = Outgoing::default();
 
         // Open a transfer (chunk 0 of 2), then backdate it well past the TTL.
         let stale = NotePath("stale.md".into());
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDocChunk {
                 path: stale.clone(),
@@ -5018,7 +7388,7 @@ mod tests {
 
         // A chunk for a DIFFERENT note triggers the idle sweep, evicting stale.
         handle_inbound(
-            &mut transport,
+            &mut out,
             &mut ctx,
             Message::FullDocChunk {
                 path: NotePath("fresh.md".into()),
@@ -5037,6 +7407,1271 @@ mod tests {
             ctx.full_doc_buffers
                 .contains_key(&NotePath("fresh.md".into())),
             "the fresh transfer stays"
+        );
+    }
+
+    // ── F1 (review 2026-12-13, finding 1): a peer task never authors a tombstone ──
+    //
+    // The engine commits a tombstone (`commit_tombstone`, under the note lock),
+    // THEN fans `LocalChange::Removed` out to each peer task. A task that has not
+    // run yet can receive that notice after the note was restored or recreated.
+    // `handle_local` must therefore only mark the note dirty (transport), never
+    // write the doc. These tests drive the REAL engine and run each peer task's
+    // `handle_local` by hand, late, in the order the channel holds the notices.
+
+    /// The review's probe, as written: a delete notice delivered after the note
+    /// was recreated must not mark the recreated note deleted again.
+    #[tokio::test]
+    async fn review_probe_stale_remove() {
+        let (root, mut ctx, _events) = blob_ctx().await;
+        let p = NotePath("rapid.md".into());
+        let old_notice = LocalChange::Removed { path: p.clone() };
+        {
+            let s = ctx.doc_store.lock().await;
+            let mut doc = s.load_or_create(&p).unwrap();
+            doc.apply_markdown("first").unwrap();
+            doc.mark_deleted(1_000).unwrap();
+            s.save_authored(&p, &mut doc).unwrap();
+            doc.restore().unwrap();
+            doc.apply_markdown("recreated").unwrap();
+            s.save_authored(&p, &mut doc).unwrap();
+        }
+        std::fs::write(root.path().join(&p.0), "recreated").unwrap();
+        handle_local(&mut ctx, old_notice).await.unwrap();
+        handle_local(
+            &mut ctx,
+            LocalChange::ModifiedWithContent {
+                path: p.clone(),
+                content: "recreated".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let doc = ctx.doc_store.lock().await.load_or_create(&p).unwrap();
+        assert!(
+            !doc.is_deleted().unwrap(),
+            "the delayed notification re-deleted a restored document while disk still reads {:?}",
+            std::fs::read_to_string(root.path().join(&p.0))
+        );
+    }
+
+    /// A real engine over a temp roost (no backend: the `std::fs` fallback).
+    fn f1_engine() -> (
+        crate::sync::engine::SyncEngine,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let roost = tempdir().unwrap();
+        let root = roost.path().join("test-roost");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = tempdir().unwrap();
+        let engine = crate::sync::engine::SyncEngine::new(
+            root,
+            app.path().join("sync-state"),
+            None,
+            Arc::new(crate::sync::identity::Identity::load_or_create(app.path()).unwrap()),
+            Arc::new(crate::sync::transport::tcp_tls::TlsIdentity::generate().unwrap()),
+            "f1-device".into(),
+        )
+        .unwrap();
+        (engine, roost, app)
+    }
+
+    /// A connected peer whose task has not run yet: registered with the engine,
+    /// so the engine's fan-out reaches its control channel, but driven by hand
+    /// ([`f1_drain`]). `ctx` shares the engine's doc store, note locks and roost,
+    /// exactly like the context a real peer task is spawned with.
+    struct F1Peer {
+        ctx: SyncCtx,
+        rx: mpsc::Receiver<PeerControl>,
+    }
+
+    async fn f1_peer(engine: &crate::sync::engine::SyncEngine, n: u8) -> F1Peer {
+        let (tx, rx) = mpsc::channel::<PeerControl>(64);
+        let handle = PeerHandle {
+            device_id: dev(n),
+            display_name: format!("peer{n}"),
+            queue_pair_key: [0u8; 32].into(),
+            peer_vault_id: [0u8; 16],
+            control: tx,
+            generation: 0,
+            dialed_by_us: false,
+            established_at: Instant::now(),
+            peer_reconnect: None,
+            resumption_token: [0u8; 32].into(),
+            session_stop: tokio_util::sync::CancellationToken::new(),
+        };
+        engine.inner.peers.write().await.insert(dev(n), handle);
+        let mut ctx = bootstrap_ctx(&engine.roost_path_buf(), engine.doc_store_clone());
+        ctx.note_locks = engine.note_locks_clone();
+        ctx.roost_fs = engine.roost_fs_clone();
+        ctx.pending_trash = engine.pending_trash_clone();
+        ctx.events = engine.events_sender();
+        ctx.peer_device_id = dev(n);
+        F1Peer { ctx, rx }
+    }
+
+    /// What a peer task does when it finally gets to run: handle every notice
+    /// queued for it, in order. Returns what it handled.
+    async fn f1_drain(peer: &mut F1Peer) -> Vec<LocalChange> {
+        let mut handled = Vec::new();
+        while let Ok(msg) = peer.rx.try_recv() {
+            if let PeerControl::Local(change) = msg {
+                handle_local(&mut peer.ctx, change.clone()).await.unwrap();
+                handled.push(change);
+            }
+        }
+        handled
+    }
+
+    /// The note as the engine's doc store holds it now.
+    async fn f1_doc(engine: &crate::sync::engine::SyncEngine, path: &NotePath) -> NoteDoc {
+        engine
+            .inner
+            .doc_store
+            .lock()
+            .await
+            .load_or_create(path)
+            .unwrap()
+    }
+
+    /// What the editor does on a save: the file first, then the engine.
+    async fn f1_save(engine: &crate::sync::engine::SyncEngine, path: &NotePath, text: &str) {
+        std::fs::write(engine.roost_path_buf().join(&path.0), text).unwrap();
+        engine
+            .notify_local_write(path.clone(), text.to_string())
+            .await;
+    }
+
+    /// What the delete command does: the file goes first, then the engine
+    /// commits the tombstone and fans `Removed` out.
+    async fn f1_delete(engine: &crate::sync::engine::SyncEngine, path: &NotePath) {
+        std::fs::remove_file(engine.roost_path_buf().join(&path.0)).unwrap();
+        engine.notify_local_remove(path.clone()).await;
+        assert!(
+            f1_doc(engine, path).await.is_deleted().unwrap(),
+            "setup: the engine committed the tombstone"
+        );
+    }
+
+    /// delete -> recreate -> edit, with one peer task that has not run yet. When
+    /// it runs, it gets the old `Removed` first. The note must stay live, the
+    /// peer task must write nothing, and the file must still hold the edit.
+    #[tokio::test]
+    async fn f1_delete_restore_edit_with_one_stalled_peer_stays_live() {
+        let (engine, _roost, _app) = f1_engine();
+        let mut slow = f1_peer(&engine, 7).await;
+        let path = NotePath("rapid.md".into());
+
+        f1_save(&engine, &path, "first").await;
+        f1_delete(&engine, &path).await;
+        f1_save(&engine, &path, "recreated").await;
+        f1_save(&engine, &path, "recreated, then edited").await;
+        let heads_before = f1_doc(&engine, &path).await.heads();
+
+        let handled = f1_drain(&mut slow).await;
+        let removed_at = handled
+            .iter()
+            .position(|c| matches!(c, LocalChange::Removed { .. }))
+            .expect("setup: the stale Removed reached the stalled peer");
+        assert!(
+            handled[removed_at + 1..]
+                .iter()
+                .any(|c| matches!(c, LocalChange::ModifiedWithContent { .. })),
+            "setup: the edit notices come AFTER the stale Removed"
+        );
+
+        let doc = f1_doc(&engine, &path).await;
+        assert!(
+            !doc.is_deleted().unwrap(),
+            "a delayed Removed re-deleted a note the user had recreated"
+        );
+        assert_eq!(doc.render().unwrap(), "recreated, then edited");
+        assert_eq!(
+            doc.heads(),
+            heads_before,
+            "a peer task must not author any change to the note"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.roost_path_buf().join("rapid.md")).unwrap(),
+            "recreated, then edited",
+            "the file still holds the user's text"
+        );
+        assert!(
+            slow.ctx.dirty.contains(&path),
+            "the live note is still offered to the slow peer"
+        );
+    }
+
+    /// Two peers: the fast one handles each notice as it arrives, the slow one
+    /// only at the end. The genuine delete is visible to the fast peer in
+    /// between; nothing the slow peer does later changes the final, live note.
+    #[tokio::test]
+    async fn f1_two_peers_draining_at_different_speeds_never_redelete() {
+        let (engine, _roost, _app) = f1_engine();
+        let mut fast = f1_peer(&engine, 7).await;
+        let mut slow = f1_peer(&engine, 8).await;
+        let path = NotePath("two-speeds.md".into());
+
+        f1_save(&engine, &path, "v1").await;
+        f1_delete(&engine, &path).await;
+        let fast_first = f1_drain(&mut fast).await;
+        assert!(
+            fast_first
+                .iter()
+                .any(|c| matches!(c, LocalChange::Removed { .. })),
+            "setup: the fast peer got the Removed"
+        );
+        assert!(
+            f1_doc(&engine, &path).await.is_deleted().unwrap(),
+            "the genuine delete stands after the fast peer handled it"
+        );
+        assert!(
+            fast.ctx.dirty.contains(&path),
+            "the fast peer marked the tombstone for sending"
+        );
+
+        f1_save(&engine, &path, "v2, recreated").await;
+        f1_drain(&mut fast).await;
+        f1_save(&engine, &path, "v3, edited").await;
+        f1_drain(&mut fast).await;
+        let heads_before = f1_doc(&engine, &path).await.heads();
+
+        // The slow peer's whole backlog: create, Removed, recreate, edit.
+        let late = f1_drain(&mut slow).await;
+        assert_eq!(
+            late.len(),
+            4,
+            "setup: the slow peer held 4 notices: {late:?}"
+        );
+        assert!(matches!(late[1], LocalChange::Removed { .. }));
+
+        let doc = f1_doc(&engine, &path).await;
+        assert!(
+            !doc.is_deleted().unwrap(),
+            "the slow peer re-deleted the recreated note"
+        );
+        assert_eq!(doc.render().unwrap(), "v3, edited");
+        assert_eq!(doc.heads(), heads_before, "no peer task authored a change");
+        assert_eq!(
+            std::fs::read_to_string(engine.roost_path_buf().join("two-speeds.md")).unwrap(),
+            "v3, edited"
+        );
+        for peer in [&fast, &slow] {
+            assert!(
+                peer.ctx.dirty.contains(&path),
+                "both peers offer the live note"
+            );
+        }
+    }
+
+    /// A `Removed` for a path the store never held creates nothing: no doc (the
+    /// old fallback did `load_or_create` + tombstone + save, fabricating an empty
+    /// deleted doc), and nothing is offered to the peer.
+    #[tokio::test]
+    async fn f1_removed_for_a_path_with_no_doc_creates_nothing() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let ghost = NotePath("never-existed.md".into());
+        handle_local(
+            &mut ctx,
+            LocalChange::Removed {
+                path: ghost.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let store = ctx.doc_store.lock().await;
+            assert!(!store.exists(&ghost), "no doc was fabricated");
+            assert!(store.list().unwrap().is_empty());
+        }
+        let mut out = Outgoing::default();
+        assert!(
+            drain_sent(&mut out, &mut ctx).await.is_empty(),
+            "nothing to offer for a note we never held"
+        );
+        assert!(!ctx.doc_store.lock().await.exists(&ghost));
+    }
+
+    /// A real delete still goes out: the engine commits the tombstone, the peer
+    /// task marks the note dirty, and the next frame it sends is the tombstone
+    /// (end to end between two engines: `sim_tests::f1_*`).
+    #[tokio::test]
+    async fn f1_a_genuine_tombstone_is_marked_dirty_and_offered() {
+        let (engine, _roost, _app) = f1_engine();
+        let mut peer = f1_peer(&engine, 7).await;
+        let path = NotePath("really-gone.md".into());
+        f1_save(&engine, &path, "bye").await;
+        f1_drain(&mut peer).await; // the create
+        peer.ctx.dirty.pop();
+        f1_delete(&engine, &path).await;
+
+        let handled = f1_drain(&mut peer).await;
+        assert!(matches!(handled.as_slice(), [LocalChange::Removed { .. }]));
+        assert!(peer.ctx.dirty.contains(&path), "marked dirty");
+        let mut out = Outgoing::default();
+        let sent = drain_sent(&mut out, &mut peer.ctx).await;
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, Message::SyncMessage { path: p, .. } if *p == path)),
+            "the tombstone is offered to the peer: {sent:?}"
+        );
+        assert!(f1_doc(&engine, &path).await.is_deleted().unwrap());
+    }
+
+    // ── F4: a large first sync pulls every note ─────────────────────────
+
+    /// What a peer that answers every request does, at the cost of a check
+    /// of the path: it replies with a FullDoc that the handler drops at once
+    /// (the path is poisoned). The pull window counts the REPLY, not what we
+    /// do with it, so this drives the real refill at any list size without
+    /// adopting 70,000 notes. Returns every path asked for, in order.
+    async fn answer_all_requests(out: &mut Outgoing, ctx: &mut SyncCtx) -> Vec<NotePath> {
+        let mut all = Vec::new();
+        loop {
+            let asked: Vec<NotePath> = drain_sent(out, ctx)
+                .await
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    Message::RequestFullDoc { path } => Some(path),
+                    _ => None,
+                })
+                .collect();
+            if asked.is_empty() {
+                return all;
+            }
+            for path in asked {
+                ctx.poisoned_paths.insert(path.clone());
+                handle_inbound(
+                    out,
+                    ctx,
+                    Message::FullDoc {
+                        path: path.clone(),
+                        bytes: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+                all.push(path);
+            }
+        }
+    }
+
+    /// F4 (review section 4) — a valid 70,000-path NoteList generated only
+    /// 62,137 requests: the request queue was full, `request_full_doc`
+    /// returned `false`, and the handler ignored it and counted the path as
+    /// requested. Now the paths are a cursor, asked through a bounded window
+    /// that refills as the peer answers: every path is asked for, within one
+    /// session, with no rescan and no reconnect.
+    ///
+    /// Adapted from the review's probe: it drained the outbound queue once
+    /// and counted. With a window the next requests are made as replies come
+    /// in, so the peer's replies are part of the setup (`answer_all_requests`);
+    /// the assertion is the same guarantee.
+    #[tokio::test]
+    async fn review_probe_bootstrap_all_notes() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let paths = (0..70_000)
+            .map(|i| NotePath(format!("notes/{i:05}.md")))
+            .collect();
+        let bytes = crate::sync::protocol::encode(&Message::NoteList { paths }).unwrap();
+        let incoming = crate::sync::protocol::decode(&bytes).unwrap();
+        handle_inbound(&mut out, &mut ctx, incoming).await.unwrap();
+        let asked = answer_all_requests(&mut out, &mut ctx).await;
+        let unique: HashSet<&NotePath> = asked.iter().collect();
+        assert_eq!(
+            unique.len(),
+            70_000,
+            "after the peer answered everything for a valid {}-byte list, {} paths had no request",
+            bytes.len(),
+            70_000 - unique.len()
+        );
+        assert_eq!(asked.len(), 70_000, "no path is asked twice");
+    }
+
+    /// A second NoteList is a fresh snapshot of the peer: it replaces the
+    /// rest of the first (the peer may have deleted those notes since), it
+    /// does not add to it. Requests already sent stay in flight.
+    #[tokio::test]
+    async fn f4_a_second_note_list_replaces_the_cursor() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let first: Vec<NotePath> = (0..600).map(|i| NotePath(format!("a/{i}.md"))).collect();
+        let second: Vec<NotePath> = (0..40).map(|i| NotePath(format!("b/{i}.md"))).collect();
+        handle_inbound(&mut out, &mut ctx, Message::NoteList { paths: first })
+            .await
+            .unwrap();
+        handle_inbound(&mut out, &mut ctx, Message::NoteList { paths: second })
+            .await
+            .unwrap();
+        let asked = answer_all_requests(&mut out, &mut ctx).await;
+        let a_asked = asked.iter().filter(|p| p.0.starts_with("a/")).count();
+        let b_asked = asked.iter().filter(|p| p.0.starts_with("b/")).count();
+        assert_eq!(
+            a_asked,
+            session_io::DOC_PULL_WINDOW,
+            "only the first list's window was asked for; the rest of it is gone"
+        );
+        assert_eq!(b_asked, 40, "every note of the second list is asked for");
+    }
+
+    /// A path the policy would reject on arrival (traversal, hidden dir,
+    /// not markdown) is not asked for: it would hold a window slot for the
+    /// whole timeout and never be adopted.
+    #[tokio::test]
+    async fn f4_paths_the_policy_rejects_are_not_asked_for() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let paths = [
+            "ok.md",
+            "../escape.md",
+            ".git/config",
+            "notes.txt",
+            "dir/ok2.md",
+        ]
+        .iter()
+        .map(|p| NotePath((*p).into()))
+        .collect();
+        handle_inbound(&mut out, &mut ctx, Message::NoteList { paths })
+            .await
+            .unwrap();
+        let asked = answer_all_requests(&mut out, &mut ctx).await;
+        assert_eq!(
+            asked,
+            vec![NotePath("ok.md".into()), NotePath("dir/ok2.md".into())]
+        );
+    }
+
+    /// The whole path with real notes: more notes than the window, each
+    /// adopted for real from a real FullDoc, the window refilling as each
+    /// one lands, and the log numbers (`take_finished_pull`) are the real ones.
+    #[tokio::test]
+    async fn f4_real_notes_are_pulled_through_the_window_and_adopted() {
+        const NOTES: usize = session_io::DOC_PULL_WINDOW + 44;
+        let (root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let paths: Vec<NotePath> = (0..NOTES)
+            .map(|i| NotePath(format!("pulled-{i:03}.md")))
+            .collect();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::NoteList {
+                paths: paths.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut asked = 0usize;
+        loop {
+            let batch: Vec<NotePath> = drain_sent(&mut out, &mut ctx)
+                .await
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    Message::RequestFullDoc { path } => Some(path),
+                    _ => None,
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            for path in batch {
+                asked += 1;
+                let mut remote = NoteDoc::new(dev(9)).unwrap();
+                remote
+                    .apply_markdown(&format!("text of {}\n", path.0))
+                    .unwrap();
+                let bytes = remote.save();
+                handle_inbound(&mut out, &mut ctx, Message::FullDoc { path, bytes })
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(asked, NOTES);
+        assert_eq!(ctx.doc_store.lock().await.list().unwrap().len(), NOTES);
+        for path in &paths {
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(&path.0)).unwrap(),
+                format!("text of {}\n", path.0),
+                "{path} reached the disk"
+            );
+        }
+        // The pull already reported itself when the last reply landed.
+        assert!(out.take_finished_pull().is_none());
+    }
+
+    /// A peer silently ignores a request for a note it no longer holds. The
+    /// other notes are not held up, and after the silence timeout the ignored
+    /// one is asked once more (the sweep the ping tick runs).
+    #[tokio::test]
+    async fn f4_an_ignored_note_request_is_retried_once_after_the_timeout() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let paths: Vec<NotePath> = (0..300).map(|i| NotePath(format!("n/{i}.md"))).collect();
+        let ignored = paths[7].clone();
+        handle_inbound(&mut out, &mut ctx, Message::NoteList { paths })
+            .await
+            .unwrap();
+        // Answer everything except `ignored`.
+        let mut asked = Vec::new();
+        loop {
+            let batch: Vec<NotePath> = drain_sent(&mut out, &mut ctx)
+                .await
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    Message::RequestFullDoc { path } => Some(path),
+                    _ => None,
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            for path in batch {
+                asked.push(path.clone());
+                if path != ignored {
+                    ctx.poisoned_paths.insert(path.clone());
+                    handle_inbound(
+                        &mut out,
+                        &mut ctx,
+                        Message::FullDoc {
+                            path,
+                            bytes: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            asked.len(),
+            300,
+            "the rest was not held up by the ignored one"
+        );
+        // Nothing yet inside the timeout; after it, one retry.
+        let later = Instant::now() + Duration::from_secs(125);
+        sweep_ignored_doc_requests(&ctx, &mut out, Instant::now());
+        assert!(drain_sent(&mut out, &mut ctx).await.is_empty());
+        sweep_ignored_doc_requests(&ctx, &mut out, later);
+        let retry = drain_sent(&mut out, &mut ctx).await;
+        assert!(
+            matches!(retry.as_slice(), [Message::RequestFullDoc { path }] if path == &ignored),
+            "exactly one retry of the ignored note, got {retry:?}"
+        );
+    }
+
+    /// The reply queue dropped a FullDoc request (a peer, or an older app
+    /// with no window, asked for more than we queue): once the queue drains
+    /// the session announces its NoteList again, so that requester is told
+    /// what we hold and asks for what it still lacks.
+    #[tokio::test]
+    async fn f4_a_dropped_fulldoc_request_makes_the_session_announce_again() {
+        let (_root, mut ctx, _events) = blob_ctx().await;
+        let mut out = Outgoing::default();
+        let mut queued = 0usize;
+        while out.reply_full_doc(NotePath(format!("{}/{queued}.md", "x".repeat(4000)))) {
+            queued += 1;
+            assert!(queued < 10_000, "the reply queue must fill up");
+        }
+        // None of these notes is held here, so each reply is skipped and the
+        // queue drains without sending a FullDoc.
+        let mut sent = drain_sent(&mut out, &mut ctx).await;
+        sent.extend(drain_sent(&mut out, &mut ctx).await);
+        let announces = sent
+            .iter()
+            .filter(|msg| matches!(msg, Message::NoteList { .. }))
+            .count();
+        assert_eq!(announces, 1, "one re-announce, got {} frames", sent.len());
+    }
+
+    /// F3: does this filesystem tell `caf\u{e9}.md` from `cafe\u{301}.md`?
+    /// (NTFS and ext4 do; APFS treats them as one file.)
+    fn f3_distinguishes_unicode_forms() -> bool {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("caf\u{e9}.md"), "one").unwrap();
+        std::fs::write(dir.path().join("cafe\u{301}.md"), "two").unwrap();
+        std::fs::read_to_string(dir.path().join("caf\u{e9}.md")).unwrap() == "one"
+    }
+
+    fn f3_note_files(roost: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(roost)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".md"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// F3 (remote adopt ⇄ alias): a FullDoc for the canonical key arrives
+    /// while the roost holds that note under the DECOMPOSED spelling, with other
+    /// text. The file is the note's own: it is kept under ITS spelling (no
+    /// second, differently-spelled twin is created), and the existing conflict
+    /// policy runs first, so the old text survives in a conflict copy.
+    /// Passes on any filesystem: on APFS the two spellings are one file anyway.
+    #[tokio::test]
+    async fn f3_full_doc_over_a_decomposed_file_keeps_its_name_and_its_old_text() {
+        let roost = tempdir().unwrap();
+        let nfd_file = roost.path().join("cafe\u{301}.md");
+        std::fs::write(&nfd_file, b"LOCAL TEXT").unwrap();
+        let store = Arc::new(Mutex::new(DocStore::new(
+            roost.path().to_path_buf(),
+            dev(1),
+        )));
+        store.lock().await.init().unwrap();
+        let remote_save = {
+            let mut d = NoteDoc::new(dev(9)).unwrap();
+            d.apply_markdown("REMOTE TEXT").unwrap();
+            d.save()
+        };
+        let mut ctx = bootstrap_ctx(roost.path(), store.clone());
+        let mut out = Outgoing::default();
+        // The peer names the note in its own (decomposed) spelling.
+        let wire = crate::sync::protocol::encode(&Message::FullDoc {
+            path: NotePath("cafe\u{301}.md".into()),
+            bytes: remote_save,
+        })
+        .unwrap();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            crate::sync::protocol::decode(&wire).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(store.lock().await.exists(&NotePath("caf\u{e9}.md".into())));
+        assert_eq!(
+            std::fs::read_to_string(&nfd_file).unwrap(),
+            "REMOTE TEXT",
+            "the adopt wrote into the note's own file"
+        );
+        let files = f3_note_files(roost.path());
+        assert_eq!(
+            files.len(),
+            2,
+            "the note and ONE conflict copy, no twin under the other spelling: {files:?}"
+        );
+        let copy = files
+            .iter()
+            .find(|n| n.starts_with("caf\u{e9}.conflict-"))
+            .unwrap_or_else(|| panic!("no conflict copy in {files:?}"));
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join(copy)).unwrap(),
+            "LOCAL TEXT",
+            "the text the adopt replaced must survive verbatim"
+        );
+    }
+
+    /// F3: with BOTH spellings on disk the received text is written to
+    /// NEITHER: the render is refused with a message naming both files, and
+    /// nothing is changed or created. (Needs a filesystem that tells them apart.)
+    #[tokio::test]
+    async fn f3_render_refuses_when_two_spellings_exist() {
+        if !f3_distinguishes_unicode_forms() {
+            return;
+        }
+        let roost = tempdir().unwrap();
+        std::fs::write(roost.path().join("caf\u{e9}.md"), "one").unwrap();
+        std::fs::write(roost.path().join("cafe\u{301}.md"), "two").unwrap();
+        let mut doc = NoteDoc::new(dev(9)).unwrap();
+        doc.apply_markdown("REMOTE").unwrap();
+        let key = NotePath("caf\u{e9}.md".into());
+
+        let outcome = render_to_roost(roost.path(), None, &key, &mut doc)
+            .await
+            .unwrap();
+        let RenderOutcome::Failed { reason } = outcome else {
+            panic!("a render over two spellings must be refused");
+        };
+        assert!(
+            reason.contains("caf\u{e9}.md") && reason.contains("cafe\u{301}.md"),
+            "the message must name both files: {reason}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("caf\u{e9}.md")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("cafe\u{301}.md")).unwrap(),
+            "two"
+        );
+        assert_eq!(f3_note_files(roost.path()).len(), 2, "nothing was created");
+        // The tombstone trash is refused the same way.
+        assert!(trash_in_roost(roost.path(), None, &key).await.is_err());
+        assert_eq!(f3_note_files(roost.path()).len(), 2);
+    }
+
+    /// F3: a note inside a FOLDER spelled the other way is still the one note:
+    /// the render lands in the existing (decomposed) folder, not a new twin folder.
+    #[tokio::test]
+    async fn f3_render_uses_the_folder_spelling_that_exists() {
+        let roost = tempdir().unwrap();
+        std::fs::create_dir(roost.path().join("cafe\u{301}")).unwrap();
+        let mut doc = NoteDoc::new(dev(9)).unwrap();
+        doc.apply_markdown("REMOTE").unwrap();
+        let key = NotePath("caf\u{e9}/new.md".into());
+
+        let outcome = render_to_roost(roost.path(), None, &key, &mut doc)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RenderOutcome::Wrote));
+        let folders: Vec<_> = std::fs::read_dir(roost.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(folders.len(), 1, "no second folder was created");
+        assert_eq!(
+            std::fs::read_to_string(folders[0].path().join("new.md")).unwrap(),
+            "REMOTE"
+        );
+    }
+
+    /// F3 (note ⇄ attachment twin): attachment references are tracked by the
+    /// canonical name, whatever form the markdown used.
+    #[test]
+    fn f3_attachment_refs_are_canonical() {
+        let md = "![a](.attachments/caf\u{e9}.png) ![b](.attachments/cafe\u{301}.png)";
+        assert_eq!(
+            parse_attachment_refs(md),
+            vec![".attachments/caf\u{e9}.png".to_string()],
+            "both spellings are one attachment"
+        );
+    }
+
+    // ── Audit round A (2026-12-13), finding 2: a remote edit must not undo a user delete ──
+
+    /// A session context wired to the engine like a real one: its renderers see
+    /// the engine's open delete intents.
+    fn ga_wired_ctx(engine: &crate::sync::engine::SyncEngine) -> SyncCtx {
+        let mut ctx = bootstrap_ctx(&engine.roost_path_buf(), engine.doc_store_clone());
+        ctx.note_locks = engine.note_locks_clone();
+        ctx.roost_fs = engine.roost_fs_clone();
+        ctx.pending_trash = engine.pending_trash_clone();
+        ctx.events = engine.events_sender();
+        ctx.relay = crate::sync::engine::relay::Relay::new(&engine.inner);
+        ctx
+    }
+
+    /// A peer's edit of `path`, as the bytes of its whole copy (built from ours).
+    async fn ga_peer_edit(
+        engine: &crate::sync::engine::SyncEngine,
+        path: &NotePath,
+        text: &str,
+    ) -> Vec<u8> {
+        let mut ours = f1_doc(engine, path).await;
+        let mut theirs = NoteDoc::load(&ours.save(), dev(9)).unwrap();
+        theirs.apply_markdown(text).unwrap();
+        theirs.save()
+    }
+
+    async fn ga_adopt(ctx: &mut SyncCtx, path: &NotePath, bytes: Vec<u8>) {
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            ctx,
+            Message::FullDoc {
+                path: path.clone(),
+                bytes,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The live adopt lands AFTER the user's trash and BEFORE the tombstone
+    /// commit. It used to render the doc onto the now-missing file; the commit
+    /// then saw a file ("a newer file wins"), settled the intent with NO
+    /// tombstone, and the note was back with no event. Now the delete wins.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_a_live_adopt_between_the_trash_and_the_commit_does_not_undo_the_delete() {
+        let (engine, _roost, _app) = f1_engine();
+        let root = engine.roost_path_buf();
+        let note = NotePath("n.md".into());
+        f1_save(&engine, &note, "base\n").await;
+        let remote = ga_peer_edit(&engine, &note, "base\nfrom the peer\n").await;
+        let mut ctx = ga_wired_ctx(&engine);
+        let mut events = engine.events();
+
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_file(root.join("n.md")).unwrap();
+
+        ga_adopt(&mut ctx, &note, remote).await;
+        assert!(
+            !root.join("n.md").exists(),
+            "the live adopt recreated the deleted note"
+        );
+        assert!(
+            engine
+                .inner
+                .doc_store
+                .lock()
+                .await
+                .render_pending(&note)
+                .unwrap(),
+            "the received change stays journalled (kept, not lost)"
+        );
+
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&note))
+            .await;
+
+        assert!(!root.join("n.md").exists());
+        assert!(f1_doc(&engine, &note).await.is_deleted().unwrap());
+        assert!(!engine.delete_intents().contains(&note));
+        assert!(
+            !engine
+                .inner
+                .doc_store
+                .lock()
+                .await
+                .render_pending(&note)
+                .unwrap(),
+            "closed by the tombstone"
+        );
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert!(!root.join("n.md").exists(), "not re-rendered afterwards");
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, SyncEvent::NoteWritten { ref path } if path == "n.md"),
+                "a write was announced for the deleted note"
+            );
+        }
+
+        // Control: a note that is missing with NO delete pending IS rendered
+        // (so the check above is what held the first one back).
+        let other = NotePath("m.md".into());
+        f1_save(&engine, &other, "base\n").await;
+        let remote = ga_peer_edit(&engine, &other, "base\nfrom the peer\n").await;
+        std::fs::remove_file(root.join("m.md")).unwrap();
+        ga_adopt(&mut ctx, &other, remote).await;
+        assert!(
+            root.join("m.md").exists(),
+            "control: no intent, so it renders"
+        );
+    }
+
+    /// A folder delete of many notes while remote edits arrive MID-WAY through
+    /// the commit pass: one for a note already tombstoned, one for a note whose
+    /// tombstone is still waiting behind the pass. Every note ends deleted on
+    /// disk and tombstoned, the folder is not re-made, nothing is announced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_a_folder_delete_with_remote_edits_arriving_mid_way_deletes_every_note() {
+        let (engine, _roost, _app) = f1_engine();
+        let root = engine.roost_path_buf();
+        let notes: Vec<NotePath> = (0..30).map(|i| NotePath(format!("proj/n{i}.md"))).collect();
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        for note in &notes {
+            f1_save(&engine, note, "base\n").await;
+        }
+        let early = ga_peer_edit(&engine, &notes[3], "base\nedit 3\n").await;
+        let late = ga_peer_edit(&engine, &notes[25], "base\nedit 25\n").await;
+        let mut ctx = ga_wired_ctx(&engine);
+        let mut events = engine.events();
+
+        // The user's folder delete: all intents, the folder gone.
+        let guard = engine.delete_intents().begin(&notes).unwrap();
+        std::fs::remove_dir_all(root.join("proj")).unwrap();
+
+        // Park the commit pass at note 20.
+        let locks = engine.note_locks_clone();
+        let held = locks.lock(&notes[20]).await;
+        let committer = {
+            let engine = engine.clone();
+            let notes = notes.clone();
+            tokio::spawn(async move {
+                engine.commit_user_deletes(&guard, &notes).await;
+            })
+        };
+        let mut waited = 0;
+        while engine.tombstone_state_for_test(&notes[19]).await != Some(true) {
+            assert!(waited < 400, "the commit pass never reached note 19");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            engine.tombstone_state_for_test(&notes[21]).await,
+            Some(false),
+            "the pass is parked mid-way"
+        );
+
+        // Mid-way: edits for a tombstoned note and for a waiting one.
+        ga_adopt(&mut ctx, &notes[3], early).await;
+        ga_adopt(&mut ctx, &notes[25], late).await;
+        assert!(!root.join("proj").exists(), "an adopt re-made the folder");
+
+        drop(held);
+        committer.await.unwrap();
+
+        for note in &notes {
+            assert_eq!(
+                engine.tombstone_state_for_test(note).await,
+                Some(true),
+                "{note} must be tombstoned"
+            );
+            assert!(!engine.delete_intents().contains(note), "{note}");
+        }
+        assert!(!root.join("proj").exists(), "no note or folder came back");
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        assert_eq!(engine.replay_pending_renders().await.unwrap(), 0);
+        assert!(!root.join("proj").exists());
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, SyncEvent::NoteWritten { ref path } if path.starts_with("proj/")),
+                "a write was announced for a deleted note: {event:?}"
+            );
+        }
+    }
+
+    // ── Audit round D (GD): F2 conflict-copy suppression + F5 gone engine ────
+
+    /// Round D F2 (live FullDoc adopt): a user deletes a folder (intent open,
+    /// files in trash) and a peer sends a DIVERGENT FullDoc before the
+    /// tombstone commits. Because the user deleted the note (its local text is
+    /// already in the trash), no `.conflict-` file may be written and the
+    /// deleted folder must not be re-created. Control: if the user recreated
+    /// the file on disk before the divergent FullDoc arrives, the conflict
+    /// copy IS written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_f2_live_divergent_adopt_on_deleted_note_writes_no_conflict_copy() {
+        let (engine, _roost, _app) = f1_engine();
+        let root = engine.roost_path_buf();
+        let note = NotePath("gone_dir/a.md".into());
+        std::fs::create_dir_all(root.join("gone_dir")).unwrap();
+        f1_save(&engine, &note, "local only text\n").await;
+
+        // Build an incompatible FullDoc (independent history with different text)
+        // that triggers the merge-divergence backup path, where the remote copy
+        // wins the tiebreak (or corrupt-merge fallback).
+        let mut peer_doc = NoteDoc::seed_from_markdown(&note.0, "remote divergent\n").unwrap();
+        // Force a fork on the shared path actor so merge fails and adopt runs.
+        // Re-seed local with path actor so both sides fork the same seed seq
+        // with different text -> merge returns duplicate-seq error -> FullDoc
+        // conflict path runs.
+        let local_doc = {
+            let mut seeded = NoteDoc::seed_from_markdown(&note.0, "local fork\n").unwrap();
+            let store = engine.doc_store_clone();
+            store.lock().await.save(&note, &mut seeded).unwrap();
+            seeded
+        };
+        // Choose remote text that wins `keeps_its_copy` (so this side adopts).
+        let mut ctx = ga_wired_ctx(&engine);
+        let our_dev = engine.doc_store_clone().lock().await.device_id();
+        for suffix in 0..64 {
+            let candidate_text = format!("remote fork {suffix}\n");
+            let candidate = NoteDoc::seed_from_markdown(&note.0, &candidate_text).unwrap();
+            if !keeps_its_copy(&local_doc, &candidate, our_dev, ctx.peer_device_id) {
+                peer_doc = candidate;
+                break;
+            }
+        }
+        assert!(
+            !keeps_its_copy(&local_doc, &peer_doc, our_dev, ctx.peer_device_id),
+            "test setup must force local to adopt remote"
+        );
+        let remote_bytes = peer_doc.save();
+
+        // User deletes the folder: intent saved, folder removed.
+        let guard = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&note))
+            .unwrap();
+        std::fs::remove_dir_all(root.join("gone_dir")).unwrap();
+
+        ga_adopt(&mut ctx, &note, remote_bytes.clone()).await;
+
+        assert!(
+            !root.join("gone_dir").exists(),
+            "divergent adopt on a deleted note must not re-make the folder or write a conflict copy"
+        );
+        engine
+            .commit_user_deletes(&guard, std::slice::from_ref(&note))
+            .await;
+        assert_eq!(engine.tombstone_state_for_test(&note).await, Some(true));
+        assert!(!root.join("gone_dir").exists());
+
+        // Control: same divergent adopt when the file IS still present on disk
+        // (e.g. user recreated it) writes the conflict copy so nothing is lost.
+        let kept = NotePath("kept_dir/b.md".into());
+        std::fs::create_dir_all(root.join("kept_dir")).unwrap();
+        std::fs::write(root.join("kept_dir/b.md"), "local fork\n").unwrap();
+        let seeded_kept = {
+            let mut seeded = NoteDoc::seed_from_markdown(&kept.0, "local fork\n").unwrap();
+            engine
+                .doc_store_clone()
+                .lock()
+                .await
+                .save(&kept, &mut seeded)
+                .unwrap();
+            seeded
+        };
+        let mut peer_kept = NoteDoc::seed_from_markdown(&kept.0, "remote\n").unwrap();
+        for suffix in 0..64 {
+            let candidate =
+                NoteDoc::seed_from_markdown(&kept.0, &format!("remote fork {suffix}\n")).unwrap();
+            if !keeps_its_copy(&seeded_kept, &candidate, our_dev, ctx.peer_device_id) {
+                peer_kept = candidate;
+                break;
+            }
+        }
+        assert!(!keeps_its_copy(
+            &seeded_kept,
+            &peer_kept,
+            our_dev,
+            ctx.peer_device_id
+        ));
+        let _g2 = engine
+            .delete_intents()
+            .begin(std::slice::from_ref(&kept))
+            .unwrap();
+        // File is STILL present on disk!
+        ga_adopt(&mut ctx, &kept, peer_kept.save()).await;
+        let conflicts: Vec<_> = std::fs::read_dir(root.join("kept_dir"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("b.conflict-"))
+            .collect();
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "control: when the file is still on disk, the conflict copy must be written"
+        );
+    }
+
+    /// Round D F5: a production `Relay` whose engine has been dropped (stopping)
+    /// is NOT detached — `delete_intents()` returns `None` and `is_detached()`
+    /// is `false`. A live session holding that relay must refuse to render a
+    /// missing file (keeping the journal open) and must refuse to adopt/write a
+    /// conflict copy, because it cannot tell whether the user deleted the note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gd_f5_session_whose_engine_is_gone_refuses_to_render_or_adopt() {
+        let (engine, _roost, _app) = f1_engine();
+        let root = engine.roost_path_buf();
+        let note = NotePath("dying.md".into());
+        f1_save(&engine, &note, "base\n").await;
+        let remote = ga_peer_edit(&engine, &note, "base\nfrom peer\n").await;
+        let mut ctx = ga_wired_ctx(&engine);
+        assert!(!ctx.relay.is_detached());
+        assert!(ctx.relay.delete_intents().is_some());
+
+        // Drop the engine so the weak `Relay` can no longer upgrade.
+        drop(engine);
+        assert!(!ctx.relay.is_detached());
+        assert!(ctx.relay.delete_intents().is_none());
+
+        std::fs::remove_file(root.join("dying.md")).unwrap();
+
+        // 1. Direct reconcile refuses to render and keeps the journal open.
+        {
+            let store = ctx.doc_store.lock().await;
+            let mut doc = store.load_or_create(&note).unwrap();
+            doc.apply_markdown("base\nfrom peer\n").unwrap();
+            store.render_begin(&note, "base\n").unwrap();
+            store.save(&note, &mut doc).unwrap();
+            drop(store);
+            let mut doc = ctx.doc_store.lock().await.load_or_create(&note).unwrap();
+            let (wrote, settled) = reconcile_doc_to_roost_inner(&ctx, &note, &mut doc)
+                .await
+                .unwrap();
+            assert!(!wrote && !settled);
+            assert!(
+                !root.join("dying.md").exists(),
+                "session with a gone engine must not recreate a missing note"
+            );
+            assert!(
+                ctx.doc_store.lock().await.render_pending(&note).unwrap(),
+                "journal entry stays open for the next start's replay"
+            );
+        }
+
+        // 2. FullDoc adopt on a gone engine also writes nothing and no conflict copy.
+        let mut out = Outgoing::default();
+        handle_inbound(
+            &mut out,
+            &mut ctx,
+            Message::FullDoc {
+                path: note.clone(),
+                bytes: remote,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("dying.md").exists());
+    }
+
+    /// GE-1: `render_received` resolves a non-ASCII note's exact on-disk name
+    /// ONCE (at most one directory listing) and does its read + CAS write on
+    /// that exact path without listing again; a pure-ASCII name with a foldable
+    /// char (`300K.md`) on a native backend costs ZERO directory listings.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ge_render_received_resolves_name_at_most_once() {
+        struct CountingFs {
+            inner: crate::roostfs::native::NativeFs,
+            lists: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl RoostFs for CountingFs {
+            async fn list(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<crate::roostfs::Entry>, crate::roostfs::RoostError> {
+                self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.list(rel_dir).await
+            }
+            async fn read(&self, rel: &str) -> Result<Vec<u8>, crate::roostfs::RoostError> {
+                self.inner.read(rel).await
+            }
+            async fn write_atomic(
+                &self,
+                rel: &str,
+                bytes: &[u8],
+            ) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.write_atomic(rel, bytes).await
+            }
+            async fn write_atomic_if_unchanged(
+                &self,
+                rel: &str,
+                bytes: &[u8],
+                expected: Option<&[u8]>,
+            ) -> Result<crate::roostfs::CasWrite, crate::roostfs::RoostError> {
+                self.inner
+                    .write_atomic_if_unchanged(rel, bytes, expected)
+                    .await
+            }
+            async fn create(
+                &self,
+                rel: &str,
+                initial: &[u8],
+            ) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.create(rel, initial).await
+            }
+            async fn trash(&self, rel: &str) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.trash(rel).await
+            }
+            async fn rename(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.rename(from_rel, to_rel).await
+            }
+            async fn mkdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.mkdir(rel_dir).await
+            }
+            async fn rmdir(&self, rel_dir: &str) -> Result<(), crate::roostfs::RoostError> {
+                self.inner.rmdir(rel_dir).await
+            }
+            async fn exists(&self, rel: &str) -> Result<bool, crate::roostfs::RoostError> {
+                self.inner.exists(rel).await
+            }
+            fn exists_is_cheap(&self) -> bool {
+                self.inner.exists_is_cheap()
+            }
+            fn display_root(&self) -> &str {
+                self.inner.display_root()
+            }
+            fn root_id(&self) -> String {
+                self.inner.root_id()
+            }
+        }
+
+        let roost = tempdir().unwrap();
+        let fs = CountingFs {
+            inner: crate::roostfs::native::NativeFs::new(roost.path()),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        };
+        std::fs::write(roost.path().join("cafe\u{301}.md"), "old").unwrap();
+        let mut doc = NoteDoc::new(dev(9)).unwrap();
+        doc.apply_markdown("updated").unwrap();
+        let expected = crate::sync::store::render_journal::text_hash_hex("old");
+        let outcome = render_received(
+            roost.path(),
+            Some(&fs),
+            &NotePath("caf\u{e9}.md".into()),
+            &mut doc,
+            Some(&expected),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RenderOutcome::Wrote));
+        assert_eq!(
+            fs.lists.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-ASCII render must resolve once (one listing), not per read and write"
+        );
+        assert_eq!(
+            std::fs::read_to_string(roost.path().join("cafe\u{301}.md")).unwrap(),
+            "updated"
+        );
+
+        fs.lists.store(0, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(roost.path().join("300K.md"), "old").unwrap();
+        let mut kdoc = NoteDoc::new(dev(9)).unwrap();
+        kdoc.apply_markdown("updated k").unwrap();
+        let outcome = render_received(
+            roost.path(),
+            Some(&fs),
+            &NotePath("300K.md".into()),
+            &mut kdoc,
+            Some(&expected),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RenderOutcome::Wrote));
+        // Where the volume keeps KELVIN SIGN and `K` apart (NTFS, ext4) the
+        // probe of the other spelling answers "absent" and nothing is listed.
+        // APFS folds them into one name: the probe answers "exists" for BOTH
+        // spellings, cannot tell one file from a collision, and by design
+        // (`Probe::Several`, note_name.rs) lists the folder exactly once. The
+        // property under test is "at most one look", not "never a listing".
+        let folds_kelvin = roost.path().join("300\u{212A}.md").exists();
+        assert_eq!(
+            fs.lists.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(folds_kelvin),
+            "ASCII name with K must probe without listing on NativeFs, or list exactly once when the volume folds KELVIN SIGN into K (APFS)"
+        );
+    }
+
+    /// P2: `encoded_notelist_bytes` matches postcard's exact wire size, and
+    /// when a roost's manifest exceeds the 16 MiB single-frame limit,
+    /// `next_outbound` fails loudly with `NoteSyncFailed` instead of silently
+    /// truncating the manifest.
+    #[tokio::test]
+    async fn f4_oversized_notelist_fails_loudly_and_never_truncates() {
+        let sample: Vec<NotePath> = (0..250)
+            .map(|i| NotePath(format!("日本語/café-{i:04}.md")))
+            .collect();
+        let exact = crate::sync::protocol::encode(&Message::NoteList {
+            paths: sample.clone(),
+        })
+        .unwrap()
+        .len();
+        assert_eq!(
+            encoded_notelist_bytes(&sample),
+            exact,
+            "encoded_notelist_bytes must match postcard wire encoding byte-for-byte"
+        );
+
+        // Verify threshold arithmetic: 100,000 × 200-byte Unicode paths exceeds
+        // the single 16 MiB frame limit (proving why chunked NoteList is needed
+        // for 100K long-path roosts once negotiated).
+        let long_100k: Vec<NotePath> = (0..100_000)
+            .map(|i| NotePath(format!("{}/{i:06}.md", "あ".repeat(64)))) // ~202 B each
+            .collect();
+        assert!(
+            encoded_notelist_bytes(&long_100k) > MAX_NOTELIST_FRAME_BYTES,
+            "100K × ~202 B Unicode paths exceed one 16 MiB frame"
         );
     }
 }

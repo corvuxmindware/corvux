@@ -1,4 +1,5 @@
 import { Show, For, onMount, onCleanup } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 
 export interface MenuItem {
   label: string;
@@ -17,6 +18,8 @@ interface ContextMenuProps {
 
 export default function ContextMenu(props: ContextMenuProps) {
   let menuRef!: HTMLDivElement;
+
+  createAndroidBackClose(() => true, () => props.onClose());
 
   onMount(() => {
     // Close on click outside or Escape.

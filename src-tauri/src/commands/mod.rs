@@ -1,6 +1,12 @@
+// "Corvux skill" — installs the bundled skill into Claude Code's and the shared
+// Agent Skills (Codex, Cursor) user folders. Writes outside the roost.
+pub mod agent_skill;
 pub mod ai;
 pub mod attachments;
 pub mod daily_note;
+// Finding 2 (2026-12-13): the durable-intent flow every note delete / move-away
+// runs through (see the module docs). Private: only `files.rs` uses it.
+mod delete_flow;
 pub mod edit_history;
 pub mod files;
 pub mod frontmatter_tasks;

@@ -47,6 +47,23 @@ impl Default for RoostFsState {
 }
 
 impl RoostFsState {
+    /// The installed backend, but only while it still serves `roost_path`.
+    ///
+    /// For background work that waits (a timer, a delayed start): fetch the
+    /// backend for each pass with this instead of holding an `Arc` across the
+    /// wait. On desktop the backend owns the roost's OS lock, so a clone held
+    /// through a roost switch kept the old roost locked, and switching back
+    /// failed with "Roost is already open in another Corvux instance"
+    /// (security review of the periodic heal, 2026-12-13).
+    pub async fn current_for(&self, roost_path: &str) -> Option<Arc<dyn RoostFs>> {
+        let backend = self.current().await?;
+        crate::commands::roost::same_roost_root(
+            backend.root_id().as_str(),
+            std::path::Path::new(roost_path),
+        )
+        .then_some(backend)
+    }
+
     pub async fn current(&self) -> Option<Arc<dyn RoostFs>> {
         self.backend.lock().await.clone()
     }
@@ -97,12 +114,19 @@ impl RoostFsState {
         self.generation() == generation
     }
 
+    /// The mutation-lane key of a note: the canonical (NFC) identity sync uses
+    /// (`NotePath::canonical`), case-folded for case-insensitive volumes. One
+    /// definition, so a note's command lane and its sync lock agree on what "the
+    /// same note" means (F3: this used to key by the raw spelling, a third
+    /// identity next to the DocStore's and the note lock's).
+    fn lane_key(rel: &str) -> String {
+        let folded =
+            crate::sync::protocol::canonical_note_str(&rel.replace('\\', "/")).to_lowercase();
+        crate::sync::protocol::canonical_note_str(&folded).into_owned()
+    }
+
     pub(crate) async fn lock_note(&self, rel: &str) -> OwnedMutexGuard<()> {
-        let key = format!(
-            "{}:{}",
-            self.generation(),
-            rel.replace('\\', "/").to_lowercase()
-        );
+        let key = format!("{}:{}", self.generation(), Self::lane_key(rel));
         let lock = {
             let mut locks = match self.mutation_locks.lock() {
                 Ok(guard) => guard,
@@ -125,8 +149,8 @@ impl RoostFsState {
         first: &str,
         second: &str,
     ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
-        let first_key = first.replace('\\', "/").to_lowercase();
-        let second_key = second.replace('\\', "/").to_lowercase();
+        let first_key = Self::lane_key(first);
+        let second_key = Self::lane_key(second);
         if first_key == second_key {
             return (self.lock_note(first).await, None);
         }
@@ -179,7 +203,7 @@ pub struct FileEntry {
 ///      properly would require `GetLongPathNameW` per call. Document
 ///      and accept; revisit if a real attacker path materialises.
 pub(crate) fn to_rel(abs: &str, root: &str) -> Option<String> {
-    use unicode_normalization::UnicodeNormalization;
+    use crate::sync::protocol::canonical_note_str;
 
     // (2) Reject device-namespace / long-path prefixes outright. We
     // can't safely strip them: `\\?\C:\Roost` and `C:\Roost` resolve to
@@ -196,30 +220,56 @@ pub(crate) fn to_rel(abs: &str, root: &str) -> Option<String> {
         return None;
     }
 
-    // (1) NFC then forward-slash normalize. Order matters: combining
-    // characters can sit alongside separators in user-created folder
-    // names, so do the unicode pass first.
-    let abs_n: String = abs.nfc().collect::<String>().replace('\\', "/");
-    let normalized_root = root.nfc().collect::<String>().replace('\\', "/");
-    let root_n = if normalized_root == "/" {
-        normalized_root.as_str()
+    // (1) Normalize separators to `/`, compare ONLY the root prefix in NFC
+    // (AUDIT-044: macOS NFD vs Windows NFC roost roots still match), and
+    // preserve the EXACT Unicode code points of the relative tail so an NFD
+    // note on NTFS/Linux opens, edits, renames and deletes its own file —
+    // never `NotFound` and never the wrong twin during a Unicode collision.
+    // ASCII `/` (U+002F) never composes or decomposes in NFC, so splitting on
+    // `/` before NFC produces the exact same path segments as NFC-before-split.
+    let abs_slash = abs.replace('\\', "/");
+    let root_slash = root.replace('\\', "/");
+    let root_trimmed = if root_slash == "/" {
+        root_slash.as_str()
     } else {
-        normalized_root.trim_end_matches('/')
+        root_slash.trim_end_matches('/')
     };
-    if root_n.is_empty() {
+    if root_trimmed.is_empty() {
         return None;
     }
+    if root_trimmed == "/" {
+        return if abs_slash == "/" {
+            Some(String::new())
+        } else {
+            abs_slash.strip_prefix('/').map(ToString::to_string)
+        };
+    }
 
-    if abs_n == root_n {
-        return Some(String::new());
+    let mut pos = 0usize;
+    let mut root_iter = root_trimmed.split('/').peekable();
+    while let Some(root_seg) = root_iter.next() {
+        let rem = &abs_slash[pos..];
+        let seg_end = rem.find('/').unwrap_or(rem.len());
+        let abs_seg = &rem[..seg_end];
+        if abs_seg != root_seg && canonical_note_str(abs_seg) != canonical_note_str(root_seg) {
+            return None;
+        }
+        pos += seg_end;
+        if root_iter.peek().is_some() {
+            if abs_slash.as_bytes().get(pos) != Some(&b'/') {
+                return None;
+            }
+            pos += 1;
+        }
     }
-    if root_n == "/" {
-        return abs_n.strip_prefix('/').map(ToString::to_string);
+
+    if pos == abs_slash.len() {
+        Some(String::new())
+    } else if abs_slash.as_bytes().get(pos) == Some(&b'/') {
+        Some(abs_slash[pos + 1..].to_string())
+    } else {
+        None
     }
-    abs_n
-        .strip_prefix(root_n)
-        .and_then(|tail| tail.strip_prefix('/'))
-        .map(ToString::to_string)
 }
 
 #[tauri::command]
@@ -365,15 +415,17 @@ pub(super) async fn write_file_internal(
 
     // Read current content for the edit-history diff and the change
     // detection below. If the file doesn't exist yet, treat the prior
-    // state as empty — the recorded event then has intent="create". Read
-    // failure on an existing file is non-fatal: we proceed with the write
-    // but record an empty before-snapshot rather than refuse the save.
-    let read = backend.read(&rel).await;
-    let existed = read.is_ok();
-    let before = match read {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
-        Err(_) => String::new(),
+    // state as empty — the recorded event then has intent="create". Only
+    // "not found" means absent (W9): any other read failure refuses the save
+    // (the write below replaces only what was read, and nothing was), so the
+    // editor keeps the text and the user can retry.
+    let (existed, before_bytes) = match backend.read(&rel).await {
+        Ok(bytes) => (true, bytes),
+        Err(crate::roostfs::RoostError::NotFound(_)) => (false, Vec::new()),
+        Err(e) => return Err(format!("Couldn't read {rel} before saving: {e}")),
     };
+    // The write checks the exact bytes read; the history diff uses text.
+    let before = String::from_utf8_lossy(&before_bytes).into_owned();
     let is_create = before.is_empty();
 
     match classify_write(existed, &before, content, base_hash) {
@@ -391,20 +443,29 @@ pub(super) async fn write_file_internal(
         WriteDecision::Proceed => {}
     }
 
-    backend
-        .write_atomic(&rel, content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write {rel}: {e}"))?;
+    // Written only over the text read above, and handed to sync in the same
+    // step: with sync running, under the sync engine's lock for this note,
+    // after checking the synced note still matches what the editor loaded
+    // (EDT-1 extended to received changes — `write_note_checked`).
+    if !write_note_checked(
+        &backend,
+        Some(sync_state.inner()),
+        &rel,
+        existed.then_some(before_bytes.as_slice()),
+        content,
+    )
+    .await?
+    {
+        return Err(format!(
+            "{SAVE_CONFLICT_PREFIX}: '{path}' changed since you opened it (on another device or in another app). \
+             Reload to merge the other change — saving now would overwrite it."
+        ));
+    }
 
     // Record the edit event. Best-effort — a missed history row is
     // recoverable (markdown is the source of truth); failing the user's
     // save because of a graph hiccup is not.
     record_write_event(db_state, path, &before, content, is_create);
-
-    // Notify the sync engine if it's running. See `notify_sync_local_write`
-    // for why every note-write path must route through this rather than lean
-    // on the file watcher (which is dead on Android SAF roosts).
-    notify_sync_local_write(sync_state.inner(), &rel, content).await;
 
     Ok(WriteOutcome::Written)
 }
@@ -445,11 +506,122 @@ pub(super) async fn notify_sync_local_write(
     if let Some(engine) = engine {
         engine
             .notify_local_write(
-                crate::sync::protocol::NotePath(rel.replace('\\', "/")),
+                crate::sync::protocol::NotePath::canonical(rel.replace('\\', "/")),
                 content.to_string(),
             )
             .await;
     }
+}
+
+/// Write `after` over a note that held `before` when the caller read it
+/// (`None` = it didn't exist). Returns `Ok(true)` when written (and handed to
+/// sync), `Ok(false)` when the note changed since that read: nothing was
+/// written; read again and recompute, or tell the user.
+///
+/// Every command that edits a note's text writes through this (sync
+/// simulation follow-up, 2026-12-12). A plain "read, change, write, then tell
+/// sync" overwrote a change from another device that was written to the file
+/// in between, and the commit then removed that change on every device. With
+/// sync running this goes through [`SyncEngine::save_from_editor`]: the check,
+/// the write and the commit happen under the sync engine's lock for the note,
+/// and the write replaces only what the check read. Without sync the write is
+/// still compare-and-swap, so another program's write isn't lost either.
+/// The caller holds the note's mutation lane (`RoostFsState::lock_note`).
+///
+/// [`SyncEngine::save_from_editor`]: crate::sync::engine::SyncEngine::save_from_editor
+pub(crate) async fn write_note_checked(
+    backend: &Arc<dyn RoostFs>,
+    sync_state: Option<&super::sync::SyncEngineState>,
+    rel: &str,
+    before: Option<&[u8]>,
+    after: &str,
+) -> Result<bool, String> {
+    let note = crate::sync::protocol::NotePath::canonical(rel.replace('\\', "/"));
+    let expected = before;
+    let engine = match sync_state {
+        Some(sync) if crate::roostfs::walk::is_markdown_name(rel) => {
+            sync.engine.lock().await.as_ref().cloned()
+        }
+        _ => None,
+    };
+    if let Some(engine) = engine {
+        let base = crate::sync::store::render_journal::bytes_hash_hex(before.unwrap_or(b""));
+        let write = |on_disk: Option<Vec<u8>>| async move {
+            // Only over exactly what the caller read.
+            if on_disk.as_deref() != expected {
+                return Ok(crate::roostfs::CasWrite::Refused);
+            }
+            backend
+                .write_atomic_if_unchanged(rel, after.as_bytes(), on_disk.as_deref())
+                .await
+                .map_err(|e| format!("Failed to write {rel}: {e}"))
+        };
+        match engine
+            .save_from_editor(note.clone(), after.to_string(), Some(&base), write)
+            .await?
+        {
+            crate::sync::engine::EditorSave::Saved => return Ok(true),
+            crate::sync::engine::EditorSave::WrittenNotSynced => {
+                if let Some(sync) = sync_state {
+                    notify_sync_local_write(sync, rel, after).await;
+                }
+                return Ok(true);
+            }
+            crate::sync::engine::EditorSave::Conflict => {
+                // A received change may be waiting for its file: write it
+                // out so the caller's next read sees it.
+                engine.settle_pending_render(&note).await;
+                return Ok(false);
+            }
+            crate::sync::engine::EditorSave::NotSyncing => {}
+        }
+    }
+    match backend
+        .write_atomic_if_unchanged(rel, after.as_bytes(), expected)
+        .await
+        .map_err(|e| format!("Failed to write {rel}: {e}"))?
+    {
+        crate::roostfs::CasWrite::Written => {}
+        crate::roostfs::CasWrite::Refused => return Ok(false),
+        crate::roostfs::CasWrite::ReplacedOther { bytes, kept_as } => {
+            if !crate::sync::engine::peer::keep_replaced_bytes(
+                std::path::Path::new(backend.display_root()),
+                Some(backend.as_ref()),
+                &note,
+                &bytes,
+                kept_as.as_deref(),
+                None,
+            )
+            .await
+            {
+                // Nothing else holds that text: say so (no sync event here).
+                return Err(format!(
+                    "Saved {rel}, but another app's version written at the same moment could not be kept as a copy"
+                ));
+            }
+        }
+    }
+    if let Some(sync) = sync_state {
+        notify_sync_local_write(sync, rel, after).await;
+    }
+    Ok(true)
+}
+
+/// Create the folders above `rel` through the backend (idempotent).
+async fn create_parent_dirs(backend: &Arc<dyn RoostFs>, rel: &str) -> Result<(), String> {
+    let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    let mut current = String::new();
+    for segment in parent.split('/').filter(|part| !part.is_empty()) {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(segment);
+        match backend.mkdir(&current).await {
+            Ok(()) | Err(crate::roostfs::RoostError::AlreadyExists(_)) => {}
+            Err(e) => return Err(format!("create directory {current}: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// Create a note iff it is still absent while holding the shared per-note
@@ -472,28 +644,18 @@ pub(crate) async fn create_roost_note_synced<R: tauri::Runtime>(
     if !state.is_generation_current(generation) {
         return Err("Roost changed before the create could commit".to_string());
     }
-    let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-    let mut current = String::new();
-    for segment in parent.split('/').filter(|part| !part.is_empty()) {
-        if !current.is_empty() {
-            current.push('/');
-        }
-        current.push_str(segment);
-        match backend.mkdir(&current).await {
-            Ok(()) | Err(crate::roostfs::RoostError::AlreadyExists(_)) => {}
-            Err(e) => return Err(format!("create directory {current}: {e}")),
-        }
-    }
-    match backend.create(rel, content.as_bytes()).await {
-        Ok(()) => {
-            if let Some(sync) = app.try_state::<super::sync::SyncEngineState>() {
-                notify_sync_local_write(sync.inner(), rel, content).await;
-            }
-            Ok(true)
-        }
-        Err(crate::roostfs::RoostError::AlreadyExists(_)) => Ok(false),
-        Err(e) => Err(format!("create {rel}: {e}")),
-    }
+    create_parent_dirs(&backend, rel).await?;
+    // Created only if still absent; `false` = another writer (or a synced
+    // copy from another device) got there first.
+    let sync = app.try_state::<super::sync::SyncEngineState>();
+    write_note_checked(
+        &backend,
+        sync.as_ref().map(|s| s.inner()),
+        rel,
+        None,
+        content,
+    )
+    .await
 }
 
 /// Atomically read-modify-write one UTF-8 note under the same per-note lane
@@ -552,63 +714,163 @@ where
     }
     let before = match backend.read(rel).await {
         Ok(bytes) => {
-            String::from_utf8(bytes).map_err(|e| format!("File not UTF-8 ({rel}): {e}"))?
+            Some(String::from_utf8(bytes).map_err(|e| format!("File not UTF-8 ({rel}): {e}"))?)
         }
-        Err(crate::roostfs::RoostError::NotFound(_)) if allow_missing => String::new(),
+        Err(crate::roostfs::RoostError::NotFound(_)) if allow_missing => None,
         Err(e) => return Err(format!("read {rel}: {e}")),
     };
-    let (after, value) = mutate(&before)?;
-    if after != before {
-        if allow_missing {
-            let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-            let mut current = String::new();
-            for segment in parent.split('/').filter(|part| !part.is_empty()) {
-                if !current.is_empty() {
-                    current.push('/');
-                }
-                current.push_str(segment);
-                match backend.mkdir(&current).await {
-                    Ok(()) | Err(crate::roostfs::RoostError::AlreadyExists(_)) => {}
-                    Err(e) => return Err(format!("create directory {current}: {e}")),
-                }
-            }
+    let current = before.clone().unwrap_or_default();
+    let (after, value) = mutate(&current)?;
+    if after != current {
+        if before.is_none() {
+            create_parent_dirs(&backend, rel).await?;
         }
-        backend
-            .write_atomic(rel, after.as_bytes())
-            .await
-            .map_err(|e| format!("write {rel}: {e}"))?;
-        if let Some(sync) = app.try_state::<super::sync::SyncEngineState>() {
-            notify_sync_local_write(sync.inner(), rel, &after).await;
+        let sync = app.try_state::<super::sync::SyncEngineState>();
+        if !write_note_checked(
+            &backend,
+            sync.as_ref().map(|s| s.inner()),
+            rel,
+            before.as_deref().map(str::as_bytes),
+            &after,
+        )
+        .await?
+        {
+            return Err(format!(
+                "'{rel}' changed while it was being edited (another device or app) — try again"
+            ));
         }
     }
-    Ok((before, after, value))
+    Ok((current, after, value))
 }
 
-/// Propagate a note rename/move to sync peers: tombstone the old roost-relative
-/// path, write the new one. Needed because the Android SAF watcher never fires,
-/// so a rename would otherwise be invisible to sync and leave duplicates. No-op
-/// off markdown or when sync isn't running. Clones the engine out of the state
-/// lock before doing sync work (see `notify_sync_local_write`).
-pub(super) async fn notify_sync_local_rename(
-    sync_state: &super::sync::SyncEngineState,
-    old_rel: &str,
-    new_rel: &str,
-    new_content: &str,
-) {
-    // NEW-S1: shared case-insensitive predicate (see notify_sync_local_write).
-    if !crate::roostfs::walk::is_markdown_name(new_rel) {
-        return;
+// A rename / move is a delete of the OLD path plus a write of the NEW one. The
+// old path's tombstone goes through the durable delete-intent flow
+// (`delete_flow::DeleteFlow`: intent saved before the move, tombstone committed
+// after it — also on Android, whose SAF watcher never fires, and also when the
+// new name is not markdown), the new path is handed to sync with
+// `notify_sync_local_write`. Per Locked Decision #7 (path-based note ids) a
+// rename intentionally starts a fresh history at the new path rather than
+// carrying the old CRDT history across.
+
+/// Is `rel` a FOLDER? Decided through the backend, from its typed answers: a
+/// listing that works is a folder, `NotDir` is a file. The rename / move
+/// commands ask this for every non-markdown source, because a plain attachment
+/// (`photo.png`, `doc.pdf`, `x.txt`) must never be listed as if it were a folder
+/// (the 2026-12-13 audit regression: every such rename failed with "Folder not
+/// moved"), while an unreadable FOLDER must still stop the whole operation.
+///
+/// `NotFound` is not trusted on its own: a provider may word the listing of a
+/// file that way (Android SAF matches the text of its own error), and a folder
+/// taken for a file would be a smaller delete. It is settled from the parent's
+/// listing, and "can't tell" is an error, never "a file".
+async fn source_is_folder(
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    rel: &str,
+) -> Result<bool, String> {
+    use crate::roostfs::RoostError;
+    let unreadable = |what: &dyn std::fmt::Display| {
+        format!(
+            "Folder not moved: could not read everything inside it ({what}). Nothing was moved."
+        )
+    };
+    match backend.list(rel).await {
+        Ok(_) => Ok(true),
+        Err(RoostError::NotDir(_)) => Ok(false),
+        // A name the roost refuses: the move refuses it itself, with its own
+        // message, before anything is touched.
+        Err(e) if e.is_path_refusal() => Ok(false),
+        Err(RoostError::NotFound(why)) => {
+            // Nothing there at all: the move will fail by itself, and nothing
+            // was touched.
+            if matches!(backend.exists(rel).await, Ok(false)) {
+                return Ok(false);
+            }
+            let (parent, name) = match rel.trim_matches('/').rsplit_once('/') {
+                Some((parent, name)) => (parent, name),
+                None => ("", rel.trim_matches('/')),
+            };
+            match backend.list(parent).await {
+                Ok(siblings) => match siblings.iter().find(|e| e.name == name) {
+                    Some(entry) if !entry.is_dir => Ok(false),
+                    _ => Err(unreadable(&why)),
+                },
+                Err(e) => Err(unreadable(&e)),
+            }
+        }
+        Err(e) => Err(unreadable(&e)),
     }
-    let engine = sync_state.engine.lock().await.as_ref().cloned();
-    if let Some(engine) = engine {
-        engine
-            .notify_local_rename(
-                crate::sync::protocol::NotePath(old_rel.replace('\\', "/")),
-                crate::sync::protocol::NotePath(new_rel.replace('\\', "/")),
-                new_content.to_string(),
+}
+
+/// Roost-relative markdown notes inside `rel_dir`, for the intents of a folder
+/// rename / move. An unreadable subfolder fails the whole operation before
+/// anything moves, like `delete_folder`: an incomplete list must never be a
+/// smaller delete.
+async fn folder_notes_for_intents(
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    rel_dir: &str,
+) -> Result<Vec<String>, String> {
+    collect_markdown_rel_paths(backend, rel_dir)
+        .await
+        .map_err(|e| {
+            format!(
+                "Folder not moved: could not read everything inside it ({e}). Nothing was moved."
             )
-            .await;
+        })
+}
+
+/// The notes that stop existing at their path when `rel` is renamed / moved
+/// away, as roost-relative paths. Empty when the roost keeps no delete records
+/// (never synced) and for an entry holding no notes (an attachment).
+///
+/// - a FOLDER: every note inside it (a folder rename is a delete of each);
+/// - a file with a markdown name: the note itself. A markdown-NAMED folder
+///   (`v1.md/`) is still a folder: a markdown name that lists as a folder is
+///   enumerated, and any listing error means "a note", so an ordinary note
+///   rename never fails on a flaky listing;
+/// - any other file: no notes.
+async fn notes_leaving_sync(
+    flow: &super::delete_flow::DeleteFlow<'_>,
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    rel: &str,
+    name_is_markdown: bool,
+) -> Result<Vec<String>, String> {
+    if !flow.tracks_deletes() {
+        return Ok(Vec::new());
     }
+    let is_folder = if name_is_markdown {
+        backend.list(rel).await.is_ok()
+    } else {
+        source_is_folder(backend, rel).await?
+    };
+    if is_folder {
+        folder_notes_for_intents(backend, rel).await
+    } else if name_is_markdown {
+        Ok(vec![rel.to_string()])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The file half of `rename_file` and `move_entry`: the old path(s) leave sync,
+/// so their delete intents are saved BEFORE the move and the tombstones
+/// committed after it (finding 2, `delete_flow`). `failure` prefixes the error
+/// of a failed move ("Failed to rename" / "Failed to move").
+async fn move_leaving_sync(
+    flow: &super::delete_flow::DeleteFlow<'_>,
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    from_rel: &str,
+    to_rel: &str,
+    name_is_markdown: bool,
+    failure: &str,
+) -> Result<(), String> {
+    let note_rels = notes_leaving_sync(flow, backend, from_rel, name_is_markdown).await?;
+    flow.run(backend, &note_rels, async {
+        backend
+            .rename(from_rel, to_rel)
+            .await
+            .map_err(|e| format!("{failure}: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -635,18 +897,22 @@ pub async fn create_file(
     if !state.is_generation_current(generation) {
         return Err("Roost changed before the create could commit".to_string());
     }
-    backend
-        .create(&rel, initial.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to create {rel}: {e}"))?;
-    super::roost_tree_cache::invalidate(&app, backend.display_root());
-    // Notify sync so a newly-created note leaves the device even on Android SAF
-    // (no file watcher). Editor saves route through write_file → this same
-    // helper; create_file previously skipped it, so a note created on mobile
-    // never synced until its first edit.
-    if let Some(sync) = app.try_state::<super::sync::SyncEngineState>() {
-        notify_sync_local_write(sync.inner(), &rel, &initial).await;
+    // Created only if absent, and handed to sync in the same step (a note
+    // created on mobile leaves the device even on Android SAF, which has no
+    // file watcher).
+    let sync = app.try_state::<super::sync::SyncEngineState>();
+    if !write_note_checked(
+        &backend,
+        sync.as_ref().map(|s| s.inner()),
+        &rel,
+        None,
+        &initial,
+    )
+    .await?
+    {
+        return Err(format!("Failed to create {rel}: already exists"));
     }
+    super::roost_tree_cache::invalidate(&app, backend.display_root());
     Ok(())
 }
 
@@ -691,20 +957,30 @@ pub async fn delete_file(
         String::new()
     };
 
-    backend
-        .trash(&rel)
-        .await
-        .map_err(|e| format!("Failed to trash {rel}: {e}"))?;
+    // Sync tombstone for paired peers — only meaningful for markdown files
+    // (attachments aren't synced in the MVP). The delete INTENT is saved before
+    // the file moves (error: nothing is touched), the tombstone is committed
+    // after it, and a failure or crash in between leaves the intent open so the
+    // note is never restored by recovery (finding 2). See `delete_flow`.
+    let flow = super::delete_flow::DeleteFlow::open(&sync_state, || {
+        super::delete_flow::sync_state_dir(&app, backend.display_root())
+    })
+    .await;
+    let note_rels = if is_markdown {
+        vec![rel.clone()]
+    } else {
+        Vec::new()
+    };
+    flow.run(&backend, &note_rels, async {
+        backend
+            .trash(&rel)
+            .await
+            .map_err(|e| format!("Failed to trash {rel}: {e}"))
+    })
+    .await?;
     super::roost_tree_cache::invalidate(&app, backend.display_root());
 
-    // Emit sync tombstone for paired peers. Only meaningful for
-    // markdown files — attachments aren't synced in the MVP.
     if is_markdown {
-        if let Some(engine) = sync_state.engine.lock().await.as_ref() {
-            engine
-                .notify_local_remove(crate::sync::protocol::NotePath(rel.replace('\\', "/")))
-                .await;
-        }
         // Record the delete BEFORE purging the graph so we still have
         // the note_id resolution path live. The purge then drops every
         // other relation; we explicitly skip purging `:edit_event`
@@ -1029,13 +1305,10 @@ async fn reindex_moved_folder(
                     {
                         tracing::warn!(error = %e, new_abs, "files: reindex after folder move failed");
                     }
-                    notify_sync_local_rename(
-                        sync_state,
-                        &old_nested_rel,
-                        &new_nested_rel,
-                        &content,
-                    )
-                    .await;
+                    // The OLD path's tombstone was committed by the caller's
+                    // delete-intent flow (before the move was reported done);
+                    // only the new path is handed to sync here.
+                    notify_sync_local_write(sync_state, &new_nested_rel, &content).await;
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -1085,10 +1358,22 @@ pub async fn rename_file(
     if !state.is_generation_current(generation) {
         return Err("Roost changed before the rename could commit".to_string());
     }
-    backend
-        .rename(&old_rel, &new_rel)
-        .await
-        .map_err(|e| format!("Failed to rename: {e}"))?;
+    // The old path(s) leave sync: intent saved BEFORE the move, tombstone after
+    // it (finding 2) — also when the new name is not markdown, and on Android
+    // SAF, whose watcher never fires. A folder lists its notes first.
+    let flow = super::delete_flow::DeleteFlow::open(&sync_state, || {
+        super::delete_flow::sync_state_dir(&app, backend.display_root())
+    })
+    .await;
+    move_leaving_sync(
+        &flow,
+        &backend,
+        &old_rel,
+        &new_rel,
+        is_markdown,
+        "Failed to rename",
+    )
+    .await?;
     super::roost_tree_cache::invalidate(&app, backend.display_root());
     if is_markdown {
         // Migrate edit-history rows to the new note_id BEFORE purging
@@ -1127,13 +1412,13 @@ pub async fn rename_file(
         // now-defunct id until the next launch reschedule. Cancel it now.
         // (Case-only rename keeps the same id → no-op, harmless.)
         cancel_note_alarms(&db_state, backend.display_root(), &old_path);
-        // Propagate the rename to sync peers explicitly. The desktop watcher
-        // catches renames, but the Android SAF watcher does not — without this
-        // a rename left the old note live on every peer and got resurrected as
-        // a duplicate on the next engine start.
+        // Hand the NEW path to sync explicitly (the old path's tombstone was
+        // committed by the flow above). The desktop watcher catches renames, but
+        // the Android SAF watcher does not — without this the renamed note
+        // reached no peer until its next edit.
         if let Ok(bytes) = backend.read(&new_rel).await {
             if let Ok(content) = String::from_utf8(bytes) {
-                notify_sync_local_rename(&sync_state, &old_rel, &new_rel, &content).await;
+                notify_sync_local_write(&sync_state, &new_rel, &content).await;
             }
         }
     } else {
@@ -1274,20 +1559,30 @@ pub async fn delete_folder(
     // the source path is gone and both would be impossible to enumerate.
     // If ANY subfolder cannot be read completely the walk fails and nothing
     // is moved — an incomplete walk must never be a smaller delete.
-    let nested_md = trash_folder_checked(&backend, &rel).await?;
-    super::roost_tree_cache::invalidate(&app, backend.display_root());
+    let notes = collect_folder_notes(&backend, &rel).await?;
 
-    // Emit a CRDT tombstone for every nested note so the deletes converge
-    // to paired peers (and reach offline devices via the queue's FullDoc),
-    // mirroring `delete_file`. Markdown-only — attachments aren't synced.
-    let note_paths = nested_note_paths(&nested_md, backend.display_root());
-    if !note_paths.is_empty() {
-        if let Some(engine) = sync_state.engine.lock().await.as_ref() {
-            for note in &note_paths {
-                engine.notify_local_remove(note.clone()).await;
-            }
-        }
-    }
+    // A CRDT tombstone for every nested note, so the deletes converge to paired
+    // peers (and reach offline devices via the queue's FullDoc), mirroring
+    // `delete_file`. Markdown-only — attachments aren't synced. ONE batch: the
+    // intents of all N notes are saved in a single write BEFORE the folder
+    // moves (error: nothing moved), the tombstones are committed after it, and
+    // the settled intents are dropped in a single write (finding 2).
+    let flow = super::delete_flow::DeleteFlow::open(&sync_state, || {
+        super::delete_flow::sync_state_dir(&app, backend.display_root())
+    })
+    .await;
+    let nested_md = abs_note_paths(&backend, &notes);
+    let note_rels: Vec<String> = nested_note_paths(&nested_md, backend.display_root())
+        .into_iter()
+        .map(|note| note.0)
+        .collect();
+    flow.run(
+        &backend,
+        &note_rels,
+        trash_folder_notes(&backend, &rel, &notes),
+    )
+    .await?;
+    super::roost_tree_cache::invalidate(&app, backend.display_root());
 
     for abs in &nested_md {
         purge_from_graph(abs, &db_state);
@@ -1311,39 +1606,64 @@ fn nested_note_paths(abs_paths: &[String], root: &str) -> Vec<crate::sync::proto
     abs_paths
         .iter()
         .filter_map(|abs| to_rel(abs, root))
-        .map(|rel| crate::sync::protocol::NotePath(rel.replace('\\', "/")))
+        .map(|rel| crate::sync::protocol::NotePath::canonical(rel.replace('\\', "/")))
         .collect()
 }
 
-/// Enumerate the folder's markdown notes, THEN move it to the trash; returns
-/// the enumerated notes for graph/search/alarm/sync cleanup.
+/// Enumerate the folder's markdown notes (roost-relative) BEFORE anything moves,
+/// for graph/search/alarm/sync cleanup.
 ///
 /// Fails — before the folder moves — if any subfolder could not be listed:
 /// the provider may have returned an error, a lost grant, or (Android SAF) a
 /// listing that is not the whole folder. Moving anyway would trash content
 /// the cleanup never saw, so the delete is refused and the original is left
 /// exactly as it was. The error names a relative folder, never an absolute path.
+async fn collect_folder_notes(
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    rel: &str,
+) -> Result<Vec<String>, String> {
+    collect_markdown_rel_paths(backend, rel).await.map_err(|e| {
+        format!("Folder not deleted: could not read everything inside it ({e}). Nothing was moved.")
+    })
+}
+
+/// Move the folder to the trash, handing the discovered notes to the backend:
+/// one that has to COPY the folder (it cannot move it) refuses to remove the
+/// original unless every one of them is in its verified copy, so a provider
+/// whose own listing is wrong cannot talk the delete into losing a note it never
+/// reported.
+async fn trash_folder_notes(
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    rel: &str,
+    notes: &[String],
+) -> Result<(), String> {
+    backend
+        .trash_expecting(rel, notes)
+        .await
+        .map_err(|e| format!("Failed to delete folder: {e}"))
+}
+
+/// The absolute (display) paths of the enumerated notes.
+fn abs_note_paths(
+    backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
+    notes: &[String],
+) -> Vec<String> {
+    let root = backend.display_root().trim_end_matches('/');
+    notes.iter().map(|r| format!("{root}/{r}")).collect()
+}
+
+/// Enumerate the folder's markdown notes, THEN move it to the trash; returns
+/// the enumerated notes' absolute paths. The command itself interleaves the
+/// durable delete intents between the two steps (`delete_folder`); this is the
+/// same two helpers back to back, for the tests of the folder-move behaviour.
+#[cfg(test)]
 async fn trash_folder_checked(
     backend: &std::sync::Arc<dyn crate::roostfs::RoostFs>,
     rel: &str,
 ) -> Result<Vec<String>, String> {
-    let notes = collect_markdown_rel_paths(backend, rel)
-        .await
-        .map_err(|e| {
-            format!(
-                "Folder not deleted: could not read everything inside it ({e}). Nothing was moved."
-            )
-        })?;
-    // Hand the discovered notes to the backend: one that has to COPY the
-    // folder (it cannot move it) refuses to remove the original unless every
-    // one of them is in its verified copy, so a provider whose own listing is
-    // wrong cannot talk the delete into losing a note it never reported.
-    backend
-        .trash_expecting(rel, &notes)
-        .await
-        .map_err(|e| format!("Failed to delete folder: {e}"))?;
-    let root = backend.display_root().trim_end_matches('/');
-    Ok(notes.iter().map(|r| format!("{root}/{r}")).collect())
+    let notes = collect_folder_notes(backend, rel).await?;
+    trash_folder_notes(backend, rel, &notes).await?;
+    Ok(abs_note_paths(backend, &notes))
 }
 
 /// Recursively walk `rel_dir` and collect the roost-relative path of every
@@ -1413,10 +1733,21 @@ pub async fn move_entry(
             );
         }
     };
-    backend
-        .rename(&src_rel, &dst_rel)
-        .await
-        .map_err(|e| format!("Failed to move: {e}"))?;
+    // The source path(s) leave sync: intent saved BEFORE the move, tombstone
+    // after it (finding 2), exactly like `rename_file`.
+    let flow = super::delete_flow::DeleteFlow::open(&sync_state, || {
+        super::delete_flow::sync_state_dir(&app, backend.display_root())
+    })
+    .await;
+    move_leaving_sync(
+        &flow,
+        &backend,
+        &src_rel,
+        &dst_rel,
+        crate::roostfs::walk::is_markdown_name(&source),
+        "Failed to move",
+    )
+    .await?;
     super::roost_tree_cache::invalidate(&app, backend.display_root());
 
     // Path-based note ids change on a move exactly like on a rename. Before
@@ -1438,12 +1769,12 @@ pub async fn move_entry(
         // TRN-3 (mid-session): cancel the old id's armed alarm (id changes on
         // move), same as rename_file. See cancel_note_alarms.
         cancel_note_alarms(&db_state, backend.display_root(), &source);
-        // Propagate the move to sync peers (Android SAF watcher misses it,
-        // same as rename) so the note isn't resurrected at its old path on
-        // the next engine start.
+        // Hand the NEW path to sync (Android SAF watcher misses it, same as
+        // rename); the old path's tombstone was committed by the flow above, so
+        // the note isn't resurrected at its old path on the next engine start.
         if let Ok(bytes) = backend.read(&dst_rel).await {
             if let Ok(content) = String::from_utf8(bytes) {
-                notify_sync_local_rename(&sync_state, &src_rel, &dst_rel, &content).await;
+                notify_sync_local_write(&sync_state, &dst_rel, &content).await;
             }
         }
     } else {
@@ -1474,6 +1805,34 @@ mod tests {
     use super::*;
     use crate::roostfs::native::NativeFs;
     use tempfile::TempDir;
+
+    /// Security review M1 (2026-12-13): background work that waits fetches
+    /// the backend per pass with `current_for` and never gets another roost's
+    /// backend (holding one across a wait kept its OS lock). Also pins that a
+    /// cleared state hands out nothing.
+    #[tokio::test]
+    async fn current_for_serves_only_the_installed_roost() {
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let state = RoostFsState::default();
+        let a_key = a.path().to_string_lossy().to_string();
+        let b_key = b.path().to_string_lossy().to_string();
+        assert!(
+            state.current_for(&a_key).await.is_none(),
+            "nothing installed"
+        );
+
+        state.install(Arc::new(NativeFs::new(a.path()))).await;
+        assert!(state.current_for(&a_key).await.is_some());
+        assert!(state.current_for(&b_key).await.is_none(), "another roost");
+
+        state.install(Arc::new(NativeFs::new(b.path()))).await;
+        assert!(state.current_for(&a_key).await.is_none(), "switched away");
+        assert!(state.current_for(&b_key).await.is_some());
+
+        state.clear().await;
+        assert!(state.current_for(&b_key).await.is_none(), "closed");
+    }
 
     #[test]
     fn to_rel_strips_root_and_normalizes_separators() {
@@ -1569,6 +1928,103 @@ mod tests {
         let nfd_root = "/roost/cafe\u{0301}";
         let nfc_abs = "/roost/caf\u{00E9}/a.md";
         assert_eq!(to_rel(nfc_abs, nfd_root), Some("a.md".to_string()));
+    }
+
+    /// GE (command-layer exact-name preservation): `to_rel` compares the ROOST
+    /// ROOT prefix in NFC (AUDIT-044), but preserves the EXACT Unicode spelling
+    /// of the relative tail. An NFD note on NTFS/Linux must keep its exact NFD
+    /// name so open/save/rename/delete target THAT file instead of failing with
+    /// NotFound or mutating its colliding NFC twin.
+    #[test]
+    fn ge_to_rel_normalizes_root_prefix_but_preserves_exact_nfd_tail() {
+        let nfd_note = "sub/cafe\u{0301}.md";
+        let nfc_note = "sub/caf\u{00E9}.md";
+        // Root differs in normalization, tail is NFD -> tail stays NFD!
+        assert_eq!(
+            to_rel(
+                &format!("/roost/cafe\u{0301}/{nfd_note}"),
+                "/roost/caf\u{00E9}"
+            ),
+            Some(nfd_note.to_string())
+        );
+        // Plain Windows root, NFD tail -> stays NFD; NFC tail -> stays NFC.
+        assert_eq!(
+            to_rel("C:\\roost\\sub\\cafe\u{0301}.md", r"C:/roost"),
+            Some(nfd_note.to_string())
+        );
+        assert_eq!(
+            to_rel(&format!("/roost/{nfc_note}"), "/roost"),
+            Some(nfc_note.to_string())
+        );
+        // Trailing slash / root itself / `/` root / SAF content URI.
+        assert_eq!(to_rel("/roost", "/roost"), Some(String::new()));
+        assert_eq!(to_rel("/roost/", "/roost"), Some(String::new()));
+        assert_eq!(
+            to_rel("/cafe\u{0301}.md", "/"),
+            Some("cafe\u{0301}.md".to_string())
+        );
+        assert_eq!(
+            to_rel(
+                "content://auth/tree/primary%3ARoost/cafe\u{0301}.md",
+                "content://auth/tree/primary%3ARoost"
+            ),
+            Some("cafe\u{0301}.md".to_string())
+        );
+        // Still rejects prefix-collision outside roost.
+        assert_eq!(
+            to_rel("/roost/caf\u{00E9}-other/a.md", "/roost/caf\u{00E9}"),
+            None
+        );
+    }
+
+    /// GE (collision resolution through command layer): with BOTH `café.md`
+    /// (NFC) and `cafe\u{0301}.md` (NFD) on a volume that keeps them apart
+    /// (NTFS / ext4), renaming the NFD path through `to_rel` + `move_leaving_sync`
+    /// renames the EXACT NFD file and leaves the NFC file untouched and live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ge_resolving_unicode_collision_targets_the_exact_nfd_file() {
+        const NFC: &str = "caf\u{00E9}.md";
+        const NFD: &str = "cafe\u{0301}.md";
+        let world = GaWorld::new();
+        world.put(NFC, b"nfc content");
+        world.put(NFD, b"nfd content");
+        if std::fs::read_to_string(world.roost.path().join(NFC)).unwrap() != "nfc content" {
+            return; // volume folds spellings
+        }
+        let engine = world.engine();
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+        let root_str = world.backend.display_root();
+        let abs_nfd = format!("{root_str}/{NFD}");
+        let abs_dst = format!("{root_str}/cafe-resolved.md");
+
+        let old_rel = to_rel(&abs_nfd, root_str).unwrap();
+        let new_rel = to_rel(&abs_dst, root_str).unwrap();
+        assert_eq!(old_rel, NFD, "to_rel must preserve the NFD spelling");
+
+        move_leaving_sync(
+            &flow,
+            &world.backend,
+            &old_rel,
+            &new_rel,
+            true,
+            "Failed to rename",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(world.roost.path().join(NFC)).unwrap(),
+            "nfc content",
+            "the NFC file must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(world.roost.path().join("cafe-resolved.md")).unwrap(),
+            "nfd content",
+            "the NFD file must be the one that moved"
+        );
+        assert!(!world.roost.path().join(NFD).exists());
+        assert_eq!(engine.delete_intents().len(), 0);
     }
 
     /// AUDIT-044: `\\?\` and `\\.\` Windows long-path / device-namespace
@@ -1794,6 +2250,94 @@ mod tests {
         s
     }
 
+    /// Sync simulation follow-up (2026-12-12): every command that edits a
+    /// note (task toggles, restore, daily notes, creates, agent edits) writes
+    /// through `write_note_checked`. A change that reached the file after the
+    /// command read it (another device, another app) is never overwritten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_note_edit_never_overwrites_a_change_written_since_its_read() {
+        let dir = TempDir::new().unwrap();
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(NativeFs::new(dir.path()));
+        std::fs::write(dir.path().join("n.md"), "- [ ] task\nreceived line\n").unwrap();
+        let written = write_note_checked(
+            &backend,
+            None,
+            "n.md",
+            Some(b"- [ ] task\n".as_slice()),
+            "- [x] task\n",
+        )
+        .await
+        .unwrap();
+        assert!(!written);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("n.md")).unwrap(),
+            "- [ ] task\nreceived line\n"
+        );
+        // A create never replaces a note that appeared meanwhile.
+        assert!(!write_note_checked(&backend, None, "n.md", None, "# new\n")
+            .await
+            .unwrap());
+        assert!(
+            write_note_checked(&backend, None, "fresh.md", None, "# new\n")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fresh.md")).unwrap(),
+            "# new\n"
+        );
+    }
+
+    /// With sync running the edit is checked against the synced note too,
+    /// and committed in the same step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_note_edit_with_sync_running_is_checked_and_committed() {
+        let (engine, roost, _app) = make_engine();
+        let root = roost.path().join("roost");
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(NativeFs::new(&root));
+        let probe = engine.clone();
+        let state = state_with(Some(engine));
+        std::fs::write(root.join("t.md"), "- [ ] task\n").unwrap();
+        assert!(write_note_checked(
+            &backend,
+            Some(&state),
+            "t.md",
+            Some(b"- [ ] task\n".as_slice()),
+            "- [x] task\n",
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            probe
+                .rendered_note_text(&NotePath("t.md".into()))
+                .await
+                .as_deref(),
+            Some("- [x] task\n")
+        );
+        // Changed since the read: refused, nothing committed.
+        std::fs::write(root.join("t.md"), "- [x] task\nfrom elsewhere\n").unwrap();
+        assert!(!write_note_checked(
+            &backend,
+            Some(&state),
+            "t.md",
+            Some(b"- [x] task\n".as_slice()),
+            "- [ ] task\n",
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join("t.md")).unwrap(),
+            "- [x] task\nfrom elsewhere\n"
+        );
+        assert_eq!(
+            probe
+                .rendered_note_text(&NotePath("t.md".into()))
+                .await
+                .as_deref(),
+            Some("- [x] task\n")
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn notify_sync_local_write_reaches_docstore() {
         let (engine, _roost, _app) = make_engine();
@@ -1996,5 +2540,456 @@ mod tests {
         assert!(state.is_generation_current(captured));
         state.clear().await;
         assert!(!state.is_generation_current(captured));
+    }
+
+    // --- audit round A (2026-12-13): rename / move of NON-notes and folders ----
+    //
+    // The async `#[tauri::command]` functions need a managed Tauri State stack
+    // the workspace cannot build in tests (see the PR-C note above), so these
+    // drive what the two commands actually do about sync: `move_leaving_sync`
+    // (classify the source, save the intents, move through the real backend,
+    // commit the tombstones) behind a real `DeleteFlow::open`, over a real
+    // `NativeFs` and a real engine + DocStore (sync on), the DocStore left by an
+    // earlier session (sync off), or nothing (never synced).
+
+    struct GaWorld {
+        roost: TempDir,
+        app: TempDir,
+        backend: Arc<dyn crate::roostfs::RoostFs>,
+    }
+
+    impl GaWorld {
+        fn new() -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let roost = TempDir::new().unwrap();
+            let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(NativeFs::new(roost.path()));
+            Self {
+                roost,
+                app: TempDir::new().unwrap(),
+                backend,
+            }
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.app.path().join("sync-state")
+        }
+
+        fn engine_over(&self, backend: Arc<dyn crate::roostfs::RoostFs>) -> SyncEngine {
+            SyncEngine::new(
+                self.roost.path().to_path_buf(),
+                self.state_dir(),
+                Some(backend),
+                Arc::new(Identity::load_or_create(self.app.path()).unwrap()),
+                Arc::new(TlsIdentity::generate().unwrap()),
+                "ga-device".into(),
+            )
+            .unwrap()
+        }
+
+        fn engine(&self) -> SyncEngine {
+            self.engine_over(self.backend.clone())
+        }
+
+        fn put(&self, rel: &str, bytes: &[u8]) {
+            let path = self.roost.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        fn has(&self, rel: &str) -> bool {
+            self.roost.path().join(rel).exists()
+        }
+
+        /// A note the way a synced one is: the file AND the engine's doc.
+        async fn synced(&self, engine: &SyncEngine, rel: &str) {
+            self.put(rel, b"# body\n");
+            engine
+                .notify_local_write(NotePath(rel.into()), "# body\n".into())
+                .await;
+        }
+    }
+
+    async fn ga_tombstone(engine: &SyncEngine, rel: &str) -> Option<bool> {
+        engine.tombstone_state_for_test(&NotePath(rel.into())).await
+    }
+
+    /// Run what `rename_file` / `move_entry` run, against `flow`.
+    async fn ga_move(
+        flow: &super::super::delete_flow::DeleteFlow<'_>,
+        world: &GaWorld,
+        from: &str,
+        to: &str,
+        failure: &str,
+    ) -> Result<(), String> {
+        move_leaving_sync(
+            flow,
+            &world.backend,
+            from,
+            to,
+            crate::roostfs::walk::is_markdown_name(from),
+            failure,
+        )
+        .await
+    }
+
+    /// THE audit regression: with a DocStore present (sync on OR off) renaming
+    /// or moving any non-markdown FILE failed with "Folder not moved: could not
+    /// read everything inside it" because a file was listed as a folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_renaming_and_moving_plain_files_succeeds_with_sync_on() {
+        let world = GaWorld::new();
+        let engine = world.engine();
+        world.synced(&engine, "keep.md").await;
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+        assert!(flow.tracks_deletes());
+        std::fs::create_dir_all(world.roost.path().join("arch")).unwrap();
+
+        for name in ["photo.png", "doc.pdf", "x.txt"] {
+            world.put(name, b"bytes");
+            ga_move(
+                &flow,
+                &world,
+                name,
+                &format!("renamed-{name}"),
+                "Failed to rename",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("rename of {name} failed: {e}"));
+            assert!(!world.has(name) && world.has(&format!("renamed-{name}")));
+
+            ga_move(
+                &flow,
+                &world,
+                &format!("renamed-{name}"),
+                &format!("arch/{name}"),
+                "Failed to move",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("move of {name} failed: {e}"));
+            assert!(world.has(&format!("arch/{name}")));
+
+            assert_eq!(ga_tombstone(&engine, name).await, None, "{name}: no doc");
+            assert_eq!(ga_tombstone(&engine, &format!("arch/{name}")).await, None);
+        }
+        assert_eq!(ga_tombstone(&engine, "keep.md").await, Some(false));
+        assert_eq!(
+            engine.delete_intents().len(),
+            0,
+            "no stray intent for plain files"
+        );
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+    }
+
+    /// A markdown note: the OLD path is tombstoned (also when the new name is not
+    /// markdown) and no intent is left behind. The new path is the caller's
+    /// `notify_sync_local_write`, not this flow's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_renaming_and_moving_a_note_tombstones_the_old_path_only() {
+        let world = GaWorld::new();
+        let engine = world.engine();
+        for note in ["a.md", "b.md", "c.md"] {
+            world.synced(&engine, note).await;
+        }
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+        std::fs::create_dir_all(world.roost.path().join("arch")).unwrap();
+
+        ga_move(&flow, &world, "a.md", "a2.md", "Failed to rename")
+            .await
+            .unwrap();
+        ga_move(&flow, &world, "b.md", "b.txt", "Failed to rename")
+            .await
+            .unwrap();
+        ga_move(&flow, &world, "c.md", "arch/c.md", "Failed to move")
+            .await
+            .unwrap();
+
+        for old in ["a.md", "b.md", "c.md"] {
+            assert_eq!(ga_tombstone(&engine, old).await, Some(true), "{old}");
+        }
+        assert_eq!(
+            ga_tombstone(&engine, "a2.md").await,
+            None,
+            "not touched here"
+        );
+        assert_eq!(engine.delete_intents().len(), 0);
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        assert!(!world.has("a.md") && !world.has("b.md") && !world.has("c.md"));
+    }
+
+    /// A folder rename and move: every nested NOTE is tombstoned, nothing else
+    /// (the picture and the text file are not notes and get no record).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_renaming_and_moving_a_folder_tombstones_only_its_markdown_notes() {
+        let world = GaWorld::new();
+        let engine = world.engine();
+        world.synced(&engine, "proj/a.md").await;
+        world.synced(&engine, "proj/sub/b.md").await;
+        world.put("proj/pic.png", b"png");
+        world.put("proj/sub/notes.txt", b"txt");
+        std::fs::create_dir_all(world.roost.path().join("arch")).unwrap();
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+
+        ga_move(&flow, &world, "proj", "proj2", "Failed to rename")
+            .await
+            .unwrap();
+        assert_eq!(ga_tombstone(&engine, "proj/a.md").await, Some(true));
+        assert_eq!(ga_tombstone(&engine, "proj/sub/b.md").await, Some(true));
+        assert_eq!(ga_tombstone(&engine, "proj/pic.png").await, None);
+        assert_eq!(ga_tombstone(&engine, "proj/sub/notes.txt").await, None);
+        assert!(world.has("proj2/pic.png") && world.has("proj2/sub/b.md"));
+
+        // Moved again: its notes at the new path are new notes (no record yet),
+        // the move itself must simply work and leave no intent.
+        ga_move(&flow, &world, "proj2", "arch/proj2", "Failed to move")
+            .await
+            .unwrap();
+        assert!(world.has("arch/proj2/pic.png"));
+        assert_eq!(engine.delete_intents().len(), 0);
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+    }
+
+    /// A FOLDER whose name ends in `.md` is still a folder: its notes are
+    /// tombstoned (it used to be taken for one note and its contents forgotten).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_a_folder_named_like_a_note_is_still_a_folder() {
+        let world = GaWorld::new();
+        let engine = world.engine();
+        world.synced(&engine, "v1.md/inner.md").await;
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+
+        ga_move(&flow, &world, "v1.md", "v2.md", "Failed to rename")
+            .await
+            .unwrap();
+
+        assert_eq!(ga_tombstone(&engine, "v1.md/inner.md").await, Some(true));
+        assert_eq!(engine.delete_intents().len(), 0);
+    }
+
+    /// Sync never started for this roost (no engine, no DocStore): nothing is
+    /// recorded, nothing is listed, and every kind of move works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_with_no_engine_and_no_docstore_every_move_works_and_nothing_is_recorded() {
+        let world = GaWorld::new();
+        let state = state_with(None);
+        let state_dir = world.state_dir();
+        let flow =
+            super::super::delete_flow::DeleteFlow::open(&state, || Some(state_dir.clone())).await;
+        assert!(!flow.tracks_deletes());
+        world.put("photo.png", b"png");
+        world.put("n.md", b"# n\n");
+        world.put("proj/a.md", b"# a\n");
+        std::fs::create_dir_all(world.roost.path().join("arch")).unwrap();
+
+        ga_move(&flow, &world, "photo.png", "p2.png", "Failed to rename")
+            .await
+            .unwrap();
+        ga_move(&flow, &world, "n.md", "n2.md", "Failed to rename")
+            .await
+            .unwrap();
+        ga_move(&flow, &world, "proj", "arch/proj", "Failed to move")
+            .await
+            .unwrap();
+
+        assert!(world.has("p2.png") && world.has("n2.md") && world.has("arch/proj/a.md"));
+        assert!(
+            !state_dir.exists(),
+            "no sync state was created for a roost that never synced"
+        );
+    }
+
+    /// Sync OFF, but an earlier session left a DocStore: a plain file records
+    /// nothing; a note records its intent, and the engine that starts next
+    /// finishes the delete (tombstone, intent gone).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_with_sync_off_a_plain_file_records_nothing_and_a_note_is_finished_at_the_next_start(
+    ) {
+        let world = GaWorld::new();
+        {
+            let engine = world.engine();
+            world.synced(&engine, "keep.md").await;
+        }
+        let state = state_with(None);
+        let state_dir = world.state_dir();
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || Some(state_dir)).await;
+        assert!(flow.tracks_deletes(), "a DocStore exists for this roost");
+        world.put("photo.png", b"png");
+
+        ga_move(&flow, &world, "photo.png", "p2.png", "Failed to rename")
+            .await
+            .unwrap();
+        assert!(world.has("p2.png"));
+        let intents = crate::sync::store::delete_intent_store::DeleteIntents::for_state_dir(
+            &world.state_dir(),
+        );
+        assert_eq!(intents.len(), 0, "a plain file leaves no intent");
+        drop(intents);
+
+        ga_move(&flow, &world, "keep.md", "kept.md", "Failed to rename")
+            .await
+            .unwrap();
+        drop(flow);
+
+        let engine = world.engine();
+        assert!(engine
+            .delete_intents()
+            .contains(&NotePath("keep.md".into())));
+        engine.resolve_delete_intents().await;
+        assert_eq!(ga_tombstone(&engine, "keep.md").await, Some(true));
+        assert_eq!(engine.delete_intents().len(), 0);
+        assert_eq!(engine.recover_missing_files().await.unwrap(), 0);
+        assert!(!world.has("keep.md"));
+    }
+
+    /// A provider that words the listing of a FILE as "not found" (Android SAF
+    /// matches the text of its own errors) must not block the rename of a plain
+    /// file; a FOLDER that cannot be listed still stops the move before anything
+    /// is touched (an incomplete list must never be a smaller delete).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_a_provider_listing_a_file_as_not_found_does_not_block_its_rename_but_an_unreadable_folder_does(
+    ) {
+        let world = GaWorld::new();
+        let mut faulty = crate::roostfs::test_support::FaultyFs::new(world.roost.path());
+        faulty.list_of_a_file_is_not_found = true;
+        faulty.fail_list_dir = Some("proj".into());
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(faulty);
+        let engine = world.engine_over(backend.clone());
+        world.synced(&engine, "proj/a.md").await;
+        world.put("photo.png", b"png");
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+
+        move_leaving_sync(
+            &flow,
+            &backend,
+            "photo.png",
+            "p2.png",
+            false,
+            "Failed to rename",
+        )
+        .await
+        .expect("a plain file is a file, however the provider words its listing");
+        assert!(world.has("p2.png"));
+
+        let err = move_leaving_sync(&flow, &backend, "proj", "proj2", false, "Failed to rename")
+            .await
+            .expect_err("an unreadable folder must stop the move");
+        assert!(err.contains("Folder not moved"), "got: {err}");
+        assert!(
+            world.has("proj/a.md") && !world.has("proj2"),
+            "nothing moved"
+        );
+        assert_eq!(engine.delete_intents().len(), 0, "and no intent was saved");
+        assert_eq!(ga_tombstone(&engine, "proj/a.md").await, Some(false));
+    }
+
+    /// DOCUMENTS A KNOWN LIMIT, no behaviour change (audit round A, finding 5):
+    /// a CASE-ONLY rename (`Note.md` -> `note.md`) on a case-insensitive disk
+    /// (NTFS, default APFS). The old path still "exists" afterwards, so the
+    /// tombstone commit decides `NewerFileKept` and settles the intent with NO
+    /// tombstone: the OLD doc `Note.md` stays live while the file is now
+    /// `note.md`. The new name is a second, independent note (the caller's
+    /// `notify_sync_local_write`). If this test starts failing because the old
+    /// doc IS tombstoned, the limit is fixed: update the pack and this test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ga_known_limit_a_case_only_rename_leaves_the_old_doc_live_on_a_case_insensitive_disk()
+    {
+        let world = GaWorld::new();
+        let mut faulty = crate::roostfs::test_support::FaultyFs::new(world.roost.path());
+        faulty.case_insensitive_exists = true;
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(faulty);
+        let engine = world.engine_over(backend.clone());
+        world.synced(&engine, "Note.md").await;
+        let state = state_with(Some(engine.clone()));
+        let flow = super::super::delete_flow::DeleteFlow::open(&state, || None).await;
+
+        move_leaving_sync(
+            &flow,
+            &backend,
+            "Note.md",
+            "note.md",
+            true,
+            "Failed to rename",
+        )
+        .await
+        .unwrap();
+
+        assert!(world.has("note.md"), "the file really was renamed");
+        assert_eq!(
+            ga_tombstone(&engine, "Note.md").await,
+            Some(false),
+            "KNOWN LIMIT: the old doc is NOT tombstoned (exists(\"Note.md\") is true on \
+             a case-insensitive disk -> NewerFileKept)"
+        );
+        assert_eq!(engine.delete_intents().len(), 0, "the intent is settled");
+    }
+
+    /// GB-1, end to end through the command layer. Two files whose names differ
+    /// only in Unicode form: a save of EACH spelling succeeds on its own file
+    /// and never changes the other's text (it used to end as a conflict on every
+    /// attempt: the base-hash check read the other spelling's file). Neither
+    /// text reaches the sync store while the name is ambiguous. With only one
+    /// spelling on disk the save is synced as before, in place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gb_a_save_of_either_spelling_succeeds_on_its_own_file_while_a_twin_exists() {
+        const NFC: &str = "caf\u{e9}.md";
+        const NFD: &str = "cafe\u{301}.md";
+        let (engine, roost, _app) = make_engine();
+        let root = roost.path().join("roost");
+        let backend: Arc<dyn crate::roostfs::RoostFs> = Arc::new(NativeFs::new(&root));
+        let probe = engine.clone();
+        let state = state_with(Some(engine));
+
+        std::fs::write(root.join(NFC), "one").unwrap();
+        std::fs::write(root.join(NFD), "two").unwrap();
+        if std::fs::read_to_string(root.join(NFC)).unwrap() != "one" {
+            return; // this volume folds the two spellings into one file
+        }
+        for (own, other, edited) in [(NFC, NFD, "one, edited"), (NFD, NFC, "two, edited")] {
+            let before = std::fs::read(root.join(own)).unwrap();
+            let other_before = std::fs::read(root.join(other)).unwrap();
+            assert!(
+                write_note_checked(&backend, Some(&state), own, Some(&before), edited)
+                    .await
+                    .unwrap(),
+                "the save of {own:?} must succeed, not end as a conflict"
+            );
+            assert_eq!(std::fs::read_to_string(root.join(own)).unwrap(), edited);
+            assert_eq!(
+                std::fs::read(root.join(other)).unwrap(),
+                other_before,
+                "saving {own:?} changed {other:?}"
+            );
+        }
+        for key in [NFC, NFD] {
+            assert!(
+                probe
+                    .rendered_note_text(&NotePath::canonical(key))
+                    .await
+                    .is_none(),
+                "an ambiguous name must not reach the sync store"
+            );
+        }
+
+        // One spelling only: as before, and in place.
+        std::fs::remove_file(root.join(NFC)).unwrap();
+        let before = std::fs::read(root.join(NFD)).unwrap();
+        assert!(
+            write_note_checked(&backend, Some(&state), NFD, Some(&before), "alone")
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(root.join(NFD)).unwrap(), "alone");
+        assert!(!root.join(NFC).exists(), "no twin was created");
+        assert_eq!(
+            probe
+                .rendered_note_text(&NotePath::canonical(NFC))
+                .await
+                .as_deref(),
+            Some("alone")
+        );
     }
 }

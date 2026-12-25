@@ -49,4 +49,13 @@ class DirectoryListingTest {
         val s = classifyDirCursor(cursorPresent = true, loading = false, error = null)
         assertEquals(DirCursorState.Complete, s)
     }
+
+    @Test
+    fun namesConflictMatchesCaseAndUnicodeEquivalents() {
+        assertTrue(namesConflict("Ideas.md", "ideas.md"))
+        assertTrue(namesConflict("cafe\u0301.md", "caf\u00e9.md"))
+        assertTrue(namesConflict("Cafe\u0301.md", "caf\u00e9.md"))
+        assertTrue(namesConflict("300\u212A.md", "300K.md"))
+        assertTrue(!namesConflict("alpha.md", "beta.md"))
+    }
 }

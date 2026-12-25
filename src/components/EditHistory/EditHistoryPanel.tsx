@@ -9,6 +9,7 @@
 /// line, and a sidebar pane is too narrow for a side-by-side view.
 
 import { Show, For, createEffect, createSignal } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { tabStore } from "../../stores/tabs";
 import { editHistoryStore, type EditEvent } from "../../stores/editHistory";
 
@@ -382,6 +383,7 @@ function ConfirmRevertDialog(props: {
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  createAndroidBackClose(() => true, () => props.onCancel());
   // Strip the trailing "Pass force=true ..." sentence — the dialog's
   // Revert button is itself the "force=true" choice; restating it in
   // body text is noise.

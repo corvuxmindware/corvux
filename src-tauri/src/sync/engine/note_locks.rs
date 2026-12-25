@@ -15,31 +15,35 @@
 //!
 //! - local save — `apply_local_change` (commit only; disk already holds the
 //!   user's file, so there is no render twin to guard)
-//! - local delete — `mark_note_deleted` (commit the tombstone, then reconcile
-//!   the disk trash under the SAME guard — re-removing a copy a racing adopt
-//!   recreated, so disk can't disagree with the tombstone)
+//! - local delete — `commit_tombstone(UserIntent)` (via `commit_user_deletes`,
+//!   `resolve_delete_intents` or `mark_note_deleted`): the file's absence is
+//!   decided under the guard and the tombstone committed in the same span; a
+//!   file present there is a newer file and wins. Never touches the disk.
 //! - watcher / rescan-INFERRED delete — `verify_then_tombstone` →
 //!   `commit_tombstone(InferredFromDisk)` (the doc-not-deleted and file-still-
 //!   absent checks run UNDER the guard, in the same critical section as the
 //!   commit, so a file recreated since the watcher looked is never tombstoned)
 //! - local restore / undo-delete — `restore_note` (clear the tombstone, then
 //!   reconcile the disk write back under the SAME guard)
-//! - local rename / move — `notify_local_rename` (decomposes into
-//!   `mark_note_deleted` on the OLD path + `apply_local_change` on the NEW
-//!   path, each guarded per its own note; the raw disk move is transitively
-//!   reconciled by those two)
-//! - live adopt (peer task) — `handle_inbound` SyncMessage/FullDoc/NoteDelete,
-//!   `handle_local` Removed
+//! - local rename / move — the command saves a delete intent for the OLD path,
+//!   moves the file, then `commit_user_deletes` (OLD path) and
+//!   `notify_local_write` / `apply_local_change` (NEW path), each guarded per
+//!   its own note
+//! - live adopt (peer task) — `handle_inbound` SyncMessage/FullDoc/NoteDelete.
+//!   (`handle_local` takes no lock: it only marks notes dirty. The engine
+//!   authors every local tombstone — F1, single-writer rule.)
 //! - SAF bootstrap seed — `seed_disk_only_notes` (commit only)
 //! - queue adopt — `apply_queue_full_doc`
 //! - startup scan / recovery — `scan_roost`, `recover_missing_files`
 //!
 //! The watcher never commits or writes disk itself — it funnels through
-//! `apply_local_change` / `mark_note_deleted`, so locking those covers it. The
+//! `apply_local_change` / `commit_tombstone`, so locking those covers it. The
 //! delete/rename/revert IPC commands DO touch disk first (their own trash /
-//! rename / write_atomic), but the guarded engine method they then call
-//! reconciles disk under the guard — so the net commit+disk is atomic even
-//! though the IPC's initial disk op is not itself guarded.
+//! rename / write_atomic). For a delete the window between that disk op and
+//! the guarded commit is covered by the durable delete intent the command saved
+//! BEFORE it (a crash or a failed commit leaves the intent open and recovery
+//! never re-renders the note); for a write the guarded engine method reconciles
+//! disk under the guard.
 //!
 //! **Invariants (a violation deadlocks):**
 //! - The guard is **non-reentrant** — a path already holding a note's guard
@@ -130,10 +134,21 @@ impl NoteLocks {
                 // A held/awaited entry has strong_count ≥ 2 (map + guard/waiter).
                 map.retain(|_, m| Arc::strong_count(m) > 1);
             }
-            Arc::clone(
-                map.entry(note.0.clone())
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
+            // F3: keyed by the CANONICAL note identity, never the raw spelling.
+            // Two files that differ only in Unicode form (`caf\u{e9}.md` /
+            // `cafe\u{301}.md`) share ONE sync document, so they must share
+            // ONE lock — with a raw key they took two locks over one history.
+            // (Callers hand in the canonical path already; folding here means
+            // a caller that forgot still cannot split the lock.)
+            let key = crate::sync::protocol::canonical_note_str(&note.0);
+            match map.get(key.as_ref()) {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let fresh = Arc::new(AsyncMutex::new(()));
+                    map.insert(key.into_owned(), Arc::clone(&fresh));
+                    fresh
+                }
+            }
         };
         let note = mutex.lock_owned().await;
         NoteGuard {
@@ -276,5 +291,49 @@ mod tests {
             len <= PRUNE_THRESHOLD + 1,
             "idle entries were not pruned: map holds {len}"
         );
+    }
+
+    /// F3: two spellings of one name are ONE note, so ONE lock. With the raw
+    /// string as the key they took two locks over one shared history and a
+    /// remote adopt could interleave with a local save of the "other" file.
+    #[tokio::test]
+    async fn f3_two_spellings_take_the_same_lock() {
+        let locks = NoteLocks::new();
+        let nfc = note("caf\u{e9}.md");
+        let nfd = note("cafe\u{301}.md");
+        let held = locks.lock(&nfd).await;
+        let blocked = tokio::time::timeout(Duration::from_millis(200), locks.lock(&nfc)).await;
+        assert!(
+            blocked.is_err(),
+            "the NFC spelling got the lock while the NFD spelling held it"
+        );
+        drop(held);
+        let held = tokio::time::timeout(Duration::from_secs(1), locks.lock(&nfc))
+            .await
+            .expect("the lock frees once the other spelling releases it");
+        let blocked = tokio::time::timeout(Duration::from_millis(200), locks.lock(&nfd)).await;
+        assert!(blocked.is_err(), "and the other direction holds too");
+        drop(held);
+    }
+
+    /// F3: the identity covers the WHOLE relative path: a differently spelled
+    /// FOLDER is the same lock too.
+    #[tokio::test]
+    async fn f3_folder_spellings_take_the_same_lock() {
+        let locks = NoteLocks::new();
+        let held = locks.lock(&note("cafe\u{301}/x.md")).await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.lock(&note("caf\u{e9}/x.md")),
+        )
+        .await;
+        assert!(blocked.is_err());
+        drop(held);
+        // A genuinely different note is untouched.
+        let _other =
+            tokio::time::timeout(Duration::from_secs(1), locks.lock(&note("caf\u{e9}/y.md")))
+                .await
+                .expect("a different note never waits");
+        assert_eq!(locks.map.lock().unwrap().len(), 2, "one entry per identity");
     }
 }

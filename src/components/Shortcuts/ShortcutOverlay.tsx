@@ -1,4 +1,5 @@
 import { onCleanup, onMount, For } from "solid-js";
+import { createAndroidBackClose } from "../../app/android-back-close";
 
 interface ShortcutOverlayProps {
   onClose: () => void;
@@ -51,6 +52,8 @@ const SECTIONS: Array<{ title: string; shortcuts: Array<[string, string]> }> = [
 ];
 
 export default function ShortcutOverlay(props: ShortcutOverlayProps) {
+  createAndroidBackClose(() => true, () => props.onClose());
+
   // Capture-phase Escape so when this overlay sits on top of an
   // already-open Settings panel (which also listens for Escape on
   // document), only THIS overlay closes — the user keeps Settings

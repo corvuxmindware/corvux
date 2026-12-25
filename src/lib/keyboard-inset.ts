@@ -9,17 +9,36 @@
 // tick re-evaluated `100dvh`, reflowed the whole app, and forced CodeMirror
 // to re-measure + re-scroll. The cost of overlaying is that the bottom of the
 // page is now hidden behind the keyboard, so consumers read this inset to keep
-// the caret / input above the keyboard:
-//   - the editor adds it as a CodeMirror scroll margin + bottom scroll room,
-//   - the value is also mirrored to the `--corvux-keyboard-inset` CSS var for
-//     style-only consumers.
+// inputs above the keyboard:
+//   - it is mirrored to the `--corvux-keyboard-inset` CSS var for everything
+//     placed against the full page (`position: fixed`: pop-ups, format bar),
+//   - NOT for what lives inside the app shell, such as the editor or the chat.
+//     The shell is sized to `--corvux-app-height`, the space above the
+//     keyboard, so adding the inset there takes the keyboard off twice.
 import { createSignal } from "solid-js";
 import { isMobile } from "./platform";
 
 const [keyboardInset, setKeyboardInset] = createSignal(0);
 const [keyboardOpen, setKeyboardOpen] = createSignal(false);
+/// The part of the page the user can see. Changes when the phone is turned or
+/// the screen is split, also with a keyboard that neither number above
+/// notices (floating, Bluetooth). Stays 0 x 0 on desktop.
+///
+/// It follows the page a frame late. `readPageSize` is the size right now, so
+/// while the two differ, the page is halfway through a change.
+const [pageSize, setPageSize] = createSignal(
+  { width: 0, height: 0 },
+  { equals: (a, b) => a.width === b.width && a.height === b.height },
+);
 
-export { keyboardInset, keyboardOpen };
+export { keyboardInset, keyboardOpen, pageSize };
+
+export function readPageSize(): { width: number; height: number } {
+  return {
+    width: window.innerWidth,
+    height: Math.round(window.visualViewport?.height ?? window.innerHeight),
+  };
+}
 
 /// Pure derivation of the keyboard inset from viewport geometry. `innerHeight`
 /// is the (un-resized) layout viewport under overlays-content; the visible
@@ -46,11 +65,13 @@ const RESIZE_KEYBOARD_THRESHOLD = 150;
  * `keyboardInset`, and conflating the two was a real bug.
  *
  * `keyboardInset` answers "how many px of the LAYOUT viewport does the
- * keyboard cover" — the number you need for padding, scroll margins, and
- * placing `position: fixed` chrome. Under `interactive-widget=overlays-content`
+ * keyboard cover" — the number you need for placing and padding
+ * `position: fixed` chrome. Under `interactive-widget=overlays-content`
  * that is the keyboard height. But not every WebView honours that hint: on a
  * OnePlus 7 / Android 12 the view is RESIZED for the keyboard instead, so the
- * layout viewport already excludes it and the correct inset is 0.
+ * layout viewport already excludes it and the correct inset is 0. (That is
+ * `adjustResize` in AndroidManifest.xml. Without it Android may push the page
+ * up instead, which changes neither number and cannot be detected here.)
  *
  * Anything that asked `keyboardInset() > 0` to mean "is the user typing" was
  * therefore permanently false on those devices. That is why MobileBottomBar
@@ -58,9 +79,10 @@ const RESIZE_KEYBOARD_THRESHOLD = 150;
  * its whole existence on it) never appeared at all.
  *
  * So: detect the resize case by comparing the current layout viewport against
- * the tallest one seen in this orientation. Feed THIS to visibility decisions,
- * and keep feeding `keyboardInset` to geometry — adding a resize-mode height
- * to a scroll margin would over-scroll by the height of the keyboard.
+ * the tallest one seen at this page width. Feed THIS to visibility decisions,
+ * and keep feeding `keyboardInset` to the geometry of fixed elements — a
+ * resize-mode height there would lift them by a keyboard the page already
+ * excludes.
  */
 export function computeKeyboardOpen(
   innerHeight: number,
@@ -85,11 +107,14 @@ export function installKeyboardInset(): void {
 
   const vv = window.visualViewport;
   let frame = 0;
-  // Tallest layout viewport seen in the current orientation — the
-  // no-keyboard baseline for `computeKeyboardOpen`. Grows monotonically so a
-  // transient shrink can't poison it, and resets on rotation, where the real
-  // baseline genuinely changes.
-  let baselineInnerHeight = window.innerHeight;
+  // Tallest layout viewport seen at each page width — the no-keyboard baseline
+  // for `computeKeyboardOpen`. Grows monotonically so a transient shrink can't
+  // poison it. Kept per width because a keyboard never changes the width and
+  // turning the phone always does. Don't reset it on `orientationchange`
+  // instead: Android fires that BEFORE the page has its new size, so the tall
+  // upright height came straight back and sideways looked like a keyboard that
+  // never closes (OnePlus 7, 2026-12-22).
+  const tallestByWidth = new Map<number, number>();
 
   // iOS WebKit scrolls the document up to reveal a focused caret when the
   // keyboard opens — dragging the pinned top bar off under the notch. The
@@ -116,10 +141,15 @@ export function installKeyboardInset(): void {
     // Baseline only grows: while the keyboard is up (resize mode) innerHeight
     // is small, and letting that lower the baseline would make the keyboard
     // look closed a frame later.
-    baselineInnerHeight = Math.max(baselineInnerHeight, window.innerHeight);
+    const baselineInnerHeight = Math.max(
+      tallestByWidth.get(window.innerWidth) ?? 0,
+      window.innerHeight,
+    );
+    tallestByWidth.set(window.innerWidth, baselineInnerHeight);
     setKeyboardOpen(
       computeKeyboardOpen(window.innerHeight, baselineInnerHeight, next),
     );
+    setPageSize(readPageSize());
     document.documentElement.style.setProperty(
       "--corvux-keyboard-inset",
       `${next}px`,
@@ -154,12 +184,7 @@ export function installKeyboardInset(): void {
 
   vv.addEventListener("resize", schedule);
   vv.addEventListener("scroll", schedule);
-  window.addEventListener("orientationchange", () => {
-    // Portrait and landscape have genuinely different baselines. Drop the old
-    // one, or after a rotation the shorter viewport reads as a stuck keyboard.
-    baselineInnerHeight = window.innerHeight;
-    schedule();
-  });
+  window.addEventListener("orientationchange", schedule);
   // WebKit's caret-scroll fires slightly AFTER focusin, so a single reset on
   // focus races it. Fire a few resets across the keyboard animation to catch
   // the nudge whenever it lands, then stop.

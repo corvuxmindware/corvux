@@ -1,6 +1,7 @@
 import { createSignal, createMemo, For, Show, onMount, onCleanup } from "solid-js";
 import { roostStore, type FileEntry } from "../../stores/roost";
 import { tabStore } from "../../stores/tabs";
+import { createAndroidBackClose } from "../../app/android-back-close";
 
 interface QuickSwitcherProps {
   onClose: () => void;
@@ -10,6 +11,8 @@ export default function QuickSwitcher(props: QuickSwitcherProps) {
   const [query, setQuery] = createSignal("");
   const [selectedIndex, setSelectedIndex] = createSignal(0);
   let inputRef!: HTMLInputElement;
+
+  createAndroidBackClose(() => true, () => props.onClose());
 
   onMount(() => {
     inputRef.focus();
@@ -144,13 +147,13 @@ export default function QuickSwitcher(props: QuickSwitcherProps) {
 
   return (
     <div
-      class="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] bg-black/50"
+      class="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] pb-[var(--corvux-keyboard-inset,0px)] bg-black/50"
       onClick={handleBackdropClick}
       role="dialog"
       aria-modal="true"
       aria-label="Quick switcher"
     >
-      <div class="w-[560px] bg-bg-secondary rounded-lg border border-border shadow-2xl overflow-hidden">
+      <div class="w-[560px] max-h-full flex flex-col bg-bg-secondary rounded-lg border border-border shadow-2xl overflow-hidden">
         {/* Search input */}
         <div class="flex items-center gap-2 px-4 py-3 border-b border-border">
           <svg

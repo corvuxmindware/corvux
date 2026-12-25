@@ -9,7 +9,12 @@
  * `skipWelcome`. These tests pin that predicate.
  */
 import { describe, it, expect } from "vitest";
-import { countMdFiles, shouldSeedWelcome, type FileEntry } from "../../src/stores/roost";
+import {
+  countMdFiles,
+  shouldSeedWelcome,
+  welcomeNoteDefault,
+  type FileEntry,
+} from "../../src/stores/roost";
 
 const file = (name: string): FileEntry => ({ name, path: `/v/${name}`, is_dir: false, children: [] });
 const dir = (name: string, children: FileEntry[]): FileEntry => ({
@@ -68,5 +73,27 @@ describe("shouldSeedWelcome", () => {
   // NOT auto-seed under skipWelcome.
   it("does NOT seed when skipWelcome is set, even for an empty native roost", () => {
     expect(shouldSeedWelcome([], { isSaf: false, skipWelcome: true })).toBe(false);
+  });
+});
+
+// Onboarding's "Create Welcome to Corvux.md" box. It was off for everyone
+// (2026-05-27), so new users with an empty folder never got the guide. Now it
+// starts ticked only for a folder with no notes, so a folder that already
+// holds notes is still left clean unless the user ticks it.
+describe("welcomeNoteDefault", () => {
+  it("ticks the box for an empty folder", () => {
+    expect(welcomeNoteDefault([])).toBe(true);
+  });
+
+  it("ticks the box for a folder with only non-note files", () => {
+    expect(welcomeNoteDefault([file("photo.png"), dir("empty", [])])).toBe(true);
+  });
+
+  it("leaves the box unticked when the folder already has notes", () => {
+    expect(welcomeNoteDefault([file("existing.md")])).toBe(false);
+  });
+
+  it("leaves the box unticked when the only note is in a subfolder", () => {
+    expect(welcomeNoteDefault([dir("journal", [file("2026-05-27.md")])])).toBe(false);
   });
 });

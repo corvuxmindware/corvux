@@ -166,7 +166,7 @@ export default function AudioPlayer(props: AudioPlayerProps) {
       ctx.close().catch(() => { /* ignore */ });
     } catch (e) {
       // Peak extraction is a UI nicety — log but don't block playback.
-      log.warn("audio-player", `peak extraction failed for ${logLabel()}`, e);
+      log.warn("audio-player", "peak extraction failed", { title: logLabel(), e });
     }
   });
 
@@ -192,7 +192,7 @@ export default function AudioPlayer(props: AudioPlayerProps) {
     if (!audio) return;
     if (audio.paused) {
       audio.play().catch((e) => {
-        log.warn("audio-player", `play() rejected for ${logLabel()}`, e);
+        log.warn("audio-player", "play() rejected", { title: logLabel(), e });
         setErrored(true);
       });
     } else {
@@ -333,7 +333,7 @@ export default function AudioPlayer(props: AudioPlayerProps) {
         }}
         onError={() => {
           setErrored(true);
-          log.error("audio-player", `<audio> error for ${logLabel()}`);
+          log.error("audio-player", "<audio> element error", { title: logLabel() });
         }}
       />
     </div>

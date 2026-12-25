@@ -24,9 +24,11 @@
 //!   nonce space is large enough that random selection has no collision
 //!   risk in practice.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
-use super::Transport;
+use super::{Progress, SplitTransport, Transport, TransportRx, TransportTx};
 use crate::sync::crypto::envelope::EnvelopeCipher;
 use crate::sync::error::{ProtocolError, TransportError};
 use crate::sync::protocol::{decode, encode, Message};
@@ -46,43 +48,19 @@ fn frame_aad(direction: u8, seq: u64) -> Vec<u8> {
     aad
 }
 
-pub struct EncryptedTransport<T> {
-    inner: T,
-    cipher: EnvelopeCipher,
+/// Outbound half of the envelope state: seals each message with our
+/// direction and the next sequence number.
+struct Sealer {
+    cipher: Arc<EnvelopeCipher>,
     /// Direction byte WE stamp on outbound frames (0 = client→server,
-    /// 1 = server→client). The peer opens expecting `1 - send_direction`.
-    send_direction: u8,
+    /// 1 = server→client). The peer opens expecting `1 - direction`.
+    direction: u8,
     /// Monotonic counter for outbound frames; bound into each frame's AAD.
-    send_seq: u64,
-    /// Highest inbound seq accepted so far. `None` until the first frame.
-    /// A frame whose seq is not strictly greater is rejected as a replay.
-    recv_seq: Option<u64>,
+    seq: u64,
 }
 
-impl<T> EncryptedTransport<T> {
-    /// `is_client` sets the outbound direction so the two peers stamp
-    /// different direction bytes (reflection defence). Both sides start their
-    /// sequence at 0.
-    pub fn new(inner: T, cipher: EnvelopeCipher, is_client: bool) -> Self {
-        Self {
-            inner,
-            cipher,
-            send_direction: if is_client { 0 } else { 1 },
-            send_seq: 0,
-            recv_seq: None,
-        }
-    }
-
-    /// Drop the encryption layer and recover the underlying transport. Only
-    /// useful in tests / teardown — production never downgrades.
-    pub fn into_inner(self) -> T {
-        self.inner
-    }
-}
-
-#[async_trait]
-impl<T: Transport + Send + Sync> Transport for EncryptedTransport<T> {
-    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+impl Sealer {
+    fn seal(&mut self, msg: &Message) -> Result<Message, TransportError> {
         // Refuse to encrypt an already-encrypted variant. Nothing in the
         // engine should ever construct one of these — if it does, something
         // is double-wrapping and we'd silently corrupt the wire.
@@ -92,49 +70,59 @@ impl<T: Transport + Send + Sync> Transport for EncryptedTransport<T> {
             ));
         }
         let plaintext = encode(msg).map_err(protocol_to_transport)?;
-        let seq = self.send_seq;
-        let aad = frame_aad(self.send_direction, seq);
+        let seq = self.seq;
+        let aad = frame_aad(self.direction, seq);
         let sealed = self
             .cipher
             .seal(&plaintext, &aad)
             .map_err(crypto_to_transport)?;
         // Overflow is unreachable in any real session (2^64 frames), but
         // saturate rather than wrap so we can never reissue a seq.
-        self.send_seq = self.send_seq.saturating_add(1);
-        let envelope = Message::EncryptedEnvelope {
+        self.seq = self.seq.saturating_add(1);
+        Ok(Message::EncryptedEnvelope {
             nonce: sealed.nonce,
             seq,
             ciphertext: sealed.ciphertext,
-        };
-        self.inner.send(&envelope).await
+        })
     }
+}
 
-    async fn recv(&mut self) -> Result<Message, TransportError> {
-        let frame = self.inner.recv().await?;
+/// Inbound half of the envelope state: opens each frame expecting the
+/// peer's direction and a strictly increasing sequence number.
+struct Opener {
+    cipher: Arc<EnvelopeCipher>,
+    /// The PEER's direction byte (`1 - ours`).
+    expected_direction: u8,
+    /// Highest inbound seq accepted so far. `None` until the first frame.
+    /// A frame whose seq is not strictly greater is rejected as a replay.
+    last_seq: Option<u64>,
+}
+
+impl Opener {
+    fn open(&mut self, frame: Message) -> Result<Message, TransportError> {
         match frame {
             Message::EncryptedEnvelope {
                 nonce,
                 seq,
                 ciphertext,
             } => {
-                // Open expecting the PEER's direction (1 - ours), binding the
-                // frame's own seq. A tampered seq/direction changes the AAD and
-                // fails authentication here (M-2).
-                let expected_direction = 1 - self.send_direction;
-                let aad = frame_aad(expected_direction, seq);
+                // Open expecting the PEER's direction, binding the frame's own
+                // seq. A tampered seq/direction changes the AAD and fails
+                // authentication here (M-2).
+                let aad = frame_aad(self.expected_direction, seq);
                 let plaintext = self
                     .cipher
                     .open(&nonce, &ciphertext, &aad)
                     .map_err(crypto_to_transport)?;
                 // Replay/reorder defence: seq must strictly increase.
-                if let Some(last) = self.recv_seq {
+                if let Some(last) = self.last_seq {
                     if seq <= last {
                         return Err(TransportError::Iroh(format!(
                             "EncryptedTransport rejected replayed/reordered frame (seq {seq} <= {last})"
                         )));
                     }
                 }
-                self.recv_seq = Some(seq);
+                self.last_seq = Some(seq);
                 let inner = decode(&plaintext).map_err(protocol_to_transport)?;
                 // Defence: a peer mustn't smuggle a re-wrapped envelope as
                 // the inner plaintext. We always reject nested envelopes.
@@ -153,6 +141,115 @@ impl<T: Transport + Send + Sync> Transport for EncryptedTransport<T> {
                 }))
             }
         }
+    }
+}
+
+fn envelope_halves(cipher: EnvelopeCipher, is_client: bool) -> (Opener, Sealer) {
+    let cipher = Arc::new(cipher);
+    let direction = if is_client { 0 } else { 1 };
+    (
+        Opener {
+            cipher: cipher.clone(),
+            expected_direction: 1 - direction,
+            last_seq: None,
+        },
+        Sealer {
+            cipher,
+            direction,
+            seq: 0,
+        },
+    )
+}
+
+pub struct EncryptedTransport<T> {
+    inner: T,
+    opener: Opener,
+    sealer: Sealer,
+}
+
+impl<T> EncryptedTransport<T> {
+    /// `is_client` sets the outbound direction so the two peers stamp
+    /// different direction bytes (reflection defence). Both sides start their
+    /// sequence at 0.
+    pub fn new(inner: T, cipher: EnvelopeCipher, is_client: bool) -> Self {
+        let (opener, sealer) = envelope_halves(cipher, is_client);
+        Self {
+            inner,
+            opener,
+            sealer,
+        }
+    }
+
+    /// Drop the encryption layer and recover the underlying transport. Only
+    /// useful in tests / teardown — production never downgrades.
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+#[async_trait]
+impl<T: Transport + Send + Sync> Transport for EncryptedTransport<T> {
+    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+        let envelope = self.sealer.seal(msg)?;
+        self.inner.send(&envelope).await
+    }
+
+    async fn recv(&mut self) -> Result<Message, TransportError> {
+        // Cancel-safe: the only await is the inner `recv`; opening is sync.
+        let frame = self.inner.recv().await?;
+        self.opener.open(frame)
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
+/// Receive half of a split [`EncryptedTransport`]: unwraps envelopes.
+pub struct EncryptedRx<R> {
+    inner: R,
+    opener: Opener,
+}
+
+/// Send half of a split [`EncryptedTransport`]: wraps every message.
+pub struct EncryptedTx<W> {
+    inner: W,
+    sealer: Sealer,
+}
+
+impl<T: SplitTransport> SplitTransport for EncryptedTransport<T> {
+    type Rx = EncryptedRx<T::Rx>;
+    type Tx = EncryptedTx<T::Tx>;
+
+    fn split(self, rx_progress: Progress, tx_progress: Progress) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = self.inner.split(rx_progress, tx_progress);
+        (
+            EncryptedRx {
+                inner: rx,
+                opener: self.opener,
+            },
+            EncryptedTx {
+                inner: tx,
+                sealer: self.sealer,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl<R: TransportRx> TransportRx for EncryptedRx<R> {
+    async fn recv(&mut self) -> Result<Message, TransportError> {
+        // Cancel-safe: the only await is the inner `recv`; opening is sync.
+        let frame = self.inner.recv().await?;
+        self.opener.open(frame)
+    }
+}
+
+#[async_trait]
+impl<W: TransportTx> TransportTx for EncryptedTx<W> {
+    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+        let envelope = self.sealer.seal(msg)?;
+        self.inner.send(&envelope).await
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {

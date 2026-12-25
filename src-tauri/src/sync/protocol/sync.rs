@@ -45,7 +45,7 @@ impl PeerSyncState {
     /// Produce the next sync message for a note, if any. `None` means "we
     /// have nothing new for them and are caught up with what they told us".
     pub fn generate(&mut self, path: &NotePath, doc: &mut NoteDoc) -> SyncResult<Option<Vec<u8>>> {
-        let state = self.notes.entry(path.clone()).or_default();
+        let state = self.notes.entry(path.clone().into_canonical()).or_default();
         let inner = doc.inner_mut();
         match inner.generate_sync_message(state) {
             Some(msg) => Ok(Some(msg.encode())),
@@ -55,7 +55,7 @@ impl PeerSyncState {
 
     /// Apply an incoming sync message to our local doc and sync state.
     pub fn receive(&mut self, path: &NotePath, doc: &mut NoteDoc, bytes: &[u8]) -> SyncResult<()> {
-        let state = self.notes.entry(path.clone()).or_default();
+        let state = self.notes.entry(path.clone().into_canonical()).or_default();
         let msg =
             am_sync::Message::decode(bytes).map_err(|e| CrdtError::Automerge(e.to_string()))?;
         let inner = doc.inner_mut();
@@ -68,7 +68,7 @@ impl PeerSyncState {
     /// Drop the state for a note (e.g. because we just deleted it). Future
     /// exchanges about that path will start fresh.
     pub fn forget(&mut self, path: &NotePath) {
-        self.notes.remove(path);
+        self.notes.remove(&path.clone().into_canonical());
     }
 
     pub fn known_paths(&self) -> impl Iterator<Item = &NotePath> {

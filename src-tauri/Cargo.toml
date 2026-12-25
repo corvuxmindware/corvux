@@ -1,6 +1,6 @@
 [package]
 name = "corvux"
-version = "0.2.8"
+version = "0.2.12"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.96"
@@ -56,6 +56,8 @@ undocumented_unsafe_blocks = "deny"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# Atomic replacement of the app-private index ownership marker.
+tempfile = "3"
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-dialog = "2"
 # Opens external URLs (http/https/mailto) in the system default browser.
@@ -94,6 +96,14 @@ tauri-plugin-multicast-lock = { path = "plugins/tauri-plugin-multicast-lock" }
 # scoped bookmark persistence. Mirrors SAF's role for the iOS platform.
 # Desktop/Android builds get a stub that returns Error::NotAvailable.
 tauri-plugin-ios-picker = { path = "plugins/tauri-plugin-ios-picker" }
+# Local plugin: publishes the live iroh port over native Bonjour on iOS. iOS
+# blocks the raw multicast `mdns-sd` needs without the multicast entitlement;
+# Bonjour for the declared `_corvux-sync._tcp` type needs only the Local
+# Network permission. Publish only, backend-only (no webview command), and
+# registered under `cfg(target_os = "ios")` in lib.rs. The crate compiles on
+# every target, so its fake-registrar tests (tests/ios_bonjour_registration.rs)
+# run on a Mac.
+tauri-plugin-ios-bonjour = { path = "plugins/tauri-plugin-ios-bonjour" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Serde derive support for arrays > 32 bytes. Used by the queue protocol
@@ -247,7 +257,6 @@ tauri-specta = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
 [dev-dependencies]
 proptest = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
-tempfile = "3"
 # Microbenchmarks. Use `cargo bench` to run; results live in
 # `target/criterion/`. Bench files live under `benches/`.
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -306,6 +315,9 @@ objc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 block2 = "0.6"
+# `NSWorkspaceDidWakeNotification` (src/lifecycle.rs): tao has no macOS resume
+# event, so a Mac that sleeps while Corvux is unfocused is only told by this.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
 objc2-user-notifications = { version = "0.3", features = [
     "UNUserNotificationCenter",
     "UNNotificationContent",
@@ -321,6 +333,12 @@ objc2-user-notifications = { version = "0.3", features = [
 # See src/ios_backup.rs.
 [target.'cfg(target_os = "ios")'.dependencies]
 objc = "0.2"
+# UIKit background task for the suspension grace (src/lifecycle.rs). The
+# `objc` crate above cannot build the Objective-C block the API needs.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIResponder", "block2"] }
 
 # Cross-platform advisory file locking. Used to acquire an exclusive lock
 # on `<vault>/.corvux/.lock` when a vault is opened — flock(LOCK_EX|LOCK_NB)

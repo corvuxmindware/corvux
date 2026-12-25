@@ -20,6 +20,7 @@
  */
 import { createSignal } from "solid-js";
 import { log } from "./log";
+import { createMediaRequest } from "./media-request";
 import type { AudioRecorder, RecorderState } from "./audio-recorder";
 
 // FFT size for the live waveform analyser. Matches the MediaRecorder
@@ -43,6 +44,7 @@ export function createWavRecorder(): AudioRecorder {
     { equals: false },
   );
 
+  const microphone = createMediaRequest();
   let stream: MediaStream | null = null;
   let audioCtx: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
@@ -109,13 +111,15 @@ export function createWavRecorder(): AudioRecorder {
     setState("requesting");
 
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      const opened = await microphone.open({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
       });
+      if (!opened) return; // cancelled while waiting
+      stream = opened;
     } catch (e) {
       cleanup();
       const msg = e instanceof Error ? e.message : String(e);
@@ -226,6 +230,11 @@ export function createWavRecorder(): AudioRecorder {
 
   function cancel(): void {
     if (state() === "idle") return;
+    if (state() === "requesting") {
+      microphone.cancel();
+      setState("idle");
+      return;
+    }
     nativeChunks = [];
     nativeSampleCount = 0;
     cleanup();

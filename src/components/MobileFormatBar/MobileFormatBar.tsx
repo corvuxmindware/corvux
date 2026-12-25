@@ -11,6 +11,7 @@
  *   - touch platform (`isMobile()` covers phones, iPad, Android tablets),
  *   - a file tab is active (not graph view),
  *   - editor is unlocked (write mode). Read mode keeps the chrome clean,
+ *   - neither the sidebar nor the AI chat is open on top of the note,
  *   - chrome isn't auto-hidden by scrolling (matches MobileBottomBar).
  *
  * It deliberately does NOT require the keyboard to be up. It used to, and
@@ -47,6 +48,7 @@
 import { Show, createSignal, createEffect, onCleanup, For, type JSX } from "solid-js";
 import { EditorView } from "@codemirror/view";
 import { undo, redo } from "@codemirror/commands";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { isMobile } from "../../lib/platform";
 import { keyboardInset, keyboardOpen } from "../../lib/keyboard-inset";
 import { setFormatBarInset } from "../../lib/format-bar-inset";
@@ -73,15 +75,24 @@ export interface MobileFormatBarProps {
    *  consulted when the keyboard is down — while typing the bar is docked
    *  to the keyboard and must never disappear mid-edit. */
   chromeHidden?: () => boolean;
+  /** True while the sidebar or the AI chat is open. The buttons act on the
+   *  note, and would still be lit and working above it (`isNoteCovered`). */
+  noteCovered?: () => boolean;
 }
 
 /** Vertical space MobileBottomBar occupies above the safe area, plus an
  *  8px gap. See the positioning note in the file header. */
 const BOTTOM_BAR_CLEARANCE = "74px";
 
+/** Space under the parked bar, counted from the note's bottom edge. The same
+ *  80px as the note's bottom padding in global.css, so the last line can get
+ *  there. The 6px over `BOTTOM_BAR_CLEARANCE` is for home-indicator phones:
+ *  the page stops a little lower than the full safe area the bar floats on. */
+const PARKED_SPACE_PX = 80;
+
 /** Where MobileBottomBar itself sits when it IS on screen. The format bar
  *  takes this spot while typing, since the bottom bar is hidden then. */
-const BOTTOM_DOCK = "10px";
+const BOTTOM_DOCK_PX = 10;
 
 /** Single toolbar button. Same shape as `BarButton` in MobileBottomBar
  *  but local — the bottom-bar one is inlined and not exported, and a
@@ -215,6 +226,7 @@ function IconRedo() {
 
 export default function MobileFormatBar(props: MobileFormatBarProps) {
   const [showOverflow, setShowOverflow] = createSignal(false);
+  createAndroidBackClose(showOverflow, () => setShowOverflow(false));
 
   /** The keyboard physically overlaps the layout viewport, so the bar can
    *  dock onto its top edge. False on WebViews that resize instead. */
@@ -227,31 +239,44 @@ export default function MobileFormatBar(props: MobileFormatBarProps) {
   // change. We DON'T render at all when false so taps can't fall through
   // to the editor and dismiss the keyboard mid-format. The rule itself is
   // pure and lives in `visibility.ts` so it can be tested directly.
-  const visible = () =>
+  const shownWhen = (chromeHidden: boolean) =>
     shouldShowFormatBar({
       mobile: isMobile(),
       fileTab: isFileTab(tabStore.activeTab()),
       readOnly: tabStore.isReadOnly(),
       keyboardUp: typing(),
-      chromeHidden: props.chromeHidden?.() ?? false,
+      chromeHidden,
+      noteCovered: props.noteCovered?.() ?? false,
     });
+  const visible = () => shownWhen(props.chromeHidden?.() ?? false);
 
-  // Publish the bar's height so the editor can keep its last lines and its
-  // caret clear of it (see `lib/format-bar-inset.ts`). Measured in a rAF so
+  // Publish how much of the editor the bar covers, so its last lines and its
+  // caret stay clear (see `lib/format-bar-inset.ts`). Measured in a rAF so
   // `offsetHeight` is read after layout, not during the same tick the node
   // was created in.
   let barEl: HTMLDivElement | undefined;
   createEffect(() => {
-    if (!visible()) {
+    if (!shownWhen(false)) {
       setFormatBarInset(0);
       return;
     }
-    // Touch `typing()` so a dock/park transition re-measures — the two
-    // states differ in border and radius, which can differ by a pixel.
-    typing();
-    requestAnimationFrame(() => {
-      if (barEl) setFormatBarInset(barEl.offsetHeight);
+    // Only hidden for scrolling: keep its room, it comes right back. Giving the
+    // room up moved the page at the end of a note, which counted as scrolling
+    // again, so the bars blinked on and off for good.
+    if (!visible()) return;
+    // Read here, not in the frame, so moving the bar measures it again.
+    // Docked without an overlapping keyboard, the bar floats above the
+    // editor's edge and the gap under it is covered too. Parked, the page
+    // padding in global.css already includes the space below the bar.
+    const gapBelow = typing() && !overlapsKeyboard() ? BOTTOM_DOCK_PX : 0;
+    const spaceBelow = typing() ? gapBelow : PARKED_SPACE_PX;
+    const frame = requestAnimationFrame(() => {
+      if (!barEl) return;
+      const height = barEl.offsetHeight;
+      setFormatBarInset(height + gapBelow, height + spaceBelow);
     });
+    // The bar may be gone again by then, and would measure 0.
+    onCleanup(() => cancelAnimationFrame(frame));
   });
   onCleanup(() => setFormatBarInset(0));
 
@@ -287,7 +312,7 @@ export default function MobileFormatBar(props: MobileFormatBarProps) {
           bottom: overlapsKeyboard()
             ? "var(--corvux-keyboard-inset, 0px)"
             : typing()
-              ? `calc(env(safe-area-inset-bottom, 0px) + ${BOTTOM_DOCK})`
+              ? `calc(env(safe-area-inset-bottom, 0px) + ${BOTTOM_DOCK_PX}px)`
               : `calc(env(safe-area-inset-bottom, 0px) + ${BOTTOM_BAR_CLEARANCE})`,
           // Smooth slide with the keyboard open/close. The CSS var
           // updates per-frame during the animation; this transition

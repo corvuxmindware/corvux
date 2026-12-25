@@ -21,9 +21,17 @@ const DEFAULT_MODEL = "gpt-5.5";
  *  only on the Responses API ("Chat Completions: Not supported" on the
  *  gpt-5.5-pro model page), and Corvux talks Chat Completions. */
 const OPENAI_MODELS: { id: string; label: string }[] = [
-  { id: "gpt-5.5", label: "GPT-5.5 — current flagship" },
+  { id: "gpt-5.5", label: "GPT-5.5 — best model that works here" },
   { id: "gpt-5.4-nano", label: "GPT-5.4 nano — cheapest, high-volume" },
 ];
+
+/** GPT-6 and newer can only use tools through OpenAI's Responses API, which
+ *  Corvux doesn't speak, so chat refuses them (`openai::needs_responses_api_for_tools`
+ *  in Rust — keep the two rules the same). Warn before the user saves one. */
+export function needsResponsesApi(model: string): boolean {
+  const m = /^gpt-(\d+)/.exec(model.trim().toLowerCase());
+  return m !== null && Number(m[1]) >= 6;
+}
 
 export default function OpenAiProvider() {
   const [keyInput, setKeyInput] = createSignal("");
@@ -270,6 +278,13 @@ export default function OpenAiProvider() {
         <div class="text-xs text-text-muted mt-1">
           Active: <span class="font-mono text-text-secondary">{settingsStore.settings().openai_model}</span>
         </div>
+        <Show when={needsResponsesApi(modelInput()) || needsResponsesApi(settingsStore.settings().openai_model)}>
+          <div class="mt-1.5 text-xs text-amber-400" role="note">
+            GPT-6 models can only use tools through OpenAI's newer Responses API,
+            which Corvux doesn't support yet — chat with this model will stop with
+            an error. Choose GPT-5.5.
+          </div>
+        </Show>
       </div>
     </>
   );

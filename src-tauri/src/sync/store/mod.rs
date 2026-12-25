@@ -19,26 +19,24 @@
 //! Both stores validate and normalize every path before touching the
 //! filesystem; see `normalize_note_path` for the rules.
 
+pub(crate) mod daily_deletes;
+pub mod delete_intent_store;
 pub mod doc_store;
 pub mod outbox_store;
 pub mod peer_store;
 pub mod pending_trash_store;
+pub mod render_journal;
 
 use std::path::{Component, Path, PathBuf};
-
-use unicode_normalization::UnicodeNormalization;
 
 use crate::sync::error::StoreError;
 use crate::sync::protocol::NotePath;
 
-/// NFC-normalize a note-path string so Unicode-equivalent spellings resolve to
-/// one identity. A `café.md` typed in an editor (NFC) and one created via
-/// macOS Finder (NFD) are byte-different but the same logical note; without
-/// this they become two never-converging docs. Applied at the DocStore
-/// filename boundary. See C-1.
-pub fn nfc_normalize(s: &str) -> String {
-    s.nfc().collect()
-}
+// Note identity (NFC) lives in ONE place: `NotePath::canonical` /
+// `protocol::canonical_note_str`. A `café.md` typed in an editor (NFC) and one
+// created via macOS Finder (NFD) are byte-different but the same logical note;
+// the stores below refuse a non-canonical path and key every map by the
+// canonical form. See C-1 and F3.
 
 /// Clamp an untrusted tombstone `deleted_at` (unix millis) to a plausible
 /// window around our local `now`. Both the legacy `NoteDelete` frame AND the
@@ -120,7 +118,10 @@ pub fn to_note_path(roost: &Path, abs: &Path) -> Result<NotePath, StoreError> {
             }
         }
     }
-    Ok(NotePath(parts.join("/")))
+    // F3: the note identity is the canonical (NFC) form; the exact on-disk
+    // spelling is only needed to open the file, and that goes through the
+    // alias-aware roost handle (`engine::note_name`).
+    Ok(NotePath::canonical(parts.join("/")))
 }
 
 /// Inverse of `to_note_path` — builds a roost-absolute path from a `NotePath`,

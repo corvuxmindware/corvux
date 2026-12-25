@@ -1052,7 +1052,16 @@ mod tests {
             got,
             WatcherEvent::Change(LocalChange::Modified { ref path, .. }) if path.0 == "c.md"
         ));
+        let exited = w2.shared.exited.clone();
         drop(w2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            exited.load(Ordering::Acquire),
+            "poller thread must stop when the last subscriber drops"
+        );
     }
 
     #[test]

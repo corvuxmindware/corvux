@@ -6,7 +6,7 @@ Corvux is a local-first notes app with an AI agent that reads, searches and conn
 
 Your notes stay plain Markdown files in a folder you choose (a *roost*). Corvux indexes them into a local graph database and gives you wiki-links, backlinks, a live graph view, full-text search, tasks with reminders, and device-to-device sync. It runs on Windows, macOS, Linux, Android and iOS.
 
-Current version: **0.2.4**. Download builds at [meetcorvux.com](https://meetcorvux.com).
+This source is version **0.2.12**. Download builds at [meetcorvux.com](https://meetcorvux.com); a platform's latest build can be a release or two behind the source.
 
 ## Features
 
@@ -15,7 +15,7 @@ Current version: **0.2.4**. Download builds at [meetcorvux.com](https://meetcorv
 - **Search** — full-text search across the whole roost (SQLite FTS5), quick switcher and command palette.
 - **Tasks** — `- [ ]` checkboxes with a date become tasks, with overdue/today/upcoming views and OS notifications.
 - **AI agent** — bring your own key (Gemini, OpenRouter, OpenAI, Anthropic) or run a local model. Writes and deletes wait for your approval (unless you mark a tool as always-approved), and every change is recorded in edit history with one-click revert.
-- **MCP server** — `corvux-mcp` exposes a roost to Claude Desktop, Claude Code, Cursor and other MCP clients, confined to the roost folder.
+- **MCP server** — `corvux-mcp` exposes a roost to Claude Desktop, Claude Code, Cursor and other MCP clients, confined to the roost folder. The desktop app can install a matching skill for Claude Code, Codex and Cursor from Settings → Connect AI tools.
 - **Sync** — direct, end-to-end encrypted device-to-device sync (iroh QUIC, Automerge CRDTs), paired by QR code and PIN. No account needed.
 
 ## Build from source
@@ -83,9 +83,10 @@ cd corvux-mcp && cargo fmt --all -- --check && cargo clippy --all-targets -- -D 
 src/            SolidJS frontend (TypeScript, Tailwind)
 src-tauri/      Rust backend: commands, CozoDB graph, search, AI agent, sync
   gen/android/  Android project       gen/apple/  iOS project
-  plugins/      Local Tauri plugins (Android storage, multicast lock, iOS picker)
+  plugins/      Local Tauri plugins (Android storage, multicast lock, iOS picker, iOS Bonjour)
   vendor/       Vendored third-party crates, with their licenses
 corvux-mcp/     Standalone MCP server
+integrations/   The agent skill the app installs for coding tools
 tests/          Vitest unit tests and Playwright end-to-end tests
 ```
 

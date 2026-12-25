@@ -86,6 +86,33 @@ fn permission_implied_features_are_optional() {
     }
 }
 
+/// Without a declared mode Android picks one per window: "resize" when it sees
+/// a view that can scroll, "pan" otherwise. A WebView gives it nothing to go
+/// on, so the same phone did both. Under "pan" the page is pushed up and told
+/// nothing, so the app cannot see that the keyboard is open: the format bar
+/// covered the line being typed and the New note buttons sat behind the
+/// keyboard (OnePlus 7, 2026-12-22).
+#[test]
+fn main_activity_resizes_for_the_keyboard() {
+    let xml = manifest();
+    let tag = xml
+        .match_indices("<activity ")
+        .map(|(i, _)| &xml[i..i + xml[i..].find('>').unwrap_or(xml.len() - i)])
+        .find(|tag| tag.contains("android:name=\".MainActivity\""))
+        .expect("MainActivity is declared in the manifest");
+    let mode = tag
+        .split("android:windowSoftInputMode=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("");
+    assert!(
+        mode.split('|').any(|flag| flag == "adjustResize"),
+        "MainActivity must declare android:windowSoftInputMode=\"adjustResize\" \
+         (found {mode:?}); otherwise Android may push the page up without telling \
+         it that the keyboard is open"
+    );
+}
+
 #[test]
 fn multicast_lock_tolerates_missing_wifi() {
     // With Wi-Fi optional the app installs on devices without a WifiManager;

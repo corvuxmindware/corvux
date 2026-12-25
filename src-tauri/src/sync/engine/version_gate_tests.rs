@@ -27,7 +27,7 @@ mod tests {
     use crate::sync::error::{SyncCommandError, SyncErrorKind};
     use crate::sync::identity::Identity;
     use crate::sync::protocol::{self, Message};
-    use crate::sync::transport::frame::{read_frame, write_frame, PROTOCOL_VERSION};
+    use crate::sync::transport::frame::{write_frame, FrameReader, PROTOCOL_VERSION};
     use crate::sync::transport::iroh::{
         build_endpoint, decode_ticket, device_id_from_node_id, SYNC_ALPN,
     };
@@ -142,9 +142,10 @@ mod tests {
             write_frame(&mut send, v, &hello_from_build(v, &foreign_id))
                 .await
                 .unwrap();
-            let reply = tokio::time::timeout(IO_BOUND, read_frame(&mut recv))
-                .await
-                .expect("host must tear the connection down, not hang");
+            let reply =
+                tokio::time::timeout(IO_BOUND, FrameReader::default().read_frame(&mut recv))
+                    .await
+                    .expect("host must tear the connection down, not hang");
             match reply {
                 Err(e) => eprintln!(
                     "[proof 1] dialer speaking v{v} -> host (v{PROTOCOL_VERSION}) sent nothing back, closed: {e}"
@@ -166,10 +167,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (ver, bytes) = tokio::time::timeout(IO_BOUND, read_frame(&mut recv))
-            .await
-            .unwrap()
-            .expect("same-version dialer must get a reply");
+        let (ver, bytes) =
+            tokio::time::timeout(IO_BOUND, FrameReader::default().read_frame(&mut recv))
+                .await
+                .unwrap()
+                .expect("same-version dialer must get a reply");
         assert_eq!(ver, PROTOCOL_VERSION);
         assert!(
             matches!(
@@ -203,7 +205,8 @@ mod tests {
                 async move {
                     let conn = foreign.accept().await.unwrap().await.unwrap();
                     let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                    let (frame_ver, bytes) = read_frame(&mut recv).await.unwrap();
+                    let (frame_ver, bytes) =
+                        FrameReader::default().read_frame(&mut recv).await.unwrap();
                     let Message::Hello {
                         protocol_version, ..
                     } = protocol::decode(&bytes).unwrap()
@@ -222,7 +225,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                    let _ = tokio::time::timeout(IO_BOUND, read_frame(&mut recv)).await;
+                    let _ = tokio::time::timeout(
+                        IO_BOUND,
+                        FrameReader::default().read_frame(&mut recv),
+                    )
+                    .await;
                     (frame_ver, protocol_version)
                 }
             });
@@ -275,7 +282,7 @@ mod tests {
             async move {
                 let conn = foreign.accept().await.unwrap().await.unwrap();
                 let (send, mut recv) = conn.accept_bi().await.unwrap();
-                let (frame_ver, _) = read_frame(&mut recv).await.unwrap();
+                let (frame_ver, _) = FrameReader::default().read_frame(&mut recv).await.unwrap();
                 // A host on another version stops here: `transport.recv()?`
                 // fails in `run_handshake`, and the transport is dropped.
                 drop((send, recv, conn));

@@ -48,6 +48,11 @@ const RECONNECT_SUPERVISOR_TICK: Duration = Duration::from_secs(15);
 /// backoff engages and the next tick retries.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a user-driven pairing waits for a background dial of the same
+/// peer to finish before trying the code the user just scanned: one dial plus
+/// headroom for its handshake.
+const USER_DIAL_SETTLE_WAIT: Duration = Duration::from_secs(DIAL_TIMEOUT.as_secs() + 10);
+
 impl SyncEngine {
     /// Begin accepting inbound connections on `port`. The server uses
     /// `incoming_pin` to verify the pairing proof from the first client
@@ -144,24 +149,43 @@ impl SyncEngine {
             .into());
         }
         let mut guard = self.inner.iroh_listen_state.lock().await;
-        if let Some(existing) = guard.as_ref() {
+        let live = match guard.as_ref() {
             // Only reuse the cached listener if its accept loop is STILL
             // RUNNING. If the loop exited (endpoint closed, panic) the cached
             // NodeId is a lie — we'd hand out a ticket nobody can dial. Detect
             // the dead task and fall through to rebind a fresh endpoint.
-            if !existing.task.is_finished() {
-                let node_id = existing.node_id;
-                let pin = Arc::clone(&existing.incoming_pin);
-                drop(guard);
-                *pin.write().await = incoming_pin;
-                info!(node_id = %node_id, "iroh listener PIN updated");
-                return Ok(node_id);
+            Some(existing) if !existing.task.is_finished() => {
+                Some((existing.node_id, Arc::clone(&existing.incoming_pin)))
             }
-            warn!(
-                node_id = %existing.node_id,
-                "iroh accept loop had died — rebinding listener"
-            );
-            // Dead state is replaced by the `*guard = Some(..)` rebind below.
+            Some(existing) => {
+                warn!(
+                    node_id = %existing.node_id,
+                    "iroh accept loop had died — rebinding listener"
+                );
+                None
+            }
+            None => None,
+        };
+        if let Some((node_id, pin)) = live {
+            drop(guard);
+            *pin.write().await = incoming_pin;
+            info!(node_id = %node_id, "iroh listener PIN updated");
+            return Ok(node_id);
+        }
+        // The dead state must not outlive its replacement (review #6). Its
+        // LAN publish loop still holds the OLD endpoint and would keep
+        // advertising a port nothing answers on — over the same mDNS name the
+        // replacement registers under. Tear the whole state down the way
+        // `rebind_iroh_listener` does: tasks aborted, endpoint closed.
+        if let Some(mut dead) = guard.take() {
+            dead.abort_tasks();
+            super::engine::retire_publish_task(dead.publish_task.take()).await;
+            // If the bind below fails, nothing would ever withdraw the dead
+            // endpoint's advert (security re-check, NEW-2).
+            self.withdraw_lan_advert().await;
+            // Held under `iroh_listen_state`, as in `rebind_iroh_listener` and
+            // `stop()`; `close` does not wait on a slow relay.
+            dead.endpoint.close().await;
         }
 
         // Beta uses Number0's public relays via `RelayMode::Default`. When
@@ -202,11 +226,13 @@ impl SyncEngine {
             }
         });
 
+        let publish_task = self.spawn_lan_publish(&endpoint);
         *guard = Some(IrohListenState {
             endpoint,
             node_id,
             incoming_pin,
             task,
+            publish_task,
         });
         let _ = self
             .inner
@@ -233,13 +259,17 @@ impl SyncEngine {
         }
         let incoming_pin = {
             let mut guard = self.inner.iroh_listen_state.lock().await;
-            let Some(state) = guard.take() else {
+            let Some(mut state) = guard.take() else {
                 // No listener bound (dial-only): the next bind will read the
                 // updated relay setting anyway, so there's nothing live to redo.
                 return Ok(());
             };
             let pin = state.incoming_pin.read().await.clone();
-            state.task.abort();
+            state.abort_tasks();
+            super::engine::retire_publish_task(state.publish_task.take()).await;
+            // If the rebind fails, no loop is left to withdraw the old
+            // endpoint's advert (security re-check, NEW-2).
+            self.withdraw_lan_advert().await;
             // Close the old QUIC endpoint so peers see a graceful close (mirrors
             // `stop()`); doesn't wait on a slow relay.
             state.endpoint.close().await;
@@ -301,20 +331,6 @@ impl SyncEngine {
         // uses — so ticket and handshake never disagree.
         let secret = self.inner.pairing_secret.read().await;
         encode_ticket(&addr, secret.as_ref()).map_err(SyncError::Transport)
-    }
-
-    /// Current iroh identity + direct UDP addresses, for handing to mDNS so
-    /// a LAN peer's `Discovery::announce` TXT record carries everything
-    /// `SyncEngine::feed_lan_endpoint` needs on the far end. `None` when the
-    /// iroh listener has not bound yet (e.g. `sync_init` just ran and the
-    /// user has not started hosting/dialing this session yet) -- callers
-    /// should announce with empty iroh fields rather than block waiting for
-    /// a bind that may never happen on a dial-only device.
-    pub async fn iroh_endpoint_addr(&self) -> Option<(NodeId, Vec<SocketAddr>)> {
-        let guard = self.inner.iroh_listen_state.lock().await;
-        let state = guard.as_ref()?;
-        let addr = state.endpoint.addr();
-        Some((state.node_id, addr.ip_addrs().copied().collect()))
     }
 
     /// Build our own symmetric-redial offer — `(our dialable ticket, our
@@ -435,6 +451,7 @@ impl SyncEngine {
             self.inner.events.clone(),
             self.tracker_clone(),
             self.child_cancel_token(),
+            self.relay(),
         )
         .await
         {
@@ -521,6 +538,69 @@ impl SyncEngine {
         Ok(peer_device)
     }
 
+    /// The pairing screen's dial: [`Self::connect_peer_via_iroh`] for a code
+    /// the user just scanned or pasted, with no resumption token.
+    ///
+    /// If a background redial of the same device holds the dial slot, the
+    /// scanned code must not simply be dropped with an error (code review
+    /// 2026-12-20, finding 4): wait for that dial to end, then try the
+    /// scanned code once. If the background dial connected in the meantime the
+    /// second try returns `AlreadyConnected`, which the caller reports as
+    /// connected without storing the new ticket.
+    pub async fn connect_peer_for_user(
+        &self,
+        peer: NodeAddr,
+        pin: Pin,
+        reconnect_offer: Option<(
+            crate::sensitive::SecretString,
+            crate::sensitive::SecretString,
+        )>,
+        pairing_secret: Option<crate::sync::crypto::pairing::PairingSecret>,
+    ) -> SyncResult<DeviceId> {
+        self.connect_peer_for_user_waiting(
+            peer,
+            pin,
+            reconnect_offer,
+            pairing_secret,
+            USER_DIAL_SETTLE_WAIT,
+        )
+        .await
+    }
+
+    /// [`Self::connect_peer_for_user`] with the settle wait as a parameter, so
+    /// a test can use a short one.
+    pub(super) async fn connect_peer_for_user_waiting(
+        &self,
+        peer: NodeAddr,
+        pin: Pin,
+        reconnect_offer: Option<(
+            crate::sensitive::SecretString,
+            crate::sensitive::SecretString,
+        )>,
+        pairing_secret: Option<crate::sync::crypto::pairing::PairingSecret>,
+        settle_wait: Duration,
+    ) -> SyncResult<DeviceId> {
+        let first = self
+            .connect_peer_via_iroh(
+                peer.clone(),
+                pin.clone(),
+                reconnect_offer.clone(),
+                None,
+                pairing_secret.clone(),
+            )
+            .await;
+        if !matches!(first, Err(SyncError::Engine(EngineError::DialInProgress))) {
+            return first;
+        }
+        let device = crate::sync::transport::iroh::device_id_from_node_id(peer.id)?;
+        info!(device = %device, "connect_peer_for_user: a background dial owns this peer — waiting for it, then trying the scanned code");
+        if !self.wait_for_dial_to_settle(device, settle_wait).await {
+            return first;
+        }
+        self.connect_peer_via_iroh(peer, pin, reconnect_offer, None, pairing_secret)
+            .await
+    }
+
     /// Initiate outbound connection to a peer over the iroh transport.
     ///
     /// Requires `start_listening_iroh` to have run — we share the same
@@ -531,6 +611,8 @@ impl SyncEngine {
     /// `peer` carries the NodeId plus optional direct addresses / relay
     /// hints. When the joining device scans a QR code with only a NodeId,
     /// Iroh's discovery service resolves the rest.
+    ///
+    /// See [`Self::connect_peer_for_user`] for the pairing-screen entry point.
     pub async fn connect_peer_via_iroh(
         &self,
         peer: NodeAddr,
@@ -548,25 +630,19 @@ impl SyncEngine {
         if self.is_stopped() {
             return Err(EngineError::NotConnected.into());
         }
+        let expected_device = crate::sync::transport::iroh::device_id_from_node_id(peer.id)?;
         // In-flight guard at the single dial chokepoint. The supervisor filters
         // Dialing/Handshaking peers, but the other callers (manual reconnect,
         // force_reconnect_all, mDNS auto-dial, the frontend's own triggers, and
-        // now the focus/RunEvent::Resumed hooks) do not — so alt-tabbing or a
+        // the focus/RunEvent::Resumed hooks) do not — so alt-tabbing or a
         // burst of triggers could stack concurrent dials to the SAME peer,
-        // producing duplicate connections and connection flap. Dedup here so
-        // every path is covered: skip if already connected or mid-dial.
-        let expected_device = crate::sync::transport::iroh::device_id_from_node_id(peer.id)?;
-        if self.inner.peers.read().await.contains_key(&expected_device) {
-            debug!(device = %expected_device, "connect_peer_via_iroh: already connected — skipping redundant dial");
-            return Ok(expected_device);
-        }
-        if matches!(
-            self.inner.peer_states.read().await.get(&expected_device),
-            Some(PeerConnectionState::Dialing | PeerConnectionState::Handshaking)
-        ) {
-            debug!(device = %expected_device, "connect_peer_via_iroh: dial already in flight — skipping");
-            return Ok(expected_device);
-        }
+        // producing duplicate connections and connection flap. The claim is
+        // one atomic check-and-set (review #5): of everything racing here,
+        // exactly one gets to dial. A peer that is already connected, or that
+        // another dial owns, is an ERROR, never `Ok`: callers treat `Ok` as
+        // "authenticated and registered" (the pairing IPC persists the ticket
+        // on it), and this call then verified nothing.
+        self.claim_dial(expected_device).await?;
         // Ensure the iroh listener is up — joiner-only devices (paired
         // out, never hosted) don't get their listener restored by
         // `sync_try_autostart` because they have no `iroh_hosting_pin`
@@ -606,41 +682,78 @@ impl SyncEngine {
         };
 
         let peer_node_id = peer.id;
-        // `expected_device` was derived above (for the in-flight guard). Flip
-        // the dialing-state dot immediately, before the handshake, so the UI
-        // reflects the attempt and any failure attaches to a real peer id.
-        self.set_peer_state(expected_device, PeerConnectionState::Dialing)
-            .await;
+        // `expected_device` was derived above (for the in-flight guard). The
+        // peer already shows `Dialing` — `claim_dial` set it before the lazy
+        // bind above, so the UI reflected the attempt from the start and every
+        // early return below attaches its failure to a real peer id.
 
-        let transport =
-            match tokio::time::timeout(DIAL_TIMEOUT, IrohTransport::connect(&endpoint, peer)).await
-            {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => {
-                    self.set_peer_state(
-                        expected_device,
-                        PeerConnectionState::Failed {
-                            reason: format!("iroh dial: {e}"),
-                            at_millis: now_millis(),
-                        },
-                    )
-                    .await;
-                    return Err(SyncError::Transport(e));
+        // H3: the dial target is the ticket MERGED with a fresh LAN hint (see
+        // `apply_lan_hint`), and an advert that materially changes the hint
+        // while we are dialling restarts the dial onto it — bounded (review #3):
+        //   • only when the address set actually changed (a replayed advert
+        //     carries nothing new and must not throw away handshake progress);
+        //   • at most `MAX_HINT_REDIRECTS` times;
+        //   • inside ONE `DIAL_TIMEOUT` for the whole dial, so redirects can
+        //     never stretch a hopeless dial the way per-attempt timeouts did;
+        //   • and it shares the per-peer hint-dial gap with prompt probes.
+        let notify = self.hint_notify(expected_device);
+        let mut seen_gen = self.hint_generation(expected_device);
+        let mut redirects = 0u32;
+        let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+        let attempt = 'dial: loop {
+            let target = self.apply_lan_hint(expected_device, &peer);
+            let connect = IrohTransport::connect(&endpoint, target);
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    r = tokio::time::timeout_at(deadline, &mut connect) => break 'dial r,
+                    // A wake with nothing new (a permit left by an earlier
+                    // dial, or an advert with the address set this attempt
+                    // already uses) keeps the SAME connection attempt running.
+                    _ = notify.notified(), if redirects < super::lan_hint::MAX_HINT_REDIRECTS => {
+                        let gen = self.hint_generation(expected_device);
+                        if gen == seen_gen {
+                            continue;
+                        }
+                        seen_gen = gen;
+                        redirects += 1;
+                        debug!(
+                            device = %expected_device,
+                            redirects,
+                            "iroh dial redirected by a changed LAN hint"
+                        );
+                        continue 'dial;
+                    }
                 }
-                Err(_elapsed) => {
-                    self.set_peer_state(
-                        expected_device,
-                        PeerConnectionState::Failed {
-                            reason: "iroh dial timed out".into(),
-                            at_millis: now_millis(),
-                        },
-                    )
-                    .await;
-                    return Err(SyncError::Transport(TransportError::Iroh(
-                        "dial timed out".into(),
-                    )));
-                }
-            };
+            }
+        };
+        let transport = match attempt {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                self.set_peer_state(
+                    expected_device,
+                    PeerConnectionState::Failed {
+                        reason: format!("iroh dial: {e}"),
+                        at_millis: now_millis(),
+                    },
+                )
+                .await;
+                return Err(SyncError::Transport(e));
+            }
+            Err(_elapsed) => {
+                self.set_peer_state(
+                    expected_device,
+                    PeerConnectionState::Failed {
+                        reason: "iroh dial timed out".into(),
+                        at_millis: now_millis(),
+                    },
+                )
+                .await;
+                return Err(SyncError::Transport(TransportError::Iroh(
+                    "dial timed out".into(),
+                )));
+            }
+        };
         self.set_peer_state(expected_device, PeerConnectionState::Handshaking)
             .await;
 
@@ -691,6 +804,7 @@ impl SyncEngine {
             self.inner.events.clone(),
             self.tracker_clone(),
             self.child_cancel_token(),
+            self.relay(),
         )
         .await
         {
@@ -817,10 +931,19 @@ impl SyncEngine {
     /// after app restart. Without it, the engine would initialize but
     /// sit idle until the user poked the frontend retry loop.
     pub async fn reconnect_all_known_peers(&self) {
+        // Callers may hold a clone that outlives `stop()` (autostart no longer
+        // holds the engine mutex): a stopped engine's dial would emit "re-pair
+        // needed" statuses over the new roost's (review S2, the N1 class).
+        if self.is_stopped() {
+            return;
+        }
         let peer_records = self.inner.peer_store.lock().await.list();
         let connected_ids: HashSet<DeviceId> =
             self.inner.peers.read().await.keys().copied().collect();
         for record in peer_records {
+            if self.is_stopped() {
+                return;
+            }
             if connected_ids.contains(&DeviceId(record.device_id)) {
                 continue;
             }
@@ -830,8 +953,10 @@ impl SyncEngine {
 
     /// Foreground / resume reconnect: zero every peer's backoff so they are
     /// all due immediately, then dial. This is the entry point for the app
-    /// lifecycle bridge (window focus / `RunEvent::Resumed`) and the manual
-    /// "Reconnect" button.
+    /// lifecycle bridge (`lifecycle::request_reconnect`: iOS foreground, macOS
+    /// wake; plus the webview's focus / visibility via `sync_reconnect_all`)
+    /// and the manual "Reconnect" button. (`RunEvent::Resumed` is NOT a
+    /// foreground signal — see `lifecycle.rs`.)
     ///
     /// Why the backoff reset matters: while a mobile app is suspended, the
     /// QUIC link idles out and the supervisor's timer is frozen. By the time
@@ -841,21 +966,34 @@ impl SyncEngine {
     /// Resetting collapses that to "dial now" — the behaviour a user expects
     /// when they deliberately return to the app or tap reconnect.
     pub async fn force_reconnect_all(&self) {
+        // Callers clone the engine out of `state.engine` and release the mutex, so
+        // this can run on an engine `stop()` already tore down. Nothing it does
+        // writes to disk, but a stopped engine's `dial_peer_record` still emits
+        // "re-pair needed" peer statuses through its event bridge, which can
+        // overwrite the new roost's status dot (audit 2026-12-14, N1).
+        if self.is_stopped() {
+            return;
+        }
         {
             let mut rc = self.inner.reconnect.write().await;
             for entry in rc.values_mut() {
                 entry.attempts = 0;
                 entry.next_retry_at_millis = 0;
+                entry.flap_streak = 0;
             }
         }
+        // M1: wake / foreground / network change also re-registers our LAN
+        // advert, so the peer's browser sees us even if the registration was
+        // lost while our addresses stayed the same.
+        self.refresh_lan_publication().await;
         self.reconnect_all_known_peers().await;
         // Also drain the store-and-forward queue now. Foreground/resume is
         // exactly when a peer that was offline for a while comes back: live
         // links reconnect above, but queued deliveries otherwise wait up to the
-        // 5-minute puller tick. No-op when no queue client is configured.
-        if let Err(e) = self.try_queue_pull_all().await {
-            debug!(error = %e, "force_reconnect_all: queue pull failed (non-fatal)");
-        }
+        // 5-minute puller tick. No-op when no queue client is configured. A
+        // TRACKED pull (`stop()` cancels it), so no caller needs to hold the
+        // engine mutex across it.
+        self.queue_pull_now().await;
     }
 
     /// Start the engine-owned reconnect supervisor: a background task that
@@ -901,6 +1039,13 @@ impl SyncEngine {
                 // to disk once the condition clears — the live-path analogue of
                 // the queue's retain→re-pull. Also on the always-on timer.
                 engine.retry_pending_trashes().await;
+                // Finding 2: retry user deletes whose tombstone could not be
+                // committed (open delete intents).
+                engine.resolve_delete_intents().await;
+                // N4: retry received changes whose write to disk failed.
+                if let Err(e) = engine.replay_pending_renders().await {
+                    debug!(error = %e, "supervisor: render journal unreadable — retrying next tick");
+                }
             }
         });
         *self.inner.reconnect_task.lock().await = Some(task);
@@ -979,7 +1124,7 @@ impl SyncEngine {
     /// tick forever. Records with no address/PIN at all are inbound-only and
     /// are filtered out by the supervisor (`can_auto_reconnect`), so they
     /// return quietly here.
-    async fn dial_peer_record(&self, record: PeerRecord) {
+    pub(super) async fn dial_peer_record(&self, record: PeerRecord) {
         let dev = DeviceId(record.device_id);
         // SEC-2: reconnect with the stored resumption token if we have one, so
         // this redial proves the token rather than re-proving the human PIN.
@@ -1023,6 +1168,14 @@ impl SyncEngine {
                 }
             };
             let engine = self.clone();
+            // F4: how many redials of this peer already failed in a row.
+            let failed_before = self
+                .inner
+                .reconnect
+                .read()
+                .await
+                .get(&dev)
+                .map_or(0, |s| s.attempts);
             // SYN-I4/B7: tracked + cancel-aware. A redial in flight when the
             // engine stops (roost switch) must not complete a QUIC handshake
             // and register a peer into a torn-down engine — cancel drops it.
@@ -1043,8 +1196,20 @@ impl SyncEngine {
                 tokio::select! {
                     _ = token.cancelled() => {}
                     r = engine.connect_peer_via_iroh(peer, pin, my_offer, resumption_token, None) => {
-                        if let Err(e) = r {
-                            warn!(device = %dev, error = %e, "dial_peer_record: iroh redial failed");
+                        if let Err(crate::sync::error::SyncError::Engine(
+                            EngineError::DialInProgress | EngineError::AlreadyConnected,
+                        )) = &r
+                        {
+                            // Another dial owns this peer, or a session is
+                            // already live: nothing failed and nothing needs
+                            // logging as a failure.
+                            debug!(device = %dev, "dial_peer_record: dial skipped (in flight or already connected)");
+                        } else if let Err(e) = r {
+                            if redial_failure_is_news(failed_before) {
+                                warn!(device = %dev, error = %e, "dial_peer_record: iroh redial failed");
+                            } else {
+                                info!(device = %dev, error = %e, failed_before, "dial_peer_record: iroh redial failed again");
+                            }
                         }
                     }
                 }
@@ -1068,6 +1233,12 @@ impl SyncEngine {
     /// the supervisor backs off instead of retrying a permanently-broken
     /// record every tick, and the UI surfaces *why* it can't reconnect.
     async fn mark_dial_unusable(&self, dev: DeviceId, reason: &str) {
+        // Re-check at the emit point (security re-audit #6): `stop()` can land
+        // after a caller's own `is_stopped` check, and a stopped engine must
+        // not paint "re-pair needed" over the next roost's peers.
+        if self.is_stopped() {
+            return;
+        }
         warn!(device = %dev, reason, "dial_peer_record: record not auto-dialable");
         self.set_peer_state(
             dev,
@@ -1113,5 +1284,26 @@ impl SyncEngine {
             .await
             .ensure_peer(device, fingerprint.0, display_name)?;
         Ok(())
+    }
+}
+
+/// F4 (2026-12-13): only the FIRST failed redial in a row is a warning. A
+/// peer that is simply off (phone closed) fails every backoff step, and a
+/// warning each time buried the real cause in the diagnostic report; repeats
+/// log at info (still in the report). The cutoff after
+/// `MAX_RECONNECT_ATTEMPTS` failures warns on its own.
+fn redial_failure_is_news(failed_before: u32) -> bool {
+    failed_before == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redial_failure_is_news;
+
+    #[test]
+    fn only_the_first_failed_redial_in_a_row_warns() {
+        assert!(redial_failure_is_news(0));
+        assert!(!redial_failure_is_news(1));
+        assert!(!redial_failure_is_news(39));
     }
 }

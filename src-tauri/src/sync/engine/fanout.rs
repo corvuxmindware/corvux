@@ -39,15 +39,49 @@ pub(super) const TOMBSTONE_RETENTION_SECS: u64 = 180 * 24 * 60 * 60;
 /// must re-verify under the note lock before it commits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum TombstoneOrigin {
-    /// A user / IPC delete. The caller already trashed the file (or is renaming
-    /// it away); the intent is authoritative, so the commit stands and the disk
-    /// is reconciled afterwards (a copy a racing adopt recreated is re-trashed).
-    Intentional,
+    /// The user deleted (or moved away) the note and a durable delete intent
+    /// is open for it (see `store/delete_intent_store.rs`). The caller already
+    /// trashed the file. The intent is authoritative, so the mass-missing
+    /// breaker (`removal_guard`) does not apply, but the file's absence is
+    /// still decided UNDER the note lock: a file present there is a NEWER file
+    /// (the user recreated the note) and wins, so nothing is tombstoned. Never
+    /// touches the disk: nothing is trashed or restored here.
+    UserIntent,
     /// Inferred from a watcher event or a rescan diff ("the file looked gone").
     /// Only a guess: committed only if the doc is not already deleted AND the
     /// file is still absent, both checked under the note lock. Never touches
     /// the disk.
     InferredFromDisk,
+}
+
+/// What [`SyncEngine::commit_tombstone`] did. A storage failure is an `Err`,
+/// never one of these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TombstoneOutcome {
+    /// The tombstone was committed and handed to peers / the queue.
+    Committed,
+    /// The doc was already deleted: nothing to commit.
+    AlreadyDeleted,
+    /// This device never held the note (no doc in the store): there is nothing
+    /// to delete and nothing a peer could have received from us. A tombstone
+    /// here would be a delete for a note we never owned — pushed to peers, it
+    /// trashes their independent note of the same name (last-writer-wins).
+    NothingToDelete,
+    /// A file is at the path under the lock: a newer file always wins, so the
+    /// note stays alive and nothing was deleted (a user intent only).
+    NewerFileKept,
+    /// Nothing was decided: the engine is stopping, or an inferred removal the
+    /// breaker refused / could not confirm. A user intent stays open.
+    Skipped,
+}
+
+impl TombstoneOutcome {
+    /// May the user's intent for this note be dropped? Everything except
+    /// `Skipped` is a final answer (tombstoned, already tombstoned, or the
+    /// note is back).
+    pub(super) fn settles_intent(self) -> bool {
+        !matches!(self, TombstoneOutcome::Skipped)
+    }
 }
 
 // Compile-time guard: tombstone retention must outlast the queue TTL. If it
@@ -73,6 +107,64 @@ fn restore_if_tombstoned(doc: &mut NoteDoc) -> SyncResult<bool> {
     }
 }
 
+/// Outcome of [`SyncEngine::save_from_editor`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditorSave {
+    /// Written and committed.
+    Saved,
+    /// The note changed (on another device) since the editor loaded it.
+    /// Nothing was written; the editor should reload and merge.
+    Conflict,
+    /// This engine is stopping (e.g. a roost switch), or two files share the
+    /// note's name written two ways (or its folder can't be listed to check):
+    /// nothing was written; write the file the way it would be written without
+    /// sync, on the exact path the editor holds.
+    NotSyncing,
+    /// The file was written, but the engine stopped before it could commit
+    /// the change: hand the write to whichever engine runs now, as a save
+    /// without sync would (security review, 2026-12-12).
+    WrittenNotSynced,
+}
+
+/// What settling one journalled note did.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingRender {
+    /// The received text was written to the file.
+    Wrote,
+    /// Nothing (more) to do: already in step, or a surfaced decision.
+    Settled,
+    /// Couldn't settle now; the entry stays open for a retry.
+    Kept,
+}
+
+/// Load a note's doc for a LOCAL write, or — for a note the store has never
+/// held — seed it with the deterministic path-derived actor, exactly as the
+/// startup scan does (scan ⇄ watcher twin, N3b, 2026-12-12). Returns the doc
+/// and whether it was just created.
+///
+/// Why: when a new file appears on two devices at once — the roost folder is
+/// also synced by iCloud Drive / Dropbox / git, or a template creates the same
+/// daily note on both — each device used to build the doc under its OWN
+/// actor: two independent text objects under one key, and on merge the actor
+/// tiebreak silently hid one side's text. Seeds of identical content are
+/// byte-identical and merge to ONE text object; different content forks the
+/// seed actor's sequence and surfaces as a detectable conflict (recovery with
+/// a conflict-artifact backup) instead of a silent loss. The DocStore reloads
+/// the seed under this device's actor, so later edits are authored normally.
+fn load_or_seed(
+    store: &crate::sync::store::doc_store::DocStore,
+    path: &NotePath,
+    text: &str,
+) -> SyncResult<(NoteDoc, bool)> {
+    // A probe that fails is not "never held": seeding then would write a second
+    // doc over the stored one (F6).
+    if store.try_exists(path)? {
+        return Ok((store.load_or_create(path)?, false));
+    }
+    tracing::debug!(path = %path, "sync: first copy of this note, made from its file");
+    Ok((NoteDoc::seed_from_markdown(&path.0, text)?, true))
+}
+
 impl SyncEngine {
     /// Route a local write-through-IPC change to every connected peer.
     /// On desktop the notify-based watcher covers this already; on Android
@@ -91,6 +183,9 @@ impl SyncEngine {
     /// so a flurry of edits collapses into a single pending entry per
     /// recipient.
     pub async fn notify_local_write(&self, note_path: NotePath, content: String) {
+        // F3: the note identity is the canonical (NFC) path, whichever spelling
+        // the caller (IPC, a test) used. See `NotePath::canonical`.
+        let note_path = note_path.into_canonical();
         let change = LocalChange::ModifiedWithContent {
             path: note_path.clone(),
             content,
@@ -98,7 +193,177 @@ impl SyncEngine {
         // Single-writer: persist to the docstore HERE, before fan-out, so
         // the queue push below reads current content and connected peers can
         // flush from an already-current doc. (See `apply_local_change`.)
-        match self.apply_local_change(&change).await {
+        let applied = self.apply_local_change(&change).await;
+        self.fan_out_local_write(note_path, change, applied).await;
+    }
+
+    /// What the editor's save does, made atomic with respect to received
+    /// changes (sync simulation finding, 2026-12-12).
+    ///
+    /// The editor saves its whole buffer, and the commit diffs that buffer
+    /// against the CURRENT note. If a change from another device was
+    /// committed after the editor loaded the note — even one not yet written
+    /// to the file — that diff silently erased it. EDT-1 already refused a
+    /// save when the FILE had changed since the editor loaded it; this
+    /// extends the same rule to the synced note, and holds this note's sync
+    /// lock from that check through the file write and the commit, so a
+    /// received change can't slip in between.
+    ///
+    /// `base_hash` is the lowercase hex SHA-256 of the text the editor
+    /// loaded (`None` = a blind write, as before). `write` writes the file
+    /// through the caller's backend, ONLY if the file still holds the bytes
+    /// it is given (what this check read, `None` = no file), and returns what
+    /// it did ([`crate::roostfs::CasWrite`]): another program writing in
+    /// between is a conflict, not an overwrite. Returns [`EditorSave::NotSyncing`] — without
+    /// writing — if this engine is stopping, so the caller writes as it
+    /// would without sync.
+    pub async fn save_from_editor<F, Fut>(
+        &self,
+        note_path: NotePath,
+        content: String,
+        base_hash: Option<&str>,
+        write: F,
+    ) -> Result<EditorSave, String>
+    where
+        F: FnOnce(Option<Vec<u8>>) -> Fut,
+        Fut: std::future::Future<Output = Result<crate::roostfs::CasWrite, String>>,
+    {
+        let note_path = note_path.into_canonical();
+        if self.is_stopped() {
+            return Ok(EditorSave::NotSyncing);
+        }
+        let guard = std::sync::Arc::new(self.inner.note_locks.lock(&note_path).await);
+        // F3 (audit GB-1): two files with this name written two ways (or a
+        // folder that cannot be listed to tell) are not this engine's to save:
+        // the read below finds the EXACT-name file first, which for the
+        // canonical key can be the OTHER spelling's, so the base-hash check would
+        // refuse every save of the decomposed spelling while its twin exists and
+        // the user could never save. Hand the write to the caller, which
+        // compare-and-swaps the exact path the editor holds. The sync step after
+        // it is already blocked by the same check (`clear_to_ingest`), and
+        // reports it if the name cannot be checked.
+        // GE-1: that look at the name also yields the file's exact path; the read
+        // below uses it (no second resolution).
+        let super::note_name::NameCheck::Clear(exact) = self.check_note_name(&note_path).await
+        else {
+            return Ok(EditorSave::NotSyncing);
+        };
+        // What the file holds now (the write below replaces only this).
+        let on_disk = match super::peer::read_note_at(
+            &self.inner.roost,
+            self.inner.roost_fs.as_deref(),
+            &exact,
+        )
+        .await
+        {
+            Ok(on_disk) => on_disk,
+            Err(e) => return Err(format!("couldn't read the note before saving: {e}")),
+        };
+        if let Some(base) = base_hash {
+            // (1) EDT-1 again, now under the lock: a received change may have
+            // been written to the file while we waited for it.
+            if let Some(on_disk) = &on_disk {
+                if on_disk.as_slice() != content.as_bytes()
+                    && crate::sync::store::render_journal::bytes_hash_hex(on_disk) != base
+                {
+                    return Ok(EditorSave::Conflict);
+                }
+            }
+            // (2) A received change committed but not written to the file
+            // yet: the editor can't have seen it. (A doc that is merely BEHIND
+            // the file — another app's edit not read in yet — is fine: the
+            // save carries that text in.)
+            let expected = self
+                .inner
+                .doc_store
+                .lock()
+                .await
+                .render_expected(&note_path);
+            // F1: a write over a note the user DELETED (an intent is still open
+            // and either its file is gone or the file already holds the user's
+            // own recreated text — not the stale text the journal expects) is
+            // the user's own act, not a stale editor: the change waiting for
+            // that file was meant for the deleted note. The commit below drops
+            // the intent, closes the entry and ingests the user's text.
+            let (pending, recreating) = match expected {
+                Ok(None) => (false, false),
+                Ok(Some(expected_hex)) => {
+                    let recreating = self.inner.delete_intents.contains_idle(&note_path)
+                        && on_disk.as_deref().is_none_or(|bytes| {
+                            crate::sync::store::render_journal::bytes_hash_hex(bytes)
+                                != expected_hex
+                        });
+                    (true, recreating)
+                }
+                Err(_) => (true, false),
+            };
+            if pending && !recreating {
+                return Ok(EditorSave::Conflict);
+            }
+        }
+        match write(on_disk).await? {
+            crate::roostfs::CasWrite::Written => {}
+            // Another program wrote the file after our check.
+            crate::roostfs::CasWrite::Refused => return Ok(EditorSave::Conflict),
+            // ...in the instant before the replace: ours is in place, theirs
+            // is kept as a conflict copy (S8).
+            crate::roostfs::CasWrite::ReplacedOther { bytes, kept_as } => {
+                super::peer::keep_replaced_bytes(
+                    &self.inner.roost,
+                    self.inner.roost_fs.as_deref(),
+                    &note_path,
+                    &bytes,
+                    kept_as.as_deref(),
+                    Some(&self.inner.events),
+                )
+                .await;
+            }
+        }
+        let change = LocalChange::ModifiedWithContent {
+            path: note_path.clone(),
+            content,
+        };
+        let applied = self
+            .apply_local_change_guarded(&change, Some(guard.clone()))
+            .await;
+        // The commit is done; fan-out (which may push to the queue over the
+        // network) must not hold this note's lock.
+        drop(guard);
+        // (A stopped engine's local-change path returns Ok(false) or an
+        // error without committing.)
+        if self.is_stopped() && !matches!(applied, Ok(true)) {
+            // Stopped between the check and the commit: the file is written
+            // but this engine won't sync it. The caller hands it on.
+            return Ok(EditorSave::WrittenNotSynced);
+        }
+        self.fan_out_local_write(note_path, change, applied).await;
+        Ok(EditorSave::Saved)
+    }
+
+    /// If a received change to `note` is still waiting to be written to its
+    /// file, write it now. A command that is about to edit the note needs the
+    /// file current (a save is refused while the change waits).
+    pub async fn settle_pending_render(&self, note: &NotePath) {
+        if self.is_stopped() {
+            return;
+        }
+        let note = &note.clone().into_canonical();
+        let _guard = self.inner.note_locks.lock(note).await;
+        let pending = self.inner.doc_store.lock().await.render_pending(note);
+        if matches!(pending, Ok(true)) {
+            self.settle_pending_render_locked(note).await;
+        }
+    }
+
+    /// The second half of a local write: tell connected peers, record
+    /// durable intents for the rest, push to the queue.
+    async fn fan_out_local_write(
+        &self,
+        note_path: NotePath,
+        change: LocalChange,
+        applied: SyncResult<bool>,
+    ) {
+        match applied {
             Ok(true) => {}
             // Unchanged content (e.g. the desktop watcher double-fires the
             // same write): nothing to propagate.
@@ -128,7 +393,7 @@ impl SyncEngine {
         for handle in peers {
             if let Err(e) = handle.send_local(change.clone()) {
                 debug!(
-                    peer = %handle.display_name,
+                    peer = %handle.device_id,
                     error = %e,
                     "notify_local_write: peer channel closed/full, queueing for retry"
                 );
@@ -161,6 +426,17 @@ impl SyncEngine {
     /// Only handles the modification variants — deletions go through
     /// `mark_note_deleted`, which writes the tombstone centrally already.
     pub(super) async fn apply_local_change(&self, change: &LocalChange) -> SyncResult<bool> {
+        self.apply_local_change_guarded(change, None).await
+    }
+
+    /// [`Self::apply_local_change`] for a caller that already holds this
+    /// note's lock (`held`), so the check, the file write and the commit
+    /// form one critical section.
+    async fn apply_local_change_guarded(
+        &self,
+        change: &LocalChange,
+        held: Option<std::sync::Arc<super::note_locks::NoteGuard>>,
+    ) -> SyncResult<bool> {
         // A roost switch latches `stopped` and aborts the watcher, but a change
         // already dequeued can still be mid-flight here. Without this guard the
         // write completes against the OLD roost's DocStore after the new roost's
@@ -176,26 +452,65 @@ impl SyncEngine {
                 // stale disk render could land between our disk read and our
                 // commit — we'd then ingest and fan out the stale text. Held
                 // outermost, before the DocStore lock. See `note_locks`.
-                let _note_guard = std::sync::Arc::new(self.inner.note_locks.lock(path).await);
+                let _note_guard = match held.clone() {
+                    Some(guard) => guard,
+                    None => std::sync::Arc::new(self.inner.note_locks.lock(path).await),
+                };
+                // F3: two files whose names differ only in Unicode form are one
+                // note identity: ingest neither (the user was told). Checked
+                // under the note lock, before any read. A name that cannot be
+                // checked fails closed (`clear_to_ingest`).
+                let Some(exact) = self.clear_to_ingest_exact(path).await? else {
+                    return Ok(false);
+                };
                 // Content lives on disk; read it through the guarded backend
                 // (resolve_fs → backend or on-demand NativeFs) by ROOST-RELATIVE
                 // path rather than the watcher's raw absolute path — so a
                 // symlinked component can't make us ingest an out-of-roost file
                 // into the CRDT (and then sync it to peers). A failed read (file
                 // removed between watcher fire and now, or a rejected escape) is
-                // a no-op.
-                let Ok(bytes) =
-                    super::peer::resolve_fs(&self.inner.roost, self.inner.roost_fs.as_deref())
-                        .as_fs()
-                        .read(&path.0)
-                        .await
-                else {
-                    return Ok(false);
+                // a no-op. GE-1: at the exact path the name check just found (one
+                // resolution, not a second listing on a miss).
+                let bytes = match super::peer::resolve_fs(
+                    &self.inner.roost,
+                    self.inner.roost_fs.as_deref(),
+                )
+                .raw()
+                .read(&exact)
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    // Gone between the watcher event and now: nothing to ingest.
+                    Err(crate::roostfs::RoostError::NotFound(_)) => return Ok(false),
+                    // W9-e (2026-12-12): any other failure used to drop the
+                    // edit silently — it never synced until the next edit.
+                    // Surface it so the note isn't shown as synced.
+                    Err(e) => {
+                        let _ = self.inner.events.send(SyncEvent::NoteSyncFailed {
+                            path: path.0.clone(),
+                            reason: format!("could not read the changed note: {e}"),
+                        });
+                        return Err(std::io::Error::other(e.to_string()).into());
+                    }
                 };
                 // The read just succeeded under the note lock: the file exists.
                 // That is the evidence a later overflow reconcile needs before
                 // it may turn this note's disappearance into a tombstone.
                 self.inner.disk_seen.mark(path);
+                // A file is here under the note lock: a delete intent still open
+                // for it is stale (the user recreated the note), and so is a
+                // pending render that expects the deleted text (F1: dropped
+                // BEFORE the N4 settle below, which would otherwise write the
+                // deleted note over the user's new text).
+                self.drop_intent_of_recreated_note(path, Some(bytes.as_slice()))
+                    .await;
+                // N4 (watcher twin of the scan's skip): a received change to
+                // this note hasn't reached the file yet, so the file is STALE.
+                // Ingesting it would undo that change on every device (an
+                // iCloud/OneDrive metadata touch is enough to fire this).
+                if self.settle_instead_of_ingest(path).await {
+                    return Ok(false);
+                }
                 let text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(_) => {
@@ -214,7 +529,7 @@ impl SyncEngine {
                     self.inner.doc_store.clone(),
                     _note_guard.clone(),
                     move |store| {
-                        let mut doc = store.load_or_create(&path)?;
+                        let (mut doc, created) = load_or_seed(store, &path, &text)?;
                         // A local write to a path we hold as tombstoned means the user
                         // recreated the file (same name again, folder rename round-trip,
                         // git checkout, restore-from-backup). Local file reappearance is
@@ -224,9 +539,9 @@ impl SyncEngine {
                         // `deleted` flag is set). This is local-only; the remote
                         // edit-vs-delete "delete wins" policy is untouched.
                         let restored = restore_if_tombstoned(&mut doc)?;
-                        let changed = doc.apply_markdown(&text)?;
+                        let changed = doc.apply_markdown(&text)? || created;
                         if changed || restored {
-                            store.save(&path, &mut doc)?;
+                            store.save_authored(&path, &mut doc)?;
                         }
                         Ok(changed || restored)
                     },
@@ -237,7 +552,27 @@ impl SyncEngine {
                 // Content is already in memory (Android IPC / editor save passed
                 // it), so the COMMIT skips a disk read. The authoritative disk
                 // write is the locked render below (B3).
-                let _note_guard = std::sync::Arc::new(self.inner.note_locks.lock(path).await);
+                let _note_guard = match held.clone() {
+                    Some(guard) => guard,
+                    None => std::sync::Arc::new(self.inner.note_locks.lock(path).await),
+                };
+                // F3: two files whose names differ only in Unicode form are one
+                // note identity: ingest neither (the user was told). Checked
+                // under the note lock, before any read. A name that cannot be
+                // checked fails closed (`clear_to_ingest`).
+                if !self.clear_to_ingest(path).await? {
+                    return Ok(false);
+                }
+                // The user's save put a file here: a delete intent still open
+                // for the name is stale, and so is a pending render that expects
+                // the deleted text (F1: BEFORE the N4 settle, as in the
+                // `Modified` arm; probes the file only when an intent is open).
+                self.drop_intent_of_recreated_note(path, None).await;
+                // N4 twin: see the Modified arm. The settle keeps any newer
+                // text in the file as a conflict copy before writing the doc.
+                if self.settle_instead_of_ingest(path).await {
+                    return Ok(false);
+                }
                 let candidate = {
                     let path = path.clone();
                     let content = content.clone();
@@ -245,13 +580,13 @@ impl SyncEngine {
                         self.inner.doc_store.clone(),
                         _note_guard.clone(),
                         move |store| {
-                            let mut doc = store.load_or_create(&path)?;
+                            let (mut doc, created) = load_or_seed(store, &path, &content)?;
                             let restored = restore_if_tombstoned(&mut doc)?; // see Modified arm
-                            let changed = doc.apply_markdown(&content)?;
+                            let changed = doc.apply_markdown(&content)? || created;
                             if !(changed || restored) {
                                 return Ok(None);
                             }
-                            store.save(&path, &mut doc)?;
+                            store.save_authored(&path, &mut doc)?;
                             Ok(Some(doc))
                         },
                     )
@@ -270,19 +605,34 @@ impl SyncEngine {
                    // SAF (SafFs::read works; the old "would EIO" note was wrong).
                    // Cost: one extra read per save (a JNI round-trip on Android);
                    // a "content already written" hint could skip it — follow-up.
+                   // The file should hold what was just saved; anything else is
+                   // another program's write since, kept as a conflict copy
+                   // before the doc's text replaces it (security review,
+                   // 2026-12-12).
                 use super::peer::RenderOutcome;
-                match super::peer::render_to_roost(
+                let saved = crate::sync::store::render_journal::text_hash_hex(content);
+                match super::peer::render_received(
                     &self.inner.roost,
                     self.inner.roost_fs.as_deref(),
                     path,
                     &mut doc,
+                    Some(&saved),
+                    Some(&self.inner.events),
+                    Some(self.inner.delete_intents.as_ref()),
                 )
                 .await
                 {
                     Ok(RenderOutcome::Wrote | RenderOutcome::Unchanged) => {
                         // Disk now holds this note (see the `Modified` arm).
                         self.inner.disk_seen.mark(path);
+                        // ... and the user's save put it there: a delete intent
+                        // still open for the name is stale (recreated note).
+                        self.drop_intent_of_recreated_note(path, None).await;
                     }
+                    // The file was deleted between the caller's write and this
+                    // render, and that delete is still open: it wins (nothing is
+                    // recreated; the pending delete tombstones the note).
+                    Ok(RenderOutcome::DeletePending) => {}
                     // SYN-I5 (mirrors reconcile_doc_to_roost, H-6): a hard write
                     // failure OR the data-loss-guard skip means disk doesn't hold
                     // what the DocStore — and the peers we're about to fan out to
@@ -316,6 +666,7 @@ impl SyncEngine {
     /// when every known peer is currently connected (the live transport
     /// already delivers).
     pub async fn queue_push_to_offline_peers(&self, note: NotePath) {
+        let note = note.into_canonical();
         if self.inner.queue_client.read().await.is_none() {
             return;
         }
@@ -427,9 +778,192 @@ impl SyncEngine {
         if let Err(e) = self.inner.pending_trash.lock().await.clear() {
             warn!(error = %e, "reset_docstore: pending_trash clear failed");
         }
+        self.inner
+            .render_backoff
+            .retain_only(&std::collections::HashSet::new());
         self.emit_outbox_status().await;
         info!(roost = %self.inner.roost.display(), "reset_docstore: wiped");
         Ok(())
+    }
+
+    /// N4 (audit 2026-12-12): bring every note whose remote change was
+    /// committed but never reached its file (quit / crash / kill between
+    /// commit and render, or a failed write) up to date on disk. Runs at
+    /// start BEFORE the roost scan — so the scan never takes a stale file as
+    /// the newer side and undoes a received edit on every device — and on
+    /// each supervisor tick to retry failed writes. Lossless: if the file no
+    /// longer holds the text it held before the change (someone edited it
+    /// after the interruption), it is saved as a conflict copy first.
+    ///
+    /// GE-3: notes whose write keeps failing wait longer between supervisor
+    /// ticks (`RenderBackoff`: 10 s → 10 min), so a lasting collision or
+    /// read-only folder doesn't cost a listing and warning every 15 s. Startup
+    /// has a fresh backoff map, so every pending note is tried immediately.
+    /// Returns how many notes were written; `Err` if the journal can't be
+    /// read (nothing is decided then — the next call retries).
+    pub(super) async fn replay_pending_renders(
+        &self,
+    ) -> Result<usize, crate::sync::error::StoreError> {
+        let pending = self.inner.doc_store.lock().await.render_pending_all()?;
+        let still: std::collections::HashSet<NotePath> =
+            pending.iter().map(|(note, _)| note.clone()).collect();
+        self.inner.render_backoff.retain_only(&still);
+        let now = Instant::now();
+        let mut written = 0;
+        for (note, _) in pending {
+            if self.is_stopped() {
+                break;
+            }
+            if !self.inner.render_backoff.is_due(&note, now) {
+                continue;
+            }
+            // Same lock as every other writer of this note (SYN-I3).
+            let _guard = self.inner.note_locks.lock(&note).await;
+            match self.settle_pending_render_locked(&note).await {
+                PendingRender::Wrote => written += 1,
+                PendingRender::Settled => {}
+                PendingRender::Kept => self.inner.render_backoff.failed(&note, now),
+            }
+        }
+        if written > 0 {
+            info!(
+                written,
+                "replay_pending_renders: wrote received changes that hadn't reached disk"
+            );
+        }
+        Ok(written)
+    }
+
+    /// Bring ONE journalled note's file up to date with its doc. The caller
+    /// holds the note's lock. Shared by the startup/tick replay and by the
+    /// local-change path (a watcher or editor event on a note whose received
+    /// change hasn't reached disk must not re-ingest the stale file).
+    async fn settle_pending_render_locked(&self, note: &NotePath) -> PendingRender {
+        // F1 backstop for every door into this settle (replay at start and on
+        // each tick, a command's `settle_pending_render`, the local-change
+        // arms): if the user's delete is still open for the note and a file is
+        // there now, that file is the user's recreated note. Drop the intent
+        // and, if the file isn't the stale text the journal expects, the entry —
+        // the received change must not be written over the user's text.
+        self.drop_intent_of_recreated_note(note, None).await;
+        let (doc, expected_hex) = {
+            let store = self.inner.doc_store.lock().await;
+            // Re-check under the lock: a live adopt may have just finished it.
+            let expected_hex = match store.render_expected(note) {
+                Ok(Some(expected)) => expected,
+                Ok(None) => return PendingRender::Settled,
+                Err(e) => {
+                    warn!(note = %note, error = %e, "pending render: journal unreadable — will retry");
+                    return PendingRender::Kept;
+                }
+            };
+            match store.try_exists(note) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = store.render_done(note);
+                    return PendingRender::Settled;
+                }
+                // Unknown: closing the entry would forget a received change.
+                Err(e) => {
+                    warn!(note = %note, error = %e, "pending render: can't tell whether the note has a doc — will retry");
+                    return PendingRender::Kept;
+                }
+            }
+            match store.load_or_create(note) {
+                Ok(doc) => (doc, expected_hex),
+                Err(e) => {
+                    warn!(note = %note, error = %e, "pending render: can't load doc — will retry");
+                    return PendingRender::Kept;
+                }
+            }
+        };
+        let mut doc = doc;
+        let roost_fs = self.inner.roost_fs.as_deref();
+        if doc.is_deleted().unwrap_or(false) {
+            match super::peer::trash_in_roost(&self.inner.roost, roost_fs, note).await {
+                Ok(removed) => {
+                    if removed {
+                        let _ = self.inner.events.send(SyncEvent::NoteDeleted {
+                            path: note.0.clone(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    warn!(note = %note, error = %e, "pending render: trash failed — handing to the pending-trash retry");
+                    if let Err(e) = self.inner.pending_trash.lock().await.insert(note) {
+                        warn!(note = %note, error = %e, "pending render: pending_trash insert failed — will retry");
+                        return PendingRender::Kept;
+                    }
+                }
+            }
+            super::peer::mark_rendered(&self.inner.doc_store, note).await;
+            self.inner.render_backoff.settled(note);
+            return PendingRender::Settled;
+        }
+        // One read decides: in step → done; holds the expected pre-change
+        // text → write; holds anything else (edited after the interruption)
+        // → conflict copy first, then write. See `render_received`.
+        match super::peer::render_received(
+            &self.inner.roost,
+            roost_fs,
+            note,
+            &mut doc,
+            Some(&expected_hex),
+            Some(&self.inner.events),
+            Some(self.inner.delete_intents.as_ref()),
+        )
+        .await
+        {
+            // The user deleted this note and the tombstone is not committed
+            // yet: the entry stays open (its change is committed in the doc);
+            // the pending delete tombstones the note, or — if the user
+            // recreated the file — a later pass renders onto it.
+            Ok(super::peer::RenderOutcome::DeletePending) => PendingRender::Kept,
+            Ok(super::peer::RenderOutcome::Wrote) => {
+                let _ = self.inner.events.send(SyncEvent::NoteWritten {
+                    path: note.0.clone(),
+                });
+                super::peer::mark_rendered(&self.inner.doc_store, note).await;
+                self.inner.render_backoff.settled(note);
+                PendingRender::Wrote
+            }
+            Ok(super::peer::RenderOutcome::Unchanged) => {
+                super::peer::mark_rendered(&self.inner.doc_store, note).await;
+                self.inner.render_backoff.settled(note);
+                PendingRender::Settled
+            }
+            Ok(super::peer::RenderOutcome::Skipped { reason }) => {
+                let _ = self.inner.events.send(SyncEvent::NoteSyncFailed {
+                    path: note.0.clone(),
+                    reason,
+                });
+                super::peer::mark_rendered(&self.inner.doc_store, note).await;
+                self.inner.render_backoff.settled(note);
+                PendingRender::Settled
+            }
+            // Still open; next tick / next start tries again.
+            Ok(super::peer::RenderOutcome::Failed { .. }) | Err(_) => PendingRender::Kept,
+        }
+    }
+
+    /// If a received change to `note` is still waiting for its render, settle
+    /// it instead of ingesting the (stale) file, and return `true`. Caller
+    /// holds the note lock. An unreadable journal also returns `true`: we
+    /// can't tell whether the file is stale, so we don't ingest it now.
+    async fn settle_instead_of_ingest(&self, note: &NotePath) -> bool {
+        let pending = self.inner.doc_store.lock().await.render_pending(note);
+        match pending {
+            Ok(false) => false,
+            Ok(true) => {
+                debug!(note = %note, "local change on a note whose received change hasn't reached disk — writing it out instead of ingesting the stale file");
+                self.settle_pending_render_locked(note).await;
+                true
+            }
+            Err(e) => {
+                warn!(note = %note, error = %e, "render journal unreadable — not ingesting this change now");
+                true
+            }
+        }
     }
 
     /// SYN-B8 durable retry: re-attempt every failed tombstone-trash enrolled
@@ -526,25 +1060,17 @@ impl SyncEngine {
     /// Same as `notify_local_write` but for a deletion. Delegates to
     /// `mark_note_deleted`, the single chokepoint that records the CRDT
     /// tombstone, fans out to live peers, and pushes to offline peers.
+    ///
+    /// A failed commit is not lost: it leaves an open delete intent (so
+    /// recovery never restores the note) and emits `NoteSyncFailed`; the
+    /// supervisor retries it. The delete commands do not use this entry: they
+    /// write the intent before touching the file and call
+    /// [`Self::commit_user_deletes`].
+    // Public engine entry for "a delete whose file is already gone"; the
+    // commands use the guarded batch entry instead, so only tests call this.
+    #[allow(dead_code)]
     pub async fn notify_local_remove(&self, note_path: NotePath) {
         self.mark_note_deleted(note_path).await;
-    }
-
-    /// Propagate a note rename/move: tombstone the OLD path and write the NEW
-    /// path with its current content.
-    ///
-    /// Matches what the desktop file watcher already synthesizes for a rename
-    /// (tombstone + fresh doc), but is driven explicitly by the rename/move IPC
-    /// so it ALSO works on Android — the SAF `content://` watcher never fires,
-    /// so before this a rename left the old note live on every peer, only
-    /// surfaced the new path on its next edit, and `recover_missing_files`
-    /// re-rendered the old path back onto the renaming device (duplicate notes
-    /// locally and on every peer). Per Locked Decision #7 (path-based note ids)
-    /// a rename intentionally starts a fresh history at the new path rather
-    /// than carrying the old CRDT history across.
-    pub async fn notify_local_rename(&self, old: NotePath, new: NotePath, new_content: String) {
-        self.mark_note_deleted(old).await;
-        self.notify_local_write(new, new_content).await;
     }
 
     /// Record a delete as a CRDT tombstone and propagate it everywhere.
@@ -556,47 +1082,122 @@ impl SyncEngine {
     /// directly — if we queued before writing, an offline peer could receive a
     /// stale pre-delete snapshot.)
     ///
-    /// The on-disk markdown is normally trashed by the caller first (the delete
-    /// IPC command, or the watcher reacting to an external removal). We STILL
-    /// reconcile the disk here — under the per-note guard, right after the
-    /// tombstone commit — so the operation is atomic: a peer adopt that recreated
-    /// the file between the caller's trash and this commit is re-trashed before
-    /// the guard drops, and disk can never be left disagreeing with the
-    /// tombstone. Idempotent (a no-op when the file is already gone).
+    /// The on-disk markdown is trashed by the caller FIRST (the delete command,
+    /// after it saved a delete intent). This commits the tombstone only if the
+    /// file is still absent under the note lock and NEVER touches the disk (see
+    /// [`TombstoneOrigin::UserIntent`]). A failure is not returned from here: it
+    /// leaves an open intent + a `NoteSyncFailed` event (see
+    /// [`Self::commit_tombstone`], which does return it).
+    #[allow(dead_code)] // reached through `notify_local_remove` (tests only)
     pub async fn mark_note_deleted(&self, note_path: NotePath) {
-        self.commit_tombstone(note_path, TombstoneOrigin::Intentional, Instant::now())
-            .await;
+        let note_path = note_path.into_canonical();
+        match self
+            .commit_tombstone(
+                note_path.clone(),
+                TombstoneOrigin::UserIntent,
+                Instant::now(),
+            )
+            .await
+        {
+            Ok(outcome) if outcome.settles_intent() => {
+                if let Err(e) = self.inner.delete_intents.settle_idle(&[note_path]) {
+                    warn!(error = %e, "mark_note_deleted: could not drop the settled delete intent");
+                }
+            }
+            // `Skipped`: the intent (if any) stays open. `Err`: already surfaced
+            // and recorded by `commit_tombstone`.
+            Ok(_) | Err(_) => {}
+        }
     }
 
     /// The ONE tombstone writer. Both entry points funnel here:
-    /// [`Self::mark_note_deleted`] (`Intentional`: the user/IPC delete, whose
-    /// caller already trashed the file) and the watcher-inferred path
-    /// (`InferredFromDisk`, via `verify_then_tombstone`).
+    /// [`Self::mark_note_deleted`] / the delete commands (`UserIntent`: the file
+    /// was already trashed) and the watcher-inferred path (`InferredFromDisk`,
+    /// via `verify_then_tombstone`).
+    ///
+    /// Returns what it did, or the storage error. A failure is NEVER silent:
+    /// it is logged and surfaced as `NoteSyncFailed`, and for a user delete it
+    /// also leaves an open delete intent so the note is not restored by
+    /// `recover_missing_files` and the commit is retried (finding 2).
+    ///
+    /// Both origins decide "the file is absent" UNDER the per-note lock, in the
+    /// same critical section as the CRDT commit (SYN-I3). A file recreated
+    /// between the caller's trash / the watcher's look and this lock (editor
+    /// atomic save, git checkout, the user re-creating the note) is a newer file:
+    /// it is never tombstoned and never trashed. Neither origin touches the disk.
     ///
     /// An inferred tombstone is only a GUESS from "the file looked gone a moment
-    /// ago", so everything that guess rests on is re-checked UNDER the per-note
-    /// lock, in the same critical section as the CRDT commit (SYN-I3): the doc
-    /// is not already deleted, and the file is STILL absent. A file recreated
-    /// between the watcher's check and this lock (editor atomic save, git
-    /// checkout, the user re-creating the note) is therefore never tombstoned and
-    /// never trashed. An inferred tombstone also never touches the disk: absence
-    /// was just verified under the lock, so there is nothing to trash.
+    /// ago", so it is also judged by the mass-missing breaker and only commits a
+    /// doc that is not already deleted. A user intent is the user's own act: the
+    /// breaker does not apply.
     ///
     /// `scheduled_at` is when an inferred removal was scheduled (ignored for
-    /// `Intentional`). The roost look it relies on must have started AFTER it: an
+    /// `UserIntent`). The roost look it relies on must have started AFTER it: an
     /// older cached "allow" cannot vouch for a removal it never saw.
     pub(super) async fn commit_tombstone(
         &self,
         note_path: NotePath,
         origin: TombstoneOrigin,
         scheduled_at: Instant,
+    ) -> SyncResult<TombstoneOutcome> {
+        let result = self
+            .commit_tombstone_raw(&note_path, origin, scheduled_at)
+            .await;
+        if let Err(e) = &result {
+            self.leave_intent_after_failed_commit(&note_path, origin, e);
+            self.announce_tombstone_failure(&note_path, e);
+        }
+        result
+    }
+
+    /// What a failed tombstone commit leaves behind besides the `Err`: for a
+    /// user delete, an open intent (a no-op if the command already saved one).
+    fn leave_intent_after_failed_commit(
+        &self,
+        note_path: &NotePath,
+        origin: TombstoneOrigin,
+        error: &crate::sync::error::SyncError,
     ) {
+        warn!(note = %note_path, error = %error, ?origin, "tombstone commit failed");
+        if origin == TombstoneOrigin::UserIntent {
+            if let Err(e) = self.inner.delete_intents.record(note_path) {
+                warn!(note = %note_path, error = %e, "could not save a delete intent after a failed tombstone commit — a restart before the retry may restore this note");
+            }
+        }
+    }
+
+    /// Tell the UI one deleted note could not be recorded for sync (yet).
+    pub(super) fn announce_tombstone_failure(
+        &self,
+        note_path: &NotePath,
+        error: &crate::sync::error::SyncError,
+    ) {
+        let _ = self.inner.events.send(SyncEvent::NoteSyncFailed {
+            path: note_path.0.clone(),
+            reason: format!(
+                "this deleted note could not be recorded for sync yet; Corvux keeps retrying: {error}"
+            ),
+        });
+    }
+
+    /// The tombstone commit itself. No side effects on failure: the callers
+    /// ([`Self::commit_tombstone`] and the batch entries) decide what a failure
+    /// leaves behind.
+    pub(super) async fn commit_tombstone_raw(
+        &self,
+        note_path: &NotePath,
+        origin: TombstoneOrigin,
+        scheduled_at: Instant,
+    ) -> SyncResult<TombstoneOutcome> {
+        // F3: decided, locked and committed by the canonical note identity.
+        let canonical = note_path.clone().into_canonical();
+        let note_path = &canonical;
         // Same roost-switch guard as `apply_local_change` (L-6): a delete
         // dequeued just before a roost switch could otherwise write a tombstone
         // into the OLD roost's DocStore after the new engine is up. Bail if the
         // engine has been stopped.
         if self.is_stopped() {
-            return;
+            return Ok(TombstoneOutcome::Skipped);
         }
         // An INFERRED delete is judged against the whole roost first (BEFORE the
         // note lock: the look walks the roost): a missing/empty/unreadable root or
@@ -610,135 +1211,156 @@ impl SyncEngine {
                     ?verdict,
                     "inferred removal suppressed: the roost looks unavailable or mass-emptied — no tombstone written"
                 );
-                return;
+                return Ok(TombstoneOutcome::Skipped);
             }
         }
-        // Commit the tombstone AND reconcile the disk trash as ONE guarded unit
-        // (commit+disk atomicity — see `note_locks`). `newly_deleted` gates the
-        // peer fan-out below: on the desktop double-fire (IPC + watcher both
-        // reach here) the second pass still runs the disk reconcile but skips
-        // re-propagating.
-        let newly_deleted;
+        // Decide, commit and (never) touch the disk as ONE guarded unit
+        // (commit+disk atomicity — see `note_locks`). Only a NEWLY committed
+        // tombstone reaches the fan-out below: on the desktop double-fire (IPC +
+        // watcher both reach here) the second pass returns `AlreadyDeleted`.
         {
-            let _note_guard = self.inner.note_locks.lock(&note_path).await;
-            if origin == TombstoneOrigin::InferredFromDisk {
-                // Existence is decided UNDER the lock — never on a pre-lock
-                // check (that is the recreate race). An unreadable probe means
-                // "don't know", and we never delete on doubt.
-                match self.note_exists_on_disk(&note_path).await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        info!(
-                            note = %note_path,
-                            "inferred removal not confirmed — file present under the note lock; skipping tombstone (transient FS event, not a real delete)"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        warn!(
-                            note = %note_path,
-                            error = %e,
-                            "inferred removal: existence check failed — skipping tombstone (fail-safe: never delete on uncertainty)"
-                        );
-                        return;
-                    }
+            let _note_guard = self.inner.note_locks.lock(note_path).await;
+            // Existence is decided UNDER the lock — never on a pre-lock check
+            // (that is the recreate race). An unreadable probe means "don't know",
+            // and we never delete on doubt.
+            match self.note_exists_on_disk(note_path).await {
+                Ok(false) => {}
+                Ok(true) if origin == TombstoneOrigin::UserIntent => {
+                    info!(
+                        note = %note_path,
+                        "delete intent: a file exists at this path now (recreated, or the delete never happened) — keeping the newer file, no tombstone"
+                    );
+                    // F1: the newer file is the user's; a received change still
+                    // journalled for the deleted text must not be written over it
+                    // (at startup this runs before the render replay).
+                    self.release_journal_for_users_file(note_path, None).await;
+                    return Ok(TombstoneOutcome::NewerFileKept);
+                }
+                Ok(true) => {
+                    info!(
+                        note = %note_path,
+                        "inferred removal not confirmed — file present under the note lock; skipping tombstone (transient FS event, not a real delete)"
+                    );
+                    return Ok(TombstoneOutcome::Skipped);
+                }
+                // A user delete that cannot tell stays open and is retried; an
+                // inferred one just skips (fail-safe).
+                Err(e) if origin == TombstoneOrigin::UserIntent => return Err(e),
+                Err(e) => {
+                    warn!(
+                        note = %note_path,
+                        error = %e,
+                        "inferred removal: existence check failed — skipping tombstone (fail-safe: never delete on uncertainty)"
+                    );
+                    return Ok(TombstoneOutcome::Skipped);
                 }
             }
             // 1. Persist the tombstone.
             {
                 let store = self.inner.doc_store.lock().await;
-                match store.load_or_create(&note_path) {
-                    Ok(mut doc) => match doc.is_deleted() {
-                        // Inferred removal of an already-deleted note: nothing to
-                        // do, and the disk must NOT be reconciled (a present
-                        // file here is a user recreation the scan deliberately
-                        // leaves alone — see `scan_roost`).
-                        Ok(true) if origin == TombstoneOrigin::InferredFromDisk => {
-                            self.inner.disk_seen.forget(&note_path);
-                            return;
-                        }
-                        // Already tombstoned (double-fire). Skip the redundant
-                        // CRDT op — writing a second tombstone would clobber
-                        // `deleted_at` — but still fall through to the disk
-                        // reconcile below in case a copy was recreated.
-                        Ok(true) => newly_deleted = false,
-                        Ok(false) => {
-                            // Rule 3 of the breaker, enforced ATOMICALLY at the
-                            // commit: the roost look is a snapshot and may be
-                            // stale by now, so the rolling count of inferred
-                            // tombstones has the last word. Reserved only here,
-                            // once the file is confirmed absent under the lock, so
-                            // every reservation is a real commit.
-                            let reserved = origin == TombstoneOrigin::InferredFromDisk;
-                            if reserved {
-                                if let Err(recent) =
-                                    self.inner.removal_guard.reserve(Instant::now())
-                                {
-                                    self.announce_removal_suppressed(RemovalVerdict::RateLimited {
-                                        recent,
-                                    });
-                                    return;
-                                }
-                            }
-                            if let Err(e) = doc.mark_deleted(super::util::now_millis()) {
-                                warn!(note = %note_path, error = %e, "mark_note_deleted: mark_deleted failed");
-                                if reserved {
-                                    self.inner.removal_guard.release();
-                                }
-                                return;
-                            }
-                            if let Err(e) = store.save(&note_path, &mut doc) {
-                                warn!(note = %note_path, error = %e, "mark_note_deleted: docstore save failed");
-                                if reserved {
-                                    self.inner.removal_guard.release();
-                                }
-                                return;
-                            }
-                            newly_deleted = true;
-                        }
-                        Err(e) => {
-                            warn!(note = %note_path, error = %e, "mark_note_deleted: is_deleted check failed");
-                            return;
-                        }
-                    },
-                    Err(e) => {
-                        warn!(note = %note_path, error = %e, "mark_note_deleted: load_or_create failed");
-                        return;
+                // A note this device never held has nothing to delete.
+                // `load_or_create` would make a fresh doc for the path, and the
+                // tombstone written into it would be pushed to every peer as a
+                // delete of THEIR note with that name (a note created and removed
+                // before the first ingest, a folder delete on Android where
+                // notes were never seeded, an inferred removal of an unseeded
+                // file). Decided under the note lock, with the store lock held.
+                // An unknown answer is an `Err` (F6): never "nothing to delete",
+                // which would settle the user's intent with no tombstone.
+                if !store.try_exists(note_path)? {
+                    if origin == TombstoneOrigin::InferredFromDisk {
+                        self.inner.disk_seen.forget(note_path);
+                    }
+                    debug!(
+                        note = %note_path,
+                        ?origin,
+                        "tombstone: this device never held the note — nothing to delete, no tombstone written"
+                    );
+                    return Ok(TombstoneOutcome::NothingToDelete);
+                }
+                let mut doc = store.load_or_create(note_path)?;
+                if doc.is_deleted()? {
+                    // Inferred removal of an already-deleted note: nothing to do
+                    // (the file is absent, verified above).
+                    if origin == TombstoneOrigin::InferredFromDisk {
+                        self.inner.disk_seen.forget(note_path);
+                    }
+                    // The file is absent under the note lock and the doc is
+                    // already tombstoned: close any lingering render-journal
+                    // entry (e.g. a remote tombstone committed before a crash)
+                    // so a later replay cannot trash a newly recreated file.
+                    if let Err(e) = store.render_done(note_path) {
+                        warn!(note = %note_path, error = %e, "tombstone: couldn't close the note's render-journal entry");
+                    }
+                    self.inner.render_backoff.settled(note_path);
+                    // Already tombstoned (double-fire). Skip the redundant CRDT
+                    // op — writing a second tombstone would clobber `deleted_at`.
+                    return Ok(TombstoneOutcome::AlreadyDeleted);
+                }
+                // Rule 3 of the breaker, enforced ATOMICALLY at the commit: the
+                // roost look is a snapshot and may be stale by now, so the
+                // rolling count of inferred tombstones has the last word.
+                // Reserved only here, once the file is confirmed absent under
+                // the lock, so every reservation is a real commit.
+                let reserved = origin == TombstoneOrigin::InferredFromDisk;
+                if reserved {
+                    if let Err(recent) = self.inner.removal_guard.reserve(Instant::now()) {
+                        self.announce_removal_suppressed(RemovalVerdict::RateLimited { recent });
+                        return Ok(TombstoneOutcome::Skipped);
+                    }
+                    if let Err(verdict) = self
+                        .inner
+                        .removal_guard
+                        .reserve_daily(&self.inner.state_dir, super::util::now_millis())
+                    {
+                        self.inner.removal_guard.release();
+                        self.announce_removal_suppressed(verdict);
+                        return Ok(TombstoneOutcome::Skipped);
                     }
                 }
+                let committed = doc
+                    .mark_deleted(super::util::now_millis())
+                    .and_then(|()| Ok(store.save_authored(note_path, &mut doc)?));
+                if let Err(e) = committed {
+                    if reserved {
+                        self.inner.removal_guard.release();
+                    }
+                    return Err(e);
+                }
+                // The file is gone and the doc now says so: nothing is waiting
+                // to be rendered. A journal entry left by a change received
+                // between the trash and this commit (its renderer refused to
+                // recreate the file) would otherwise be "settled" later, on a
+                // tombstoned doc, by trashing whatever the user wrote here.
+                if let Err(e) = store.render_done(note_path) {
+                    warn!(note = %note_path, error = %e, "tombstone: couldn't close the note's render-journal entry");
+                }
+                self.inner.render_backoff.settled(note_path);
             }
             // The note now has a tombstone; it needs no "was on disk" evidence
             // any more (a later recreation is re-marked by the scan/watcher).
-            self.inner.disk_seen.forget(&note_path);
-            // 2. Reconcile disk under the SAME guard. An INFERRED tombstone
-            //    verified the file absent a few lines up, under this same
-            //    guard, so there is nothing to reconcile — and it must not trash
-            //    anything the user could have written since.
-            if origin == TombstoneOrigin::Intentional {
-                self.reconcile_trash_under_guard(&note_path).await;
-            } else if newly_deleted {
+            self.inner.disk_seen.forget(note_path);
+            // 2. The disk is NOT touched. Absence was verified a few lines up,
+            //    under this same guard, so there is nothing to reconcile — and
+            //    nothing the user could have written since may be trashed.
+            if origin == TombstoneOrigin::InferredFromDisk {
                 // IP-12: an INFERRED delete (external removal while sync is on)
                 // is the one delete no other component announces: the index
-                // watcher goes inert while sync runs, and the disk trash above is
-                // skipped (the file is already gone), so nothing else would tell
+                // watcher goes inert while sync runs, so nothing else would tell
                 // the graph / search / edit history the note is gone. Emit
                 // `NoteDeleted` once, here, under the same lock as the commit
-                // (`newly_deleted` is false on a second inference, which returns
-                // earlier still). The frontend re-probes the file before it purges.
+                // (a second inference returns `AlreadyDeleted` earlier still).
+                // The frontend re-probes the file before it purges.
                 let _ = self.inner.events.send(SyncEvent::NoteDeleted {
                     path: note_path.0.clone(),
                 });
             }
         }
-        // Already tombstoned: the first pass fanned out + queued; only the disk
-        // reconcile above needed re-running this time.
-        if !newly_deleted {
-            return;
-        }
 
-        // 3. Fan out to live peers. Their `handle_local` sees the doc is
-        //    already deleted and just marks it dirty, so the tombstone
-        //    propagates via the normal Automerge sync path.
+        // 3. Fan out to live peers. A peer task never writes: its `handle_local`
+        //    only marks the note dirty (the tombstone is already committed
+        //    above), so the tombstone propagates via the normal Automerge sync
+        //    path.
         let change = LocalChange::Removed {
             path: note_path.clone(),
         };
@@ -753,7 +1375,7 @@ impl SyncEngine {
         for handle in peers {
             if let Err(e) = handle.send_local(change.clone()) {
                 debug!(
-                    peer = %handle.display_name,
+                    peer = %handle.device_id,
                     error = %e,
                     "mark_note_deleted: peer channel closed/full, queueing for retry"
                 );
@@ -770,40 +1392,8 @@ impl SyncEngine {
         // 3. Push to offline peers via the queue. The FullDoc snapshot now
         //    carries `deleted=true`, so an offline peer learns of the delete
         //    on its next pull — no separate delete protocol needed.
-        self.queue_push_to_offline_peers(note_path).await;
-    }
-
-    /// Make the disk agree with a tombstone that was JUST committed. The caller
-    /// holds the note's guard. Normal path — already trashed by the caller —
-    /// returns `Ok(false)` (nothing to remove). If a concurrent adopt recreated
-    /// the file, `Ok(true)` means we just re-trashed it, so emit `NoteDeleted`
-    /// for UIs without a live watcher (SAF).
-    async fn reconcile_trash_under_guard(&self, note_path: &NotePath) {
-        match self.trash_note(note_path).await {
-            Ok(true) => {
-                let _ = self.inner.events.send(SyncEvent::NoteDeleted {
-                    path: note_path.0.clone(),
-                });
-            }
-            Ok(false) => {}
-            // SYN-I5/B8: the tombstone is committed but the disk trash
-            // failed. The startup scan does NOT re-reconcile (it SKIPS
-            // tombstoned-present notes to avoid auto-un-deleting a user's
-            // recreated file — `scan.rs`), so without this the file would
-            // survive silently. Surface it AND enroll for durable retry —
-            // the supervisor re-attempts the trash each tick (twin of the
-            // live receive path).
-            Err(e) => {
-                warn!(note = %note_path, error = %e, "mark_note_deleted: disk reconcile-trash failed — enrolling for retry");
-                let _ = self.inner.events.send(SyncEvent::NoteSyncFailed {
-                    path: note_path.0.clone(),
-                    reason: format!("could not trash deleted note: {e}"),
-                });
-                if let Err(e) = self.inner.pending_trash.lock().await.insert(note_path) {
-                    warn!(note = %note_path, error = %e, "mark_note_deleted: pending_trash insert failed");
-                }
-            }
-        }
+        self.queue_push_to_offline_peers(note_path.clone()).await;
+        Ok(TombstoneOutcome::Committed)
     }
 
     /// Clear a note's tombstone (the inverse of `mark_note_deleted`). This is
@@ -819,6 +1409,7 @@ impl SyncEngine {
     /// `handle_local` propagates `deleted=false`. We still push to offline
     /// peers here so the cleared flag reaches them via the queue's FullDoc.
     pub async fn restore_note(&self, note_path: NotePath) {
+        let note_path = note_path.into_canonical();
         {
             let _note_guard = self.inner.note_locks.lock(&note_path).await;
             let store = self.inner.doc_store.lock().await;
@@ -842,7 +1433,7 @@ impl SyncEngine {
                 warn!(note = %note_path, error = %e, "restore_note: restore failed");
                 return;
             }
-            if let Err(e) = store.save(&note_path, &mut doc) {
+            if let Err(e) = store.save_authored(&note_path, &mut doc) {
                 warn!(note = %note_path, error = %e, "restore_note: docstore save failed");
                 return;
             }
@@ -898,5 +1489,72 @@ impl SyncEngine {
             ),
             Err(e) => warn!(error = %e, "reap_old_tombstones: GC sweep failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod first_ingest_tests {
+    use super::*;
+    use crate::sync::store::doc_store::DocStore;
+
+    fn store(dir: &std::path::Path, n: u8) -> DocStore {
+        let s = DocStore::new(dir.to_path_buf(), DeviceId([n; 16]));
+        s.init().unwrap();
+        s
+    }
+
+    /// N3b: the same new file ingested on two devices (iCloud also syncing
+    /// the roost) must merge to ONE text object — both devices keep the text,
+    /// and a later edit on either side shows up on both.
+    #[test]
+    fn same_new_file_on_two_devices_merges_to_one_text_object() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (store(da.path(), 1), store(db.path(), 2));
+        let path = NotePath("Daily/2026-12-12.md".into());
+        let body = "# 12 Dec\n\n- [ ] call the bank";
+        for s in [&a, &b] {
+            let (mut doc, created) = load_or_seed(s, &path, body).unwrap();
+            assert!(created);
+            assert!(
+                !doc.apply_markdown(body).unwrap(),
+                "seed already holds the text"
+            );
+            s.save(&path, &mut doc).unwrap();
+        }
+        let mut doc_a = a.load_or_create(&path).unwrap();
+        let mut doc_b = b.load_or_create(&path).unwrap();
+        assert!(
+            !doc_a.merge(&mut doc_b).unwrap(),
+            "identical seeds: merge is a no-op"
+        );
+        // Control — the old first ingest: per-device actors build two
+        // independent histories (two text objects) for the very same text.
+        let mut x = NoteDoc::new(DeviceId([1; 16])).unwrap();
+        let mut y = NoteDoc::new(DeviceId([2; 16])).unwrap();
+        x.apply_markdown(body).unwrap();
+        y.apply_markdown(body).unwrap();
+        assert!(
+            x.merge(&mut y).unwrap(),
+            "per-device first ingest diverges even for identical text"
+        );
+        // An edit on B must be what A renders after merging — not hidden
+        // behind a second text object.
+        doc_b
+            .apply_markdown("# 12 Dec\n\n- [x] call the bank")
+            .unwrap();
+        doc_a.merge(&mut doc_b).unwrap();
+        assert_eq!(doc_a.render().unwrap(), "# 12 Dec\n\n- [x] call the bank");
+    }
+
+    #[test]
+    fn an_existing_note_is_loaded_not_reseeded() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path(), 1);
+        let path = NotePath("n.md".into());
+        let (mut doc, _) = load_or_seed(&s, &path, "v1").unwrap();
+        s.save(&path, &mut doc).unwrap();
+        let (doc, created) = load_or_seed(&s, &path, "v2").unwrap();
+        assert!(!created);
+        assert_eq!(doc.render().unwrap(), "v1");
     }
 }

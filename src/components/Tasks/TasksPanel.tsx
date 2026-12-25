@@ -315,7 +315,6 @@ export default function TasksPanel(props: TasksPanelProps) {
           title="Add task"
           placement="center"
           onClose={closeAddSheet}
-          handleAndroidBack
           footer={
             <div class="p-3">
               <button

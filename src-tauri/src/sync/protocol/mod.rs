@@ -81,7 +81,18 @@ impl<'de> Deserialize<'de> for NotePath {
                         "note path exceeds {MAX_NOTE_PATH_BYTES} bytes"
                     )));
                 }
-                Ok(NotePath(value.to_owned()))
+                // F3: every path decoded off the wire (or out of a persisted
+                // store) becomes the canonical identity HERE, so no frame
+                // handler can forget to normalize. The bound is checked on the
+                // raw input BEFORE allocating, and again on the canonical form
+                // (NFC can lengthen a few characters).
+                let canonical = canonical_note_str(value);
+                if canonical.len() > MAX_NOTE_PATH_BYTES {
+                    return Err(E::custom(format!(
+                        "note path exceeds {MAX_NOTE_PATH_BYTES} bytes"
+                    )));
+                }
+                Ok(NotePath(canonical.into_owned()))
             }
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
@@ -93,7 +104,17 @@ impl<'de> Deserialize<'de> for NotePath {
                         "note path exceeds {MAX_NOTE_PATH_BYTES} bytes"
                     )));
                 }
-                Ok(NotePath(value))
+                match canonical_note_str(&value) {
+                    std::borrow::Cow::Borrowed(_) => Ok(NotePath(value)),
+                    std::borrow::Cow::Owned(canonical) => {
+                        if canonical.len() > MAX_NOTE_PATH_BYTES {
+                            return Err(E::custom(format!(
+                                "note path exceeds {MAX_NOTE_PATH_BYTES} bytes"
+                            )));
+                        }
+                        Ok(NotePath(canonical))
+                    }
+                }
             }
         }
 
@@ -101,9 +122,53 @@ impl<'de> Deserialize<'de> for NotePath {
     }
 }
 
+/// The ONE note-identity function (F3, 2026-12-13): the canonical (NFC) form of
+/// a roost-relative note path. Two filenames that differ only in Unicode
+/// normalization (`caf\u{e9}.md` vs `cafe\u{301}.md`) are ONE note to sync: one
+/// document, one lock, one journal/outbox/intent entry, one wire name. This is
+/// the only place a note path is normalized; every other site calls it (the
+/// `f3_*` guard in `tests/sync_invariants.rs` pins that `.nfc()` appears
+/// nowhere else on the sync surface).
+///
+/// Borrowed when the input already is canonical (the common case: ASCII and
+/// already-NFC names), so a hot path pays one check and no allocation. The
+/// whole relative path is covered, folders included: `caf\u{e9}/x.md` and
+/// `cafe\u{301}/x.md` are one identity.
+pub fn canonical_note_str(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.is_ascii() || unicode_normalization::is_nfc(raw) {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        use unicode_normalization::UnicodeNormalization;
+        std::borrow::Cow::Owned(raw.nfc().collect())
+    }
+}
+
 impl NotePath {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The note identity for a raw roost-relative path (any Unicode form).
+    /// See [`canonical_note_str`].
+    pub fn canonical(raw: impl AsRef<str>) -> NotePath {
+        NotePath(canonical_note_str(raw.as_ref()).into_owned())
+    }
+
+    /// Is this path already in canonical form? Stores refuse anything else, so
+    /// a code path that forgot to normalize fails loudly instead of silently
+    /// splitting one note into two identities.
+    pub fn is_canonical(&self) -> bool {
+        matches!(canonical_note_str(&self.0), std::borrow::Cow::Borrowed(_))
+    }
+
+    /// Canonicalize in place of a possibly non-canonical value, without
+    /// copying when it already is canonical.
+    pub fn into_canonical(self) -> NotePath {
+        if self.is_canonical() {
+            self
+        } else {
+            NotePath::canonical(&self.0)
+        }
     }
 }
 
@@ -703,5 +768,92 @@ mod tests {
                 _ => panic!("wrong variant"),
             }
         }
+    }
+
+    const F3_NFC: &str = "caf\u{e9}/n\u{e9}.md";
+    const F3_NFD: &str = "cafe\u{301}/ne\u{301}.md";
+
+    /// F3: every `NotePath` decoded off the wire is the canonical identity, in
+    /// EVERY frame that carries one, so no handler can forget to normalize.
+    /// (Encoding keeps whatever spelling the sender used: an old peer's raw
+    /// NFD path is folded on arrival.)
+    #[test]
+    fn f3_every_decoded_note_path_is_canonical() {
+        let raw = || NotePath(F3_NFD.into());
+        let frames = vec![
+            Message::SyncMessage {
+                path: raw(),
+                bytes: vec![1],
+            },
+            Message::NoteList {
+                paths: vec![raw(), NotePath("plain.md".into())],
+            },
+            Message::RequestFullDoc { path: raw() },
+            Message::FullDoc {
+                path: raw(),
+                bytes: vec![1],
+            },
+            Message::FullDocChunk {
+                path: raw(),
+                chunk_index: 0,
+                chunk_count: 2,
+                bytes: vec![1],
+            },
+            Message::NoteDelete {
+                path: raw(),
+                at_millis: 1,
+            },
+        ];
+        for frame in frames {
+            let bytes = encode(&frame).unwrap();
+            let paths: Vec<NotePath> = match decode(&bytes).unwrap() {
+                Message::SyncMessage { path, .. }
+                | Message::RequestFullDoc { path }
+                | Message::FullDoc { path, .. }
+                | Message::FullDocChunk { path, .. }
+                | Message::NoteDelete { path, .. } => vec![path],
+                Message::NoteList { paths } => paths,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert!(
+                paths.iter().all(NotePath::is_canonical),
+                "{frame:?} decoded to a non-canonical path: {paths:?}"
+            );
+            assert_eq!(paths[0], NotePath(F3_NFC.into()));
+        }
+    }
+
+    /// F3: the path bound is checked before allocating AND on the canonical
+    /// form (NFC can lengthen a string: U+0344 is 2 bytes and becomes 4).
+    #[test]
+    fn f3_a_path_that_grows_past_the_cap_when_canonical_is_rejected() {
+        let raw = format!("a{}", "\u{344}".repeat((MAX_NOTE_PATH_BYTES - 1) / 2));
+        assert!(
+            raw.len() <= MAX_NOTE_PATH_BYTES,
+            "fixture must pass the raw bound"
+        );
+        assert!(NotePath::canonical(&raw).0.len() > MAX_NOTE_PATH_BYTES);
+        let bytes = encode(&Message::RequestFullDoc {
+            path: NotePath(raw),
+        })
+        .unwrap();
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn f3_canonical_is_idempotent_and_leaves_canonical_paths_borrowed() {
+        assert_eq!(NotePath::canonical(F3_NFD).0, F3_NFC);
+        assert_eq!(NotePath::canonical(F3_NFC).0, F3_NFC);
+        assert!(NotePath(F3_NFC.into()).is_canonical());
+        assert!(!NotePath(F3_NFD.into()).is_canonical());
+        assert!(matches!(
+            canonical_note_str("plain/a.md"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            canonical_note_str(F3_NFC),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(NotePath(F3_NFD.into()).into_canonical().0, F3_NFC);
     }
 }

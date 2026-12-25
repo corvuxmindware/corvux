@@ -4,6 +4,8 @@ import { confirmDialog } from "../../lib/confirm";
 import { toastStore } from "../Toast/Toast";
 import { roostStore } from "../../stores/roost";
 import { isMobile } from "../../lib/platform";
+import { agentRuleLine, claudeCodeDenyRules } from "../../lib/mcp-agent-rule";
+import AgentSkillInstall from "./AgentSkillInstall";
 
 /**
  * "Connect AI tools" settings section.
@@ -19,6 +21,8 @@ export default function McpToolsSection() {
   const [status, setStatus] = createSignal<string>("");
   const [busy, setBusy] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
+  const [ruleCopied, setRuleCopied] = createSignal(false);
+  const [denyCopied, setDenyCopied] = createSignal(false);
   const [mode, setMode] = createSignal<McpMode>("read-only");
 
   const connected = () => status().startsWith("Connected");
@@ -41,17 +45,28 @@ export default function McpToolsSection() {
     },
   );
 
-  async function copyConfig() {
-    const text = config();
+  async function copyText(text: string | undefined, setFlag: (on: boolean) => void) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setFlag(true);
+      setTimeout(() => setFlag(false), 1500);
     } catch {
       toastStore.show("Couldn't copy — select the text and copy it manually.", "error");
     }
   }
+
+  const copyConfig = () => copyText(config(), setCopied);
+  const ruleLine = () => {
+    const roost = roostStore.roostPath();
+    return roost ? agentRuleLine(roost) : "";
+  };
+  const copyRule = () => copyText(ruleLine(), setRuleCopied);
+  const denyRules = () => {
+    const roost = roostStore.roostPath();
+    return roost ? claudeCodeDenyRules(roost) : null;
+  };
+  const copyDeny = () => copyText(denyRules() ?? undefined, setDenyCopied);
 
   async function refreshStatus() {
     if (!isTauri) {
@@ -194,6 +209,20 @@ export default function McpToolsSection() {
             Claude Desktop so it reloads the connection.
           </p>
 
+          <div class="border-t border-border pt-3 space-y-1">
+            <div class="text-text-primary text-sm">After you connect</div>
+            <p class="text-text-muted text-[11px] leading-relaxed">
+              Check that it works: ask your AI app to “search my Corvux notes
+              for” a topic you have written about. With <b>Read only</b> it can
+              search and read, but it can't save. To let it add notes, tasks
+              and reminders, choose a higher access level. Then press Connect
+              again for Claude Desktop, or copy the config below again for
+              other apps.
+            </p>
+          </div>
+
+          <AgentSkillInstall />
+
           <Show when={roostStore.roostPath()}>
             <div class="border-t border-border pt-3 space-y-2">
               <div class="flex items-center justify-between gap-3">
@@ -223,6 +252,50 @@ export default function McpToolsSection() {
                 If you move or reinstall Corvux, copy this again — the path
                 changes.
               </p>
+
+              <div class="flex items-center justify-between gap-3 pt-1">
+                <div class="min-w-0 text-text-muted text-xs">
+                  Claude Code, Cursor and Codex can also edit files on their
+                  own. The Corvux skill above tells them not to. Without the
+                  skill, or to be extra sure, add this line to the project's
+                  rules file (CLAUDE.md, AGENTS.md or a Cursor rule).
+                </div>
+                <button
+                  onClick={copyRule}
+                  class="px-3 py-1.5 rounded-md bg-bg-secondary border border-border text-text-primary text-xs font-medium hover:bg-bg-hover transition-colors shrink-0"
+                >
+                  {ruleCopied() ? "Copied!" : "Copy"}
+                </button>
+              </div>
+              <pre class="text-text-secondary text-[11px] leading-relaxed bg-bg-secondary border border-border rounded-lg p-3 whitespace-pre-wrap">
+                {ruleLine()}
+              </pre>
+
+              <Show when={denyRules()}>
+                {(rules) => (
+                  <>
+                    <div class="flex items-center justify-between gap-3 pt-1">
+                      <div class="min-w-0 text-text-muted text-xs">
+                        Optional, Claude Code only: an extra block. Put this in{" "}
+                        <code>~/.claude/settings.json</code> (if it already has
+                        a <code>deny</code> list, add these two lines to it).
+                        Claude Code's own file tools then can't open this
+                        folder; the Corvux tools still work. Shell commands
+                        can still read it, so keep the rules line above too.
+                      </div>
+                      <button
+                        onClick={copyDeny}
+                        class="px-3 py-1.5 rounded-md bg-bg-secondary border border-border text-text-primary text-xs font-medium hover:bg-bg-hover transition-colors shrink-0"
+                      >
+                        {denyCopied() ? "Copied!" : "Copy"}
+                      </button>
+                    </div>
+                    <pre class="text-text-secondary text-[11px] leading-relaxed bg-bg-secondary border border-border rounded-lg p-3 overflow-x-auto whitespace-pre">
+                      {rules()}
+                    </pre>
+                  </>
+                )}
+              </Show>
             </div>
           </Show>
         </div>

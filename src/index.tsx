@@ -4,6 +4,7 @@ import App from "./App";
 import { installNativeContextMenuGuard } from "./lib/native-context-menu";
 import { installReloadShortcutGuard } from "./lib/native-shortcuts";
 import { nudgeFirstPaint } from "./lib/force-first-paint";
+import { markMobilePage } from "./lib/platform";
 import "./styles/global.css";
 
 // Block the WebView's default right-click menu (Edge's "Save as / Print /
@@ -17,6 +18,9 @@ installNativeContextMenuGuard();
 if (import.meta.env.PROD) {
   installReloadShortcutGuard();
 }
+
+// Before the first draw, so the phone-only styles never pop in late.
+markMobilePage();
 
 function ErrorFallback(props: { error: Error; reset: () => void }) {
   return (

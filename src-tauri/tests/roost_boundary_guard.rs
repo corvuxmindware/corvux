@@ -36,6 +36,9 @@
 //!   call is the regression, and unit tests on the choke point alone cannot see
 //!   it.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -191,10 +194,7 @@ fn count_lines_in_text(text: &str, needles: &[&str]) -> usize {
     let mut pending_test = false;
 
     for raw in text.lines() {
-        let code = match raw.find("//") {
-            Some(i) => &raw[..i],
-            None => raw,
-        };
+        let code = support::strip_line_comment(raw);
         let opens = code.matches('{').count() as i64;
         let closes = code.matches('}').count() as i64;
         let trimmed = code.trim_start();
@@ -331,6 +331,7 @@ const RAW_FS_BASELINE: &[(&str, usize, &str)] = &[
     ("ai/subagents/manifest.rs", 1, "APP-GLOBAL (AT-5): same shape as skills/manifest.rs, for ~/.corvux/agents"),
     ("ai/subagents/registry.rs", 1, "APP-GLOBAL (AT-5): collect_dir scans ~/.corvux/agents only; the roost directory goes through skills/roost_scan"),
     ("ai/tools/trace.rs", 4, "ROOST, dev-only: opt-in CORVUX_TRACE_AGENT=1 JSONL recorder under <roost>/.corvux/traces; never on by default"),
+    ("commands/agent_skill.rs", 9, "APP-GLOBAL: the Corvux skill at the fixed paths ~/.claude/skills/corvux and ~/.agents/skills/corvux only, never a roost; links at corvux/, SKILL.md and the stamp are refused, reads use one no-follow size-capped handle, a changed SKILL.md is replaced only on request (backup first) and never removed"),
     ("commands/ai/consent.rs", 3, "APP-PRIVATE: ai_consent.json next to settings.json in app-data"),
     ("commands/ai/settings.rs", 4, "APP-PRIVATE: settings.json temp+atomic replace in app-data; settings.json read to learn which keys the file holds, F2/N3"),
     ("commands/graph.rs", 1, "APP-PRIVATE: rebuild_database deletes derived graph.db/search.db files in the per-roost app-data index dir"),
@@ -402,13 +403,16 @@ const RAW_FS_BASELINE_TOP: &[(&str, usize, &str)] = &[
     ("fd_limit.rs", 1, "PROCESS-INTROSPECTION: lists /dev/fd (/proc/self/fd) to count this process's open descriptors for the diagnostic report (FW-1); never a roost path"),
     ("ios_backup.rs", 1, "APP-PRIVATE: creates app-data/secrets and app-data/sync so the iCloud-backup-exclusion flag can be set"),
     ("lib.rs", 7, "APP-PRIVATE: crash.log rotation next to the panic hook, and settings.json read at startup, both in app-data"),
-    ("paths.rs", 21, "APP-PRIVATE: app-data index dirs (roost_db_dir, marker, legacy migration, orphan GC) and the legacy model/crash-log/secret migrations; a roost folder is touched only through sync/vault_id.rs (read-only lookup for GC, RF-6)"),
+    ("paths.rs", 26, "APP-PRIVATE: app-data index dirs (roost_db_dir, marker write + the marker-mtime read of the GC idle gate, the read-only marker scan of <app_data>/vaults that lets delete_roost_index find an unreachable roost's index (L3) + its roosts.json read so it never takes another registered roost's index, legacy migration, orphan GC) and the legacy model/crash-log/secret migrations; a roost folder is touched only through sync/vault_id.rs (read-only lookup + reachability check for GC, RF-6)"),
     ("secret_store.rs", 9, "APP-PRIVATE: mobile encrypted-secrets file + seed under app-data/secrets (atomic tmp+rename, fsync); items gated any(android, ios, test)"),
     ("secure_file.rs", 1, "APP-PRIVATE: chmod 0600 helper for app-data key files (identity.bin, tls.bin)"),
-    ("sync/store/doc_store.rs", 25, "APP-PRIVATE: the per-roost sync DocStore (Automerge snapshots, WAL, actor generation) under roost_db_dir/sync; also ratcheted by sync_invariants.rs"),
+    ("sync/store/daily_deletes.rs", 2, "APP-PRIVATE: bounded read of deletion timestamps and limit under roost_db_dir/sync, atomic replacement via tempfile and directory fsync on Unix, never a roost path"),
+    ("sync/store/delete_intent_store.rs", 6, "APP-PRIVATE: durable user-delete intents (tmp + fsync + rename, then a folder fsync on Unix) delete_intents.bin under roost_db_dir/sync; never a roost path (finding 2)"),
+    ("sync/store/doc_store.rs", 27, "APP-PRIVATE: the per-roost sync DocStore (Automerge snapshots, WAL, actor generation — written with fsync + a folder fsync on Unix, and durable_rename for docs holding this device's own changes, SYN-I14) under roost_db_dir/sync; also ratcheted by sync_invariants.rs (28->27: remove_files loop)"),
     ("sync/store/outbox_store.rs", 4, "APP-PRIVATE: durable outbox file (tmp+rename) under roost_db_dir/sync"),
-    ("sync/store/peer_store.rs", 6, "APP-PRIVATE: peers.bin registry (tmp+rename, secrets in the keychain) under roost_db_dir/sync"),
+    ("sync/store/peer_store.rs", 7, "APP-PRIVATE: peers.bin registry (tmp+rename, secrets in the keychain) under roost_db_dir/sync, plus (F6) ONE read-only listing of app_data/vaults to read the OTHER roosts' non-secret peer registries (queue skip rule); never a roost path"),
     ("sync/store/pending_trash_store.rs", 4, "APP-PRIVATE: pending-trash retry ledger (tmp+rename) under roost_db_dir/sync"),
+    ("sync/store/render_journal.rs", 5, "APP-PRIVATE: N4 render journal (append log + tmp/rename compaction) render_journal.log under roost_db_dir/sync; never a roost path"),
 ];
 
 #[test]
@@ -941,6 +945,42 @@ const WIRING: &[(&str, &str, &str, &str)] = &[
         ".confirm(",
         "R5: giving Claude Desktop persistent roost access needs a native confirmation",
     ),
+    (
+        "commands/files.rs",
+        "delete_file",
+        "DeleteFlow::open(",
+        "finding 2: a note delete saves a durable delete intent before the file moves",
+    ),
+    (
+        "commands/files.rs",
+        "delete_folder",
+        "DeleteFlow::open(",
+        "finding 2: a folder delete saves ONE batch of delete intents before the folder moves",
+    ),
+    (
+        "commands/files.rs",
+        "rename_file",
+        "DeleteFlow::open(",
+        "finding 2: a rename saves an intent for the OLD path before the file moves",
+    ),
+    (
+        "commands/files.rs",
+        "move_entry",
+        "DeleteFlow::open(",
+        "finding 2: a move saves an intent for the OLD path before the file moves",
+    ),
+    (
+        "commands/files.rs",
+        "rename_file",
+        "move_leaving_sync(",
+        "finding 2 (audit round A): a rename goes through the shared helper that lists a FOLDER's notes but never a plain file",
+    ),
+    (
+        "commands/files.rs",
+        "move_entry",
+        "move_leaving_sync(",
+        "finding 2 (audit round A): a move goes through the shared helper that lists a FOLDER's notes but never a plain file",
+    ),
 ];
 
 #[test]
@@ -1010,7 +1050,7 @@ const ORDERING: &[(&str, &str, &str, &str, &str)] = &[
         "commands/roost.rs",
         "delete_roost_index",
         "authorize_removals(",
-        "existing_index_dirs(",
+        "index_dirs_to_delete(",
         "F10: the removal dialog comes before any index dir is even looked up",
     ),
     (
@@ -1019,6 +1059,52 @@ const ORDERING: &[(&str, &str, &str, &str, &str)] = &[
         "authorize_removals(",
         "remove_dir_all(",
         "F10: nothing is deleted before the confirmation",
+    ),
+    // Finding 2: the delete intent is saved BEFORE the file operation. The file
+    // operation is passed into `DeleteFlow::run`, which saves the intent first;
+    // `open` + `run` must therefore both precede it in the command's text.
+    (
+        "commands/files.rs",
+        "delete_file",
+        "DeleteFlow::open(",
+        ".trash(",
+        "finding 2: the delete flow is opened before the file is trashed",
+    ),
+    (
+        "commands/files.rs",
+        "delete_file",
+        "flow.run(",
+        ".trash(",
+        "finding 2: the trash runs INSIDE flow.run, after its intent is saved",
+    ),
+    (
+        "commands/files.rs",
+        "delete_folder",
+        "flow.run(",
+        "trash_folder_notes(",
+        "finding 2: the folder move runs INSIDE flow.run, after the batch of intents is saved",
+    ),
+    (
+        "commands/files.rs",
+        "rename_file",
+        "DeleteFlow::open(",
+        "move_leaving_sync(",
+        "finding 2: the flow is opened before the rename is handed to the shared helper",
+    ),
+    (
+        "commands/files.rs",
+        "move_entry",
+        "DeleteFlow::open(",
+        "move_leaving_sync(",
+        "finding 2: the flow is opened before the move is handed to the shared helper",
+    ),
+    // The one place rename_file and move_entry actually move the file.
+    (
+        "commands/files.rs",
+        "move_leaving_sync",
+        "flow.run(",
+        ".rename(",
+        "finding 2: the rename / move runs INSIDE flow.run, after its intent is saved",
     ),
 ];
 
@@ -1218,7 +1304,7 @@ const ENSURE_VAULT_ID_BASELINE: &[(&str, usize, &str)] = &[
 /// `roost_db_dir` = the creating resolver + the index dir + its marker. Every
 /// production caller, and why it is behind a confirmation.
 const ROOST_DB_DIR_BASELINE: &[(&str, usize, &str)] = &[
-    ("paths.rs", 1, "the definition"),
+    ("paths.rs", 2, "the local index resolver and strict sync_roost_db_dir definitions"),
     (
         "commands/graph.rs",
         2,
@@ -1255,6 +1341,47 @@ fn only_gated_code_may_create_a_roost_id() {
          behind the first-open gate / installed-backend check, or use lookup_vault_id_sync.\n",
         problems.join("\n")
     );
+    for (name, callers) in [
+        (
+            "assign_fresh_vault_id_sync(",
+            [
+                ("sync/vault_id.rs", 1, "the definition"),
+                (
+                    "paths.rs",
+                    1,
+                    "resolve_roost_identity after rechecking ownership",
+                ),
+            ],
+        ),
+        (
+            "resolve_roost_identity(",
+            [
+                ("paths.rs", 1, "the definition"),
+                (
+                    "commands/sync.rs",
+                    1,
+                    "installed backend and native consent only",
+                ),
+            ],
+        ),
+        (
+            "sync_roost_db_dir(",
+            [
+                ("paths.rs", 1, "the definition"),
+                (
+                    "commands/sync.rs",
+                    1,
+                    "strict resolver only after the installed-backend check",
+                ),
+            ],
+        ),
+    ] {
+        let problems = ratchet_problems(name, &scan(&["."], &[name]), &callers);
+        assert!(
+            problems.is_empty(),
+            "Unexpected ownership writer: {problems:?}"
+        );
+    }
     let db_dir = scan(&["."], &["roost_db_dir("]);
     let problems = ratchet_problems("roost_db_dir (RF-6)", &db_dir, ROOST_DB_DIR_BASELINE);
     assert!(
@@ -1284,6 +1411,9 @@ fn gc_and_index_deletion_never_use_a_creating_resolver() {
         (&paths_code, "paths.rs", "live_index_dir_names"),
         (&paths_code, "paths.rs", "existing_roost_dir_name"),
         (&paths_code, "paths.rs", "existing_index_dirs"),
+        (&paths_code, "paths.rs", "index_dirs_to_delete"),
+        (&paths_code, "paths.rs", "index_dirs_marked_for"),
+        (&paths_code, "paths.rs", "idle_long_enough"),
         (&roost_code, "commands/roost.rs", "delete_roost_index"),
     ] {
         let Some(body) = fn_body(code, func) else {
@@ -1325,10 +1455,16 @@ fn gc_and_index_deletion_never_use_a_creating_resolver() {
             "existing_roost_dir_name(",
         ),
         (
+            &paths_code,
+            "paths.rs",
+            "index_dirs_to_delete",
+            "existing_index_dirs(",
+        ),
+        (
             &roost_code,
             "commands/roost.rs",
             "delete_roost_index",
-            "existing_index_dirs(",
+            "index_dirs_to_delete(",
         ),
     ] {
         match fn_body(code, func) {
@@ -1352,5 +1488,123 @@ fn get_settings_never_returns_the_raw_guard() {
     assert!(
         !body.contains("Ok(guard.clone())"),
         "get_settings returns the live struct again (provider keys leak to the webview — F11)"
+    );
+}
+
+// ───────────────────── finding 2: notes leaving the roost ──────────────────────
+
+/// Every command that moves a note out of its path (trash, rename, move) must
+/// save a durable delete intent first, or a failed tombstone / a crash lets the
+/// startup recovery pass restore the note. They all run through
+/// `commands/delete_flow.rs` (`WIRING` / `ORDERING` above pin that for the four
+/// commands). This ratchet fails when a FOURTH production site appears in
+/// `commands/`: a new delete-like command must join the flow, not bypass it.
+const NOTE_MOVE_BASELINE: &[(&str, usize, &str)] = &[(
+    "commands/files.rs",
+    3,
+    "delete_file (.trash), delete_folder (trash_folder_notes -> .trash_expecting) and the ONE shared rename helper move_leaving_sync (.rename, used by rename_file and move_entry) — each inside DeleteFlow::run",
+)];
+
+#[test]
+fn only_the_delete_flow_commands_move_notes_out_of_the_roost() {
+    let actual = scan(&["commands"], &[".trash(", ".trash_expecting(", ".rename("]);
+    let problems = ratchet_problems("note move (finding 2)", &actual, NOTE_MOVE_BASELINE);
+    assert!(
+        problems.is_empty(),
+        "\n{}\n\nA command that trashes, renames or moves a note must run its file operation \
+         through `delete_flow::DeleteFlow::run` (intent saved first, tombstone committed after) \
+         and be added to WIRING and ORDERING above.\n",
+        problems.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The comment stripper every guard shares (tests/support/mod.rs).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_double_slash_inside_a_literal_is_not_a_comment() {
+    let cut = support::strip_line_comment;
+    assert_eq!(cut(r#"let a = "//"; // tail"#), r#"let a = "//"; "#);
+    assert_eq!(
+        cut(r#"let u = "https://x.y/z"; f(); // c"#),
+        r#"let u = "https://x.y/z"; f(); "#
+    );
+    assert_eq!(
+        cut(r#"let e = "a \" // still string"; g(); // c"#),
+        r#"let e = "a \" // still string"; g(); "#
+    );
+    assert_eq!(cut(r#"let q = '"'; h(); // c"#), r#"let q = '"'; h(); "#);
+    assert_eq!(
+        cut("fn f<'a>(x: &'a str) {} // c"),
+        "fn f<'a>(x: &'a str) {} "
+    );
+    assert_eq!(cut("let n = 1; // only a comment"), "let n = 1; ");
+    assert_eq!(cut("no comment here"), "no comment here");
+}
+
+/// The 2026-12-14 regression: a `"//"` literal on a line with a `{` made the
+/// counter lose the brace, drift out of step, and count the raw-fs lines in the
+/// `#[cfg(test)]` module below as production code.
+#[test]
+fn a_double_slash_literal_does_not_make_test_code_count_as_production() {
+    let src = concat!(
+        "fn f(norm: &str) {\n",
+        "    if norm.starts_with(\"//\") {\n",
+        "        g();\n",
+        "    }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod t {\n",
+        "    fn h() { std::fs::read(p); }\n",
+        "}\n",
+    );
+    assert_eq!(
+        count_lines_in_text(src, &["std::fs::read"]),
+        0,
+        "a raw-fs call inside a #[cfg(test)] module must not be counted"
+    );
+    // And a real production site is still seen.
+    let prod = "fn f() {\n    std::fs::read(p);\n}\n";
+    assert_eq!(count_lines_in_text(prod, &["std::fs::read"]), 1);
+}
+
+/// The sentence `check_native_root_is_dir` returns for an unplugged drive is
+/// matched by a regex in the renderer (`isRoostVolumeOfflineError`) to keep the
+/// roost listed. A rewording on either side would silently lose the friendly
+/// message, so read both and tie them together.
+#[test]
+fn the_offline_drive_sentence_matches_the_renderer_regex() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rust = std::fs::read_to_string(root.join("src/commands/roost.rs")).expect("roost.rs");
+    let at = rust
+        .find("const ROOST_VOLUME_OFFLINE: &str")
+        .expect("ROOST_VOLUME_OFFLINE const");
+    let literal = rust[at..]
+        .split('"')
+        .nth(1)
+        .expect("string literal")
+        .to_lowercase();
+
+    let ts = std::fs::read_to_string(root.join("../src/lib/startup-roost-error.ts"))
+        .expect("startup-roost-error.ts");
+    let body = &ts[ts
+        .find("export function isRoostVolumeOfflineError")
+        .expect("isRoostVolumeOfflineError")..];
+    let pattern = body
+        .split("return /")
+        .nth(1)
+        .and_then(|rest| rest.split("/i.test").next())
+        .expect("a `return /…/i.test(…)` regex");
+    assert!(
+        literal.contains(&pattern.to_lowercase()),
+        "the renderer regex `{pattern}` must appear in the Rust sentence `{literal}`"
+    );
+
+    let unit = std::fs::read_to_string(root.join("../tests/unit/startup-roost-error.test.ts"))
+        .expect("vitest");
+    assert!(
+        unit.contains(rust[at..].split('"').nth(1).unwrap()),
+        "the Vitest copy of the offline sentence must equal the Rust const"
     );
 }

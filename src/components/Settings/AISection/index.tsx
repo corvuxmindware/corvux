@@ -24,8 +24,8 @@ interface ProviderOption {
   id: LlmProvider;
   label: string;
   blurb: string;
-  /** Ollama is a local desktop server — hidden on mobile. */
-  desktopOnly?: boolean;
+  /** Shown instead of `blurb` on a phone. */
+  mobileBlurb?: string;
 }
 
 const PROVIDERS: ProviderOption[] = [
@@ -33,7 +33,13 @@ const PROVIDERS: ProviderOption[] = [
   { id: "openrouter", label: "OpenRouter", blurb: "One key for Claude, GPT, Gemini, and 100+ others." },
   { id: "openai", label: "OpenAI", blurb: "Your own OpenAI key — GPT models, direct (no gateway)." },
   { id: "anthropic", label: "Anthropic (Claude)", blurb: "Your own Anthropic key — Claude models, direct." },
-  { id: "ollama", label: "Ollama (local)", blurb: "Run models on your machine. No API key needed.", desktopOnly: true },
+  {
+    id: "ollama",
+    label: "Ollama (local or cloud)",
+    blurb: "Run models on your computer (no key needed), or use Ollama Cloud with an API key.",
+    // A phone can't reach a plain-http local server; Ollama Cloud (https) works.
+    mobileBlurb: "Ollama Cloud with an API key. A local Ollama server works from the desktop app.",
+  },
 ];
 
 export default function AISection() {
@@ -59,7 +65,7 @@ export default function AISection() {
   }
 
   const options = createMemo(() =>
-    PROVIDERS.filter((p) => !p.desktopOnly || !isMobile()),
+    PROVIDERS.map((p) => (isMobile() && p.mobileBlurb ? { ...p, blurb: p.mobileBlurb } : p)),
   );
 
   const active = createMemo(() =>

@@ -25,7 +25,7 @@ use tauri_specta::Event;
 
 use crate::events;
 
-use super::provider::{ChatMessage, ChatRole, LLMProvider};
+use super::provider::{plain_text_turns, ChatMessage, ChatRole, LLMProvider};
 use super::streaming::consumer::SseEvents;
 use super::streaming::openai_compat_chat::spawn_openai_compat_chat;
 use super::streaming::{push_capped, MAX_STREAMED_TEXT_BYTES};
@@ -38,8 +38,11 @@ use super::tool_protocol::ToolCall as ProtoToolCall;
 #[cfg(test)]
 use super::tool_translator::openai_compat::ToolsStreamChunk;
 use super::tool_translator::openai_compat::{
-    build_openai_messages, build_openai_tools, ApiError, ChatToolsRequest,
+    build_openai_messages_with_reasoning, build_openai_tools, ApiError, ChatToolsRequest,
 };
+// Its tests pin the shared builder's plain shape.
+#[cfg(test)]
+use super::tool_translator::openai_compat::build_openai_messages;
 
 /// Default OpenRouter base URL. Endpoint path is appended.
 pub const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
@@ -217,7 +220,8 @@ async fn stream_chat_impl<R: tauri::Runtime>(
             });
         }
     }
-    for m in messages {
+    // Tool results become user text; empty turns dropped; roles alternate.
+    for m in plain_text_turns(messages) {
         chat.push(OpenAiMessage {
             role: match m.role {
                 ChatRole::User => "user",
@@ -385,7 +389,10 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
         "openrouter: dispatching chat_with_tools"
     );
 
-    let chat = build_openai_messages(system_context, &messages);
+    // `_with_reasoning`: each tool turn's streamed `reasoning_details` go back
+    // unchanged, as OpenRouter asks (Gemini 3 keeps its thought signatures
+    // there; a tool loop without them can be refused).
+    let chat = build_openai_messages_with_reasoning(system_context, &messages);
     let body = ChatToolsRequest {
         reasoning_effort: None,
         model: &model,
@@ -532,7 +539,7 @@ mod tools_tests {
         let parsed: ToolsStreamChunk = serde_json::from_str(raw).unwrap();
         let choice = &parsed.choices[0];
         let delta = choice.delta.as_ref().unwrap();
-        assert_eq!(delta.tool_calls[0].index, 0);
+        assert_eq!(delta.tool_calls[0].index, Some(0));
         assert_eq!(delta.tool_calls[0].id.as_deref(), Some("call_1"));
         assert_eq!(
             delta.tool_calls[0]

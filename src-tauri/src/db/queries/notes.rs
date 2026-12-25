@@ -958,13 +958,40 @@ pub fn index_note_full_with_resolver(
     content: &str,
     resolver: &mut LinkResolver,
 ) -> Result<NoteIndexOutcome, String> {
+    index_note_full_at_mtime(
+        db,
+        roost_root,
+        abs_path,
+        content,
+        resolver,
+        file_mtime_secs(abs_path),
+    )
+}
+
+/// [`index_note_full_with_resolver`] stamping a caller-observed mtime instead
+/// of re-reading the file's mtime now.
+///
+/// For a caller that read `content` outside any lock (the heal): it passes
+/// the mtime the file had WHEN it was read, so a write that lands between
+/// that read and this stamp leaves the row stamped OLDER than the file — and
+/// the next heal re-indexes it — instead of stamping the old text with the
+/// new write's mtime, which no heal would ever revisit. `None` (a backend
+/// that can't stat, e.g. SAF) falls back to now(), as before.
+pub fn index_note_full_at_mtime(
+    db: &DbInstance,
+    roost_root: &str,
+    abs_path: &str,
+    content: &str,
+    resolver: &mut LinkResolver,
+    observed_mtime: Option<f64>,
+) -> Result<NoteIndexOutcome, String> {
     let note_id = note_id_from_abs_path(abs_path, roost_root);
     let rel_dir = note_rel_dir(abs_path, roost_root);
     let title = title_from_path(abs_path);
     // IP-A2: prefer the file's mtime so ordering by `updated_at` reflects real
     // edit time and survives a cold rebuild; fall back to now() on backends we
     // can't stat (SAF).
-    let updated_at = file_mtime_secs(abs_path).unwrap_or_else(now_secs);
+    let updated_at = observed_mtime.unwrap_or_else(now_secs);
 
     // Measured BEFORE the write, over this note's partition of each relation.
     // Always measured (even for a "new" note) so a leftover orphan row can't
@@ -1576,7 +1603,12 @@ pub fn note_paths_under_dir(
     roost_root: &str,
     rel_prefix: &str,
 ) -> Result<Vec<String>, String> {
-    let base = rel_prefix
+    // The ids are NFC (see `note_id_from_abs_path`), so the prefix must be too: a
+    // folder named in the decomposed form (`cafe` + U+0301, what the OS reports
+    // for it on NTFS/Linux) otherwise matches none of its own notes and an
+    // external delete or a move leaves every one of them as a graph / search
+    // ghost (audit GB-2). The returned paths below are the stored spellings.
+    let base = crate::sync::protocol::canonical_note_str(rel_prefix)
         .replace('\\', "/")
         .trim_matches('/')
         .to_lowercase();
@@ -1629,6 +1661,18 @@ pub fn bulk_index_pass1(
     roost_root: &str,
     files: &[(String, String)],
 ) -> Result<(), String> {
+    bulk_index_pass1_at(db, roost_root, files, file_mtime_secs)
+}
+
+/// [`bulk_index_pass1`] with the mtime to stamp per note chosen by `stamp`
+/// (given the note's absolute path; `None` = can't stat → now()). The cold
+/// path passes one that knows when the walk that read the text began.
+pub fn bulk_index_pass1_at(
+    db: &DbInstance,
+    roost_root: &str,
+    files: &[(String, String)],
+    stamp: impl Fn(&str) -> Option<f64>,
+) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
@@ -1645,7 +1689,7 @@ pub fn bulk_index_pass1(
     for (abs_path, content) in files {
         let id = note_id_from_abs_path(abs_path, roost_root);
         let title = title_from_path(abs_path);
-        let updated_at = file_mtime_secs(abs_path).unwrap_or(now);
+        let updated_at = stamp(abs_path).unwrap_or(now);
         note_rows.push(DataValue::List(vec![
             DataValue::Str(id.clone().into()),
             DataValue::Str(title.into()),
@@ -1927,6 +1971,52 @@ mod lookup_tests {
         assert!(note_paths_under_dir(&db, "/v", "/")
             .expect("query")
             .is_empty());
+    }
+
+    /// GB-2: a folder is found under either spelling of its name, and the notes
+    /// come back under the spelling they are STORED with (that is what the
+    /// search index and the file tree know them by).
+    #[test]
+    fn gb_note_paths_under_dir_finds_a_folder_under_either_spelling() {
+        let db = DbInstance::new("mem", "", Default::default()).expect("mem db");
+        db.run_script(
+            r#":create notes { id: String => title: String, path: String, updated_at: Float }"#,
+            Default::default(),
+            ScriptMutability::Mutable,
+        )
+        .expect("create notes");
+        // Indexed under the decomposed spelling (what NTFS/Linux keep), plus a
+        // sibling that must not match.
+        for (i, path) in [
+            "/v/cafe\u{301}/a.md",
+            "/v/cafe\u{301}/sub/b.md",
+            "/v/cafe-au-lait/c.md",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut p = BTreeMap::new();
+            p.insert("id".into(), DataValue::Str(format!("n{i}").into()));
+            p.insert("t".into(), DataValue::Str("T".into()));
+            p.insert("pa".into(), DataValue::Str((*path).into()));
+            p.insert("u".into(), DataValue::from(0.0_f64));
+            db.run_script(
+                r#"?[id, title, path, updated_at] <- [[$id, $t, $pa, $u]]
+                   :put notes { id => title, path, updated_at }"#,
+                p,
+                ScriptMutability::Mutable,
+            )
+            .expect("put note");
+        }
+        let stored = vec![
+            "cafe\u{301}/a.md".to_string(),
+            "cafe\u{301}/sub/b.md".to_string(),
+        ];
+        for spelling in ["cafe\u{301}", "caf\u{e9}", "CAF\u{c9}"] {
+            let mut got = note_paths_under_dir(&db, "/v", spelling).expect("query");
+            got.sort();
+            assert_eq!(got, stored, "prefix spelled {spelling:?}");
+        }
     }
 }
 
@@ -2563,6 +2653,40 @@ mod purge_tests {
         assert!(
             (stored - 1_000_000.0).abs() < 1.0,
             "stored updated_at ({stored}) must be the file mtime, not wall-clock"
+        );
+    }
+
+    #[test]
+    fn index_at_mtime_stamps_the_mtime_seen_at_read_time() {
+        // F3 (heal): the heal reads a note outside the lock, then indexes it.
+        // A write landing in between moves the file's mtime; the row must be
+        // stamped with the mtime the heal SAW, so it stays older than the file
+        // and the next heal re-indexes the new text. Re-stat'ing at index time
+        // (the old behaviour) would stamp the old text as current forever.
+        let db = db_with_full_schema();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "# New text\n").unwrap();
+        set_mtime(&path, 2_000_000); // the write that landed after the read
+        let abs = path.to_string_lossy().to_string();
+        let root = dir.path().to_string_lossy().to_string();
+        let mut resolver = LinkResolver::build(&db).unwrap();
+
+        index_note_full_at_mtime(
+            &db,
+            &root,
+            &abs,
+            "# Old text\n",
+            &mut resolver,
+            Some(1_000_000.0),
+        )
+        .unwrap();
+
+        let id = note_id_from_abs_path(&abs, &root);
+        let stored = stored_updated_at(&db, &id).expect("note row must have updated_at");
+        assert!(
+            (stored - 1_000_000.0).abs() < 1.0,
+            "must stamp the observed mtime, got {stored}"
         );
     }
 

@@ -23,21 +23,16 @@
 //!    a counter that spans time. It is checked again, atomically, at the moment of
 //!    each commit, so concurrent commits cannot overshoot it.
 //!
-//! A batch known up front (a folder removal, a rescan) is judged as a whole: if
-//! its size exceeds what the 60 s budget still allows, NONE of it commits, rather
-//! than the first 20 and then a gap.
+//! 4. At most 100 inferred deletions per rolling 24 hours by default. The
+//!    per-roost limit and recent reservations survive a restart. A reservation
+//!    is saved before the tombstone under the note and DocStore locks. A failed
+//!    commit can consume a daily slot. Unreadable history blocks inference.
 //!
-//! A genuine delete of one note, or of a few, still propagates. Deleting a note in
-//! the app is not an inferred delete and is never affected.
+//! A batch known up front (a folder removal or a rescan) must fit both budgets.
+//! In-app deletions express the user's intent and bypass these limits.
 //!
-//! **Known limit (a slow vanish).** Rule 3 is a hard cap of 20 per rolling 60 s, but
-//! rule 2 only remembers commits for 10 minutes. A vanish slower than 20 per minute
-//! is therefore not bounded in total: with `c` = inferred commits in the last 10
-//! minutes (at most 200), it is stopped only once the notes still seen on disk fall
-//! to about `c + 2`. At the maximum sustained 20 per minute a 1000-note roost loses
-//! about 800 notes (~40 min); at 5 per minute about 950; at 2 per minute or less
-//! (`c` <= 20) nothing stops it. It is far less likely than a mass event and is a
-//! decision for the owner, not a hidden property.
+//! A slow disappearance can still exhaust successive days' allowances. This
+//! is a rate limit, not a guarantee against every accidental external delete.
 //!
 //! **Suppression writes nothing to the roost.** No tombstone, and no restore of the
 //! missing notes either: restoring is wrong in exactly these situations (it can
@@ -58,6 +53,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::sync::protocol::NotePath;
+use crate::sync::store::daily_deletes::DailyDeletes;
 
 use super::engine::SyncEngine;
 use super::state::SyncEvent;
@@ -85,10 +81,19 @@ pub(super) enum RemovalVerdict {
     /// The roost root is missing, unreadable or empty.
     RootUnhealthy,
     /// More than `max(20, 50%)` of the notes seen on disk are gone.
-    MassMissing { missing: usize, seen: usize },
+    MassMissing {
+        missing: usize,
+        seen: usize,
+    },
     /// More than [`RATE_MAX`] inferred tombstones within [`RATE_WINDOW`], or a
     /// batch larger than the budget that window still allows.
-    RateLimited { recent: usize },
+    RateLimited {
+        recent: usize,
+    },
+    DailyLimit {
+        limit: u32,
+    },
+    HistoryUnavailable,
 }
 
 impl RemovalVerdict {
@@ -119,6 +124,12 @@ impl RemovalVerdict {
                  devices, but notes missing from disk will come back here at the next start \
                  unless you restore the folder or delete them inside Corvux."
             )),
+            RemovalVerdict::DailyLimit { limit } => Some(format!(
+                "Sync paused deleting notes: this change would exceed the limit of {limit} external deletions in 24 hours. Further deletions were withheld from other devices. Missing notes come back at the next start unless you restore the folder or delete them inside Corvux."
+            )),
+            RemovalVerdict::HistoryUnavailable => Some(
+                "Sync paused deleting notes: the external deletion history could not be read or saved. Further deletions were withheld from other devices. Missing notes come back at the next start unless you restore the folder or delete them inside Corvux.".into()
+            ),
             RemovalVerdict::RateLimited { recent } => Some(format!(
                 "Sync paused deleting notes: {recent} notes left the disk in a minute (drive \
                  unmounted, cloud eviction or branch switch?). Nothing further was deleted on \
@@ -169,6 +180,8 @@ pub(super) struct RemovalGuard {
     look: tokio::sync::Mutex<Option<(Instant, RemovalVerdict)>>,
     /// Held only for instants; never across an await.
     log: std::sync::Mutex<CommitLog>,
+    daily: std::sync::Mutex<DailyDeletes>,
+    history_unavailable: bool,
     /// Inferred removals scheduled (holding a verification slot) but not yet
     /// resolved. They are not committed yet, so the log cannot see them, but a
     /// second batch scheduled right behind the first must count them, or two
@@ -187,6 +200,71 @@ impl Drop for PendingInferred {
 }
 
 impl RemovalGuard {
+    pub(super) fn open(dir: &std::path::Path) -> Self {
+        match DailyDeletes::load(dir) {
+            Ok(history) => Self {
+                daily: history.into(),
+                ..Self::default()
+            },
+            Err(error) => {
+                warn!(%error, "Cannot verify daily deletion history, refusing inferred removals");
+                Self {
+                    history_unavailable: true,
+                    ..Self::default()
+                }
+            }
+        }
+    }
+
+    fn daily(&self) -> Result<std::sync::MutexGuard<'_, DailyDeletes>, RemovalVerdict> {
+        if self.history_unavailable {
+            return Err(RemovalVerdict::HistoryUnavailable);
+        }
+        self.daily
+            .lock()
+            .map_err(|_| RemovalVerdict::HistoryUnavailable)
+    }
+
+    fn check_daily(&self, requested: usize) -> Result<usize, RemovalVerdict> {
+        let history = self.daily()?;
+        let available = history.available(super::util::now_millis());
+        if requested > available {
+            return Err(RemovalVerdict::DailyLimit {
+                limit: history.limit,
+            });
+        }
+        Ok(available)
+    }
+
+    pub(super) fn batch_refusal(&self, count: usize) -> RemovalVerdict {
+        let pending = self.pending.load(std::sync::atomic::Ordering::SeqCst);
+        self.check_daily(count.saturating_add(pending))
+            .err()
+            .unwrap_or(RemovalVerdict::RateLimited {
+                recent: count.max(RATE_MAX),
+            })
+    }
+
+    // Serialize changes to the setting with the final admission check. Keep
+    // failed commits counted so a crash cannot restore a slot after a save.
+    pub(super) fn reserve_daily(
+        &self,
+        dir: &std::path::Path,
+        now: u64,
+    ) -> Result<(), RemovalVerdict> {
+        let mut history = self.daily()?;
+        match history.reserve(dir, now) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(RemovalVerdict::DailyLimit {
+                limit: history.limit,
+            }),
+            Err(error) => {
+                warn!(%error, "Cannot persist daily deletion reservation");
+                Err(RemovalVerdict::HistoryUnavailable)
+            }
+        }
+    }
+
     fn log(&self) -> std::sync::MutexGuard<'_, CommitLog> {
         // The critical sections cannot panic mid-update.
         self.log.lock().unwrap_or_else(|e| e.into_inner())
@@ -203,7 +281,10 @@ impl RemovalGuard {
     /// what it holds already, plus what is scheduled and not yet resolved.
     pub(super) fn budget(&self, now: Instant) -> usize {
         let pending = self.pending.load(std::sync::atomic::Ordering::SeqCst);
-        RATE_MAX.saturating_sub(self.rate_count(now) + pending)
+        RATE_MAX
+            .saturating_sub(self.rate_count(now))
+            .min(self.check_daily(0).unwrap_or(0))
+            .saturating_sub(pending)
     }
 
     /// Count a scheduled inferred removal until the returned guard drops.
@@ -256,12 +337,28 @@ impl RemovalGuard {
 }
 
 impl SyncEngine {
+    pub(crate) fn external_delete_limit(&self, limit: Option<u32>) -> Result<u32, String> {
+        let mut history = self.inner.removal_guard.daily().map_err(|_| {
+            "External deletion history is unavailable. Inferred deletions are paused."
+        })?;
+        if let Some(limit) = limit {
+            history
+                .configure(&self.inner.state_dir, limit)
+                .map_err(|_| "Could not save the external deletion limit.")?;
+        }
+        Ok(history.limit)
+    }
+
     /// Judge the roost before an inferred delete of a note whose removal was
     /// scheduled at `since`. Pass `Instant::now()` to force a fresh look.
     /// Concurrent callers share one look: the first holds the lock while it
     /// walks, the rest reuse its result when the rules above allow.
     pub(super) async fn removal_verdict(&self, since: Instant) -> RemovalVerdict {
         let guard = &self.inner.removal_guard;
+        if let Err(verdict) = guard.check_daily(1) {
+            self.announce_removal_suppressed(verdict);
+            return verdict;
+        }
         // Rule 3 needs no walk.
         let recent = guard.rate_count(Instant::now());
         if recent >= RATE_MAX {
@@ -315,10 +412,7 @@ impl SyncEngine {
         // the window. (Dropping a removal here is the same refusal the commit
         // would give it, minus the timer and the slot.)
         if guard.budget(now) == 0 {
-            let recent = guard.rate_count(now);
-            return Some(RemovalVerdict::RateLimited {
-                recent: recent.max(RATE_MAX),
-            });
+            return Some(guard.batch_refusal(1));
         }
         let cached = guard.look.try_lock().ok()?;
         let (at, verdict) = (*cached)?;
@@ -348,7 +442,14 @@ impl SyncEngine {
 
         // 2. One walk, diffed against what the engine has seen on disk.
         let on_disk: HashSet<String> = match super::watcher::list_watchable_paths(fs).await {
-            Ok(paths) => paths.into_iter().map(|(_, rel)| rel).collect(),
+            // F3: `DiskSeen` holds canonical note identities, the walk holds the
+            // exact on-disk spellings. Compare identities, or a note stored
+            // under a decomposed name (NTFS/Linux keep it as written) would
+            // read as "vanished" and count toward a tombstone.
+            Ok(paths) => paths
+                .into_iter()
+                .map(|(_, rel)| NotePath::canonical(rel).0)
+                .collect(),
             Err(e) => {
                 warn!(error = %e, "removal guard: could not walk the roost");
                 return RemovalVerdict::RootUnhealthy;
@@ -439,6 +540,8 @@ mod tests {
                 seen: 100_000,
             },
             RemovalVerdict::RateLimited { recent: 100_000 },
+            RemovalVerdict::HistoryUnavailable,
+            RemovalVerdict::DailyLimit { limit: 500 },
         ];
         for verdict in verdicts {
             let text = verdict.notice().unwrap();
@@ -487,6 +590,39 @@ mod tests {
         assert_eq!(guard.drip_count(t0 + Duration::from_secs(120)), 5);
         assert_eq!(guard.rate_count(t0 + Duration::from_secs(120)), 0);
         assert_eq!(guard.drip_count(t0 + Duration::from_secs(601)), 0);
+    }
+
+    #[test]
+    fn persisted_daily_budget_counts_pending_and_refuses_unreadable_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let guard = RemovalGuard::open(dir);
+        guard.daily().unwrap().configure(dir, 20).unwrap();
+        let now = super::super::util::now_millis();
+        for i in 1..20 {
+            guard.reserve_daily(dir, now - i * 1_800_000).unwrap();
+        }
+        let guard = RemovalGuard::open(dir);
+        assert_eq!(guard.budget(Instant::now()), 1);
+        let pending = guard.begin_pending();
+        assert_eq!(guard.budget(Instant::now()), 0);
+        let blocked = RemovalVerdict::DailyLimit { limit: 20 };
+        assert_eq!(guard.batch_refusal(1), blocked);
+        drop(pending);
+        assert_eq!(guard.batch_refusal(2), blocked);
+        guard.reserve_daily(dir, now).unwrap();
+        assert_eq!(
+            RemovalGuard::open(dir).reserve_daily(dir, now),
+            Err(blocked)
+        );
+        guard.reserve_daily(dir, now + 86_400_000).unwrap();
+        std::fs::write(dir.join("inferred-deletes-v1.json"), b"{").unwrap();
+        let broken = RemovalGuard::open(dir);
+        assert_eq!(broken.budget(Instant::now()), 0);
+        assert_eq!(
+            broken.reserve_daily(dir, now),
+            Err(RemovalVerdict::HistoryUnavailable)
+        );
     }
 
     /// Scheduled-but-unresolved removals count against the budget, so a batch

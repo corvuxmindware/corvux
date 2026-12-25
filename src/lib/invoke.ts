@@ -138,6 +138,26 @@ const mockAttachments = new Map<string, string>();
 // UI round-trips in browser dev. Reset on page reload.
 let mockExcludedFolders: string[] = [];
 
+// ── Mock Corvux skill install state (browser only) ──────────────
+// Lets Settings → Connect AI tools → Corvux skill click through its states in
+// browser dev. Reset on page reload.
+const mockAgentSkills: Record<string, { label: string; path: string; state: string }> = {
+  "claude-code": { label: "Claude Code", path: "~/.claude/skills/corvux/SKILL.md", state: "missing" },
+  agents: { label: "Codex and Cursor", path: "~/.agents/skills/corvux/SKILL.md", state: "outdated" },
+};
+function mockAgentSkillRow(id: string) {
+  const row = mockAgentSkills[id];
+  if (!row) throw new Error(`Unknown skill target: ${id}`);
+  return {
+    id,
+    label: row.label,
+    path: row.path,
+    appFound: id === "claude-code",
+    state: row.state,
+    problem: null,
+  };
+}
+
 // ── Mock graph state (browser only) ─────────────────────────────
 
 const mockGraph = {
@@ -1062,6 +1082,29 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       };
       setTimeout(tick, 50);
       return undefined as T;
+    }
+
+    case "agent_skill_status":
+      return Object.keys(mockAgentSkills).map(mockAgentSkillRow) as T;
+
+    case "agent_skill_install": {
+      const id = args?.target as string;
+      const row = mockAgentSkillRow(id);
+      if (row.state === "edited" && args?.replaceEdited !== true) {
+        throw new Error(`${row.path} was changed outside Corvux, so Corvux left it alone.`);
+      }
+      mockAgentSkills[id].state = "current";
+      return mockAgentSkillRow(id) as T;
+    }
+
+    case "agent_skill_remove": {
+      const id = args?.target as string;
+      const row = mockAgentSkillRow(id);
+      if (row.state === "edited") {
+        throw new Error(`${row.path} was changed outside Corvux, so Corvux left it alone.`);
+      }
+      mockAgentSkills[id].state = "missing";
+      return mockAgentSkillRow(id) as T;
     }
 
     case "claude_desktop_mcp": {

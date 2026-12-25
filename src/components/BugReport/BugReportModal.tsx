@@ -1,6 +1,7 @@
 import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { bugReportStore } from "../../stores/bugReport";
 import { settingsStore } from "../../stores/settings";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { isMobile } from "../../lib/platform";
 
 /**
@@ -32,6 +33,7 @@ export default function BugReportModal() {
   } | null>(null);
 
   const ctx = () => bugReportStore.open();
+  createAndroidBackClose(() => ctx() !== null, () => close());
 
   // Reset draft + result when the modal opens with a new context.
   onMount(() => {
@@ -105,7 +107,7 @@ export default function BugReportModal() {
     <Show when={ctx()}>
       {(c) => (
         <div
-          class="fixed inset-0 z-[110] flex items-center justify-center p-4"
+          class="fixed inset-0 z-[110] flex items-center justify-center p-4 pb-[calc(1rem+var(--corvux-keyboard-inset,0px))]"
           role="dialog"
           aria-modal="true"
           aria-label="Report a problem"
@@ -119,7 +121,7 @@ export default function BugReportModal() {
           <div
             class={`relative w-full ${
               isMobile() ? "max-w-full" : "max-w-md"
-            } max-h-[90vh] overflow-y-auto bg-bg-primary border border-border rounded-xl shadow-2xl`}
+            } max-h-[min(90vh,100%)] overflow-y-auto bg-bg-primary border border-border rounded-xl shadow-2xl`}
           >
             <header class="flex items-center justify-between px-4 py-3 border-b border-border">
               <h2 class="text-text-primary font-semibold text-sm">

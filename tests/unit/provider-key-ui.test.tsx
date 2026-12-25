@@ -321,7 +321,7 @@ describe("OllamaProvider — confirmation and validation", () => {
     expect(be.saves.at(-1)?.ollama_api_key).toBeNull();
     expect(be.ollama).toBe(true);
 
-    button(el, "▸ Advanced (auth proxy)").click();
+    button(el, "▸ API key (Ollama Cloud or auth proxy)").click();
     await flush();
     expect(el.textContent).toContain("Token saved");
     const advanced = el.querySelector('input[type="password"]') as HTMLInputElement;

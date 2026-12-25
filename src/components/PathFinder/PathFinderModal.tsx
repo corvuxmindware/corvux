@@ -4,6 +4,7 @@ import { tabStore } from "../../stores/tabs";
 import { graphStore } from "../../stores/graph";
 import { commands, unwrap } from "../../lib/invoke";
 import { log } from "../../lib/log";
+import { createAndroidBackClose } from "../../app/android-back-close";
 
 interface PathFinderModalProps {
   onClose: () => void;
@@ -71,6 +72,8 @@ export default function PathFinderModal(props: PathFinderModalProps) {
   const [result, setResult] = createSignal<ShortestPathBetweenResult | null>(null);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   let inputRef!: HTMLInputElement;
+
+  createAndroidBackClose(() => true, () => props.onClose());
 
   // Pre-fill "from" with the active tab — most common case is "from where I
   // am right now to somewhere else." Saves the user one fuzzy search.
@@ -230,13 +233,13 @@ export default function PathFinderModal(props: PathFinderModalProps) {
 
   return (
     <div
-      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-black/50"
+      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] pb-[var(--corvux-keyboard-inset,0px)] bg-black/50"
       onClick={handleBackdrop}
       role="dialog"
       aria-modal="true"
       aria-label="Find path between notes"
     >
-      <div class="w-[600px] max-w-[calc(100vw-32px)] bg-bg-secondary rounded-lg border border-border shadow-2xl overflow-hidden">
+      <div class="w-[600px] max-w-[calc(100vw-32px)] max-h-full flex flex-col bg-bg-secondary rounded-lg border border-border shadow-2xl overflow-hidden">
         {/* Header */}
         <div class="px-4 py-3 border-b border-border flex items-center gap-3">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="text-accent shrink-0">
@@ -346,7 +349,7 @@ export default function PathFinderModal(props: PathFinderModalProps) {
 
         {/* Result phase — clickable breadcrumbs */}
         <Show when={phase() === "result" && result()}>
-          <div class="px-4 py-4">
+          <div class="min-h-0 overflow-y-auto px-4 py-4">
             <div class="flex flex-wrap items-center gap-1.5 text-sm leading-relaxed">
               <For each={result()!.path}>
                 {(node, idx) => (
@@ -387,7 +390,7 @@ export default function PathFinderModal(props: PathFinderModalProps) {
 
         {/* Error phase */}
         <Show when={phase() === "error"}>
-          <div class="px-4 py-6 text-center text-sm">
+          <div class="min-h-0 overflow-y-auto px-4 py-6 text-center text-sm">
             <div class="text-red-400 mb-1">Couldn't run the query.</div>
             <div class="text-text-muted text-xs break-words">{errorMsg()}</div>
           </div>

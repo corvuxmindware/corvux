@@ -22,6 +22,7 @@ pub mod entitlement;
 pub mod events;
 mod ios_backup;
 mod keychain_message;
+mod lifecycle;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(dead_code)] // disabled at runtime (decorations:false owns chrome); kept for re-enablement
 mod menu;
@@ -167,6 +168,10 @@ fn install_rustls_crypto_provider() {
     });
 }
 
+/// Log filter when `RUST_LOG` is unset: `info`, minus the QUIC layer's
+/// harmless per-redial path warnings (F4, see `run`).
+const DEFAULT_LOG_FILTER: &str = "info,noq_proto=error";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     set_windows_aumid();
@@ -191,8 +196,11 @@ pub fn run() {
         // `corvux=debug` caused tool args/results to land in the in-memory
         // log buffer (and thence into diagnostic bundles) for every user.
         // Devs who want verbose logs set `RUST_LOG=corvux=debug` explicitly.
+        // F4 (2026-12-13): the QUIC layer warns "failed closing path
+        // (MultipathNotNegotiated)" on every failed redial — harmless, and it
+        // filled the diagnostic report's log window. Errors still show.
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
         let _ = tracing_subscriber::registry()
             .with(filter)
             .with(tracing_subscriber::fmt::layer().with_target(true))
@@ -234,15 +242,14 @@ pub fn run() {
         // *export* redacts by default. For a privacy-first product the
         // on-disk artifact must be clean too — a user sending it to support
         // (or a backup/screen-share picking it up) shouldn't leak their disk
-        // layout. `redact_text` keeps the useful bits (relative file:line,
-        // error type) and only tokenizes path/secret shapes.
-        let raw = format!(
-            "[PANIC] {}\nLocation: {:?}\nTime: {:?}\n\n",
-            info,
+        // layout. `format_panic_text` bounds the payload while formatting
+        // (no line over 8 KiB, at most 32 KiB in all) and redacts path,
+        // note, secret and address shapes before touching disk.
+        let msg = crate::diagnostics::format_panic_text(
+            &info,
             info.location(),
-            std::time::SystemTime::now()
+            std::time::SystemTime::now(),
         );
-        let msg = crate::diagnostics::redact_text(&raw);
         // AUDIT-043b: prefer the canonical app_data_dir (set during
         // `paths::initialize` in the tauri setup callback). Fall back
         // to the legacy `BaseDirs` path only when a panic fires
@@ -365,6 +372,14 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init());
 
+    // iOS only: native Bonjour publish of the live iroh port. iOS blocks the
+    // raw multicast `mdns-sd` uses without the multicast entitlement, which
+    // Corvux does not have; Bonjour for the declared `_corvux-sync._tcp` type
+    // needs only the Local Network permission. The plugin has no webview
+    // command and binds no socket — Rust registers the advert directly.
+    #[cfg(target_os = "ios")]
+    let builder = builder.plugin(tauri_plugin_ios_bonjour::init());
+
     // Auto-updater is desktop-only upstream (Win/macOS/Linux). Mobile
     // distribution goes through APK side-loads / TestFlight / store
     // submissions, not the Tauri updater channel. The frontend store
@@ -422,10 +437,23 @@ pub fn run() {
             specta_builder.mount_events(app);
 
             // Bind the app handle into the log capture layer so future
-            // tracing events also reach the frontend via `log:event`.
-            // Earlier events (before this point) are still in the ring
-            // buffer and surface on the next `get_recent_logs` pull.
+            // tracing events also reach the debug-build live log viewer via
+            // `log:event` (release builds never emit it). Earlier events are
+            // still in the ring buffer and surface on the next
+            // `get_recent_logs` pull (debug) or diagnostic report.
             capture_layer.set_app(app.handle().clone());
+
+            // macOS: tao has no resume event, so a Mac that sleeps while Corvux
+            // is unfocused is only told it woke by NSWorkspace. Registered once
+            // for the process; the coalescer in `lifecycle` folds the wake and
+            // the focus regain that usually follows into one reconnect.
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                lifecycle::observe_system_wake(move || {
+                    lifecycle::request_reconnect(&handle, lifecycle::Wake::System);
+                });
+            }
 
             // AUDIT-043 / 043b / 043c: capture the canonical app-data
             // root into the process-wide OnceLock so code that runs
@@ -1032,28 +1060,49 @@ pub fn run() {
                 tauri::RunEvent::Exit => {
                     diagnostics::mark_session_ended(app_handle);
                 }
-                // The app returned to the foreground (mobile background→
-                // resume; desktop unminimize/refocus). While suspended the
-                // QUIC sync link almost certainly idled out AND the engine's
-                // reconnect supervisor timer was frozen, so nothing redials
-                // until its next tick — and per-peer backoff may have climbed
-                // to minutes. Force an immediate, backoff-resetting redial so
-                // returning to the app reconnects at once. `Resumed` is
-                // propagated on mobile as of Tauri v2.11; on desktop it fires
-                // on focus regain. Spawned on the background runtime because
-                // this callback carries no tokio context on Windows release
-                // builds (see background_runtime docs).
+                // `RunEvent::Resumed` is tao's `StartCause::Poll`, which the
+                // runtime never lets happen after startup — it is NOT "the app
+                // came back" (evidence in `lifecycle.rs`). Kept as a harmless
+                // extra trigger; the real signals are the two arms below and
+                // the macOS wake observer registered in `setup`. The native ones
+                // end in ONE coalesced `force_reconnect_all`.
                 tauri::RunEvent::Resumed => {
-                    let app = app_handle.clone();
-                    background_runtime::handle().spawn(async move {
-                        let state = app.state::<commands::sync::SyncEngineState>();
-                        let guard = state.engine.lock().await;
-                        if let Some(engine) = guard.as_ref() {
-                            engine.force_reconnect_all().await;
-                        }
-                    });
+                    lifecycle::request_reconnect(app_handle, lifecycle::Wake::Foreground);
+                }
+                // iOS: `applicationWillEnterForeground` (mobile-only variant).
+                // The webview's visibilitychange → `sync_reconnect_all` covers a
+                // visible return but is NOT behind this coalescer (it is also the
+                // manual Reconnect button); a return can therefore run two
+                // reconnect passes, which dial dedup and the idempotent queue
+                // pull make harmless.
+                #[cfg(mobile)]
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Resumed,
+                    ..
+                } => {
+                    lifecycle::request_reconnect(app_handle, lifecycle::Wake::Foreground);
+                }
+                // iOS: `applicationWillResignActive`. Ask for a short
+                // background task so an in-flight save/commit and pending
+                // deliveries finish before the process is frozen. (No-op on
+                // Android.)
+                #[cfg(mobile)]
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Suspended,
+                    ..
+                } => {
+                    lifecycle::begin_suspend_grace(app_handle);
                 }
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    #[test]
+    fn the_default_log_filter_parses() {
+        let filter = tracing_subscriber::EnvFilter::try_new(super::DEFAULT_LOG_FILTER);
+        assert!(filter.is_ok(), "{:?}", filter.err());
+    }
 }

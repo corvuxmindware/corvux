@@ -45,6 +45,12 @@ export const mockCommands: typeof RealCommands = {
     envelope(mockInvoke("claude_desktop_mcp", { action, roost, mode })),
   mcpConfigJson: (roost, mode) =>
     envelope(mockInvoke("mcp_config_json", { roost, mode })),
+  // ── agent_skill.rs (Corvux skill for AI coding tools) ───────────
+  agentSkillStatus: () => envelope(mockInvoke("agent_skill_status")),
+  agentSkillInstall: (target, replaceEdited) =>
+    envelope(mockInvoke("agent_skill_install", { target, replaceEdited })),
+  agentSkillRemove: (target) =>
+    envelope(mockInvoke("agent_skill_remove", { target })),
   // ── files.rs ────────────────────────────────────────────────────
   readFile: (path) => envelope(mockInvoke("read_file", { path })),
   writeFile: (path, content) =>
@@ -235,6 +241,8 @@ export const mockCommands: typeof RealCommands = {
   chatStop: () => envelope(mockInvoke("chat_stop")),
   // ── sync.rs ─────────────────────────────────────────────────────
   syncInit: (roostPath) => envelope(mockInvoke("sync_init", { roostPath })),
+  syncExternalDeleteLimit: async (_path, limit) => ({ status: "ok", data: limit ?? 100 }),
+  syncRoostIdentity: async () => ({ status: "ok", data: "ready" }),
   syncTryAutostart: (roostPath) =>
     envelope(mockInvoke("sync_try_autostart", { roostPath })),
   syncStartListening: (port) =>

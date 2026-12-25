@@ -52,8 +52,8 @@ use crate::sync::crypto::fingerprint::Fingerprint;
 use crate::sync::error::TransportError;
 use crate::sync::protocol::{self, Message};
 
-use super::frame::{read_frame, write_frame, PROTOCOL_VERSION};
-use super::Transport;
+use super::frame::{write_frame, FrameReader, ProgressWrite, PROTOCOL_VERSION};
+use super::{Progress, SplitTransport, Transport, TransportRx, TransportTx};
 
 /// Persistent TLS material: one self-signed cert + its private key, plus
 /// the derived SPKI fingerprint. Serialized alongside the device identity.
@@ -114,6 +114,9 @@ impl TlsIdentity {
 pub struct TcpTlsTransport {
     reader: ReadHalf<tokio_rustls::TlsStream<TcpStream>>,
     writer: WriteHalf<tokio_rustls::TlsStream<TcpStream>>,
+    /// Holds a partly read frame across cancelled `recv` calls (cancel
+    /// safety — see `Transport`).
+    frames: FrameReader,
     /// The peer's cert fingerprint observed during TLS handshake. Needed
     /// after TOFU pairing so the engine can persist the fingerprint.
     peer_fingerprint: Fingerprint,
@@ -146,6 +149,7 @@ impl TcpTlsTransport {
             TcpTlsTransport {
                 reader,
                 writer,
+                frames: FrameReader::for_handshake(),
                 peer_fingerprint: our_fp,
             },
             peer_addr,
@@ -193,29 +197,100 @@ impl TcpTlsTransport {
         Ok(TcpTlsTransport {
             reader,
             writer,
+            frames: FrameReader::for_handshake(),
             peer_fingerprint,
         })
     }
 }
 
+type TlsReadHalf = ReadHalf<tokio_rustls::TlsStream<TcpStream>>;
+type TlsWriteHalf = WriteHalf<tokio_rustls::TlsStream<TcpStream>>;
+
 #[async_trait]
 impl Transport for TcpTlsTransport {
     async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
-        let bytes = zeroize::Zeroizing::new(
-            protocol::encode(msg).map_err(|e| TransportError::TlsHandshake(e.to_string()))?,
-        );
-        write_frame(&mut self.writer, PROTOCOL_VERSION, &bytes).await
+        send_frame(&mut self.writer, msg).await
     }
 
     async fn recv(&mut self) -> Result<Message, TransportError> {
-        let (ver, bytes) = read_frame(&mut self.reader).await?;
-        if ver != PROTOCOL_VERSION {
-            return Err(TransportError::UnsupportedProtocolVersion {
-                expected: PROTOCOL_VERSION,
-                found: ver,
-            });
-        }
-        protocol::decode(&bytes).map_err(|e| TransportError::TlsHandshake(e.to_string()))
+        // Cancel-safe: the only await is the FrameReader's.
+        let (ver, bytes) = self.frames.read_frame(&mut self.reader).await?;
+        decode_frame(ver, &bytes)
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        use tokio::io::AsyncWriteExt;
+        self.writer.shutdown().await.ok();
+        Ok(())
+    }
+}
+
+/// Exact-version check, then decode (handshake and session share it).
+fn decode_frame(ver: u16, bytes: &[u8]) -> Result<Message, TransportError> {
+    if ver != PROTOCOL_VERSION {
+        return Err(TransportError::UnsupportedProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            found: ver,
+        });
+    }
+    protocol::decode(bytes).map_err(|e| TransportError::TlsHandshake(e.to_string()))
+}
+
+async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &Message,
+) -> Result<(), TransportError> {
+    let bytes = zeroize::Zeroizing::new(
+        protocol::encode(msg).map_err(|e| TransportError::TlsHandshake(e.to_string()))?,
+    );
+    write_frame(w, PROTOCOL_VERSION, &bytes).await
+}
+
+/// Receive half of a split [`TcpTlsTransport`] (owned by the session reader).
+pub struct TcpTlsRx {
+    reader: TlsReadHalf,
+    frames: FrameReader,
+}
+
+/// Send half of a split [`TcpTlsTransport`] (owned by the session writer).
+pub struct TcpTlsTx {
+    writer: ProgressWrite<TlsWriteHalf>,
+}
+
+impl SplitTransport for TcpTlsTransport {
+    type Rx = TcpTlsRx;
+    type Tx = TcpTlsTx;
+
+    fn split(self, rx_progress: Progress, tx_progress: Progress) -> (TcpTlsRx, TcpTlsTx) {
+        let mut frames = self.frames;
+        // Only called after a successful handshake.
+        frames.lift_handshake_cap();
+        frames.set_progress(rx_progress);
+        (
+            TcpTlsRx {
+                reader: self.reader,
+                frames,
+            },
+            TcpTlsTx {
+                writer: ProgressWrite::new(self.writer, tx_progress),
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl TransportRx for TcpTlsRx {
+    async fn recv(&mut self) -> Result<Message, TransportError> {
+        // Cancel-safe: the only await is the FrameReader's.
+        let (ver, bytes) = self.frames.read_frame(&mut self.reader).await?;
+        decode_frame(ver, &bytes)
+    }
+}
+
+#[async_trait]
+impl TransportTx for TcpTlsTx {
+    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+        send_frame(&mut self.writer, msg).await
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {

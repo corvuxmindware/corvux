@@ -1,19 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Intentionally empty until the paid Apple Developer Program is set up.
-
-  Two entitlements need to land here once a paid provisioning profile is
-  available; adding them earlier breaks Personal-Team builds because Xcode
-  rejects entitlements the profile doesn't carry:
+  Intentionally empty. The App Store build is signed with the "Corvux App
+  Store" distribution profile, which carries neither entitlement below, and
+  Xcode rejects an entitlement the profile does not carry. Add one here only
+  in the same change that adds the capability to the profile:
 
     1. com.apple.developer.networking.multicast
-       Required for iroh / Bonjour LAN peer discovery. Without it, peer
-       devices on the same Wi-Fi are invisible to each other and sync is
-       manual-pair-only. Requires a separate written application to Apple
-       after enrolling — they approve case-by-case for apps with a
-       legitimate multicast need (mDNS / Bonjour / iroh discovery is
-       the canonical case).
+       Not required for Corvux's native Bonjour LAN discovery path. Per Apple
+       TN3179, Bonjour for a service type declared in NSBonjourServices
+       (`_corvux-sync._tcp`) needs only the Local Network permission; the
+       multicast entitlement is only for raw `mdns-sd`, which iOS no longer
+       runs (I03). Do not add this entitlement unless the provisioning profile
+       carries it.
 
     2. com.apple.developer.icloud-services (optional)
        Required only if we want to pick iCloud Drive roost folders via

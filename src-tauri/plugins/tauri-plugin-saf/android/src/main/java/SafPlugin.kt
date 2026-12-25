@@ -239,9 +239,9 @@ class SafPlugin(private val activity: Activity) : Plugin(activity) {
                     ?: throw IOException("$INCOMPLETE_LISTING_PREFIX: row without an id while preparing a create")
                 ids.add(id)
                 val childName = cursor.getString(nameIdx)
-                if (childName != null && childName.equals(name, ignoreCase = true)) {
+                if (childName != null && (childName.equals(name, ignoreCase = true) || namesConflict(childName, name))) {
                     throw IOException(
-                        "Already exists: a document whose name differs at most by letter case is already there",
+                        "Already exists: a document whose name differs at most by letter case or Unicode spelling is already there",
                     )
                 }
             }

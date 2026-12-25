@@ -444,7 +444,7 @@ html, body, #root {
    iOS doesn't honour it). With the body fixed there is nothing for WebKit
    to scroll, so it scrolls the nearest inner scroller (`.cm-scroller`)
    instead — the editor moves, the top chrome stays put, and the editor's
-   own scroll-margins (keyboard inset) keep the caret above the keyboard.
+   own scroll-margins (format bar) keep the caret above the format bar.
    Harmless on desktop (a Tauri full-window webview never scrolls anyway).
 
    Height is driven by `--corvux-app-height` (= visualViewport.height, set in
@@ -616,25 +616,24 @@ html, body {
 /* Editor content has no horizontal padding — the .content-container
    wrapper around <Editor> in App.tsx supplies the gutters, matching
    the Properties card above pixel-for-pixel. Bottom padding stays so
-   the floating MobileBottomBar doesn't clip the last lines of a note. */
-@media (max-width: 640px) {
-  .cm-editor .cm-content {
-    /* 80px clears the floating MobileBottomBar's height; + the bottom
-       safe-area inset because the bar is docked at `safe-area + 10px`, so
-       on a home-indicator device its top sits ~(safe-area) higher than the
-       80px alone accounts for — without this the last line lands behind the
-       bar. The keyboard inset adds scroll room so the caret can clear the
-       on-screen keyboard (interactive-widget=overlays-content). The format
-       bar inset covers MobileFormatBar, which is also `position: fixed` and
-       overlays the editor in BOTH its states — parked above the bottom bar,
-       or docked on top of the keyboard (where it sits above the keyboard
-       inset, so it needs its own allowance either way). All extra room sits
-       BELOW the content, so growing it never moves visible text. */
-    padding-bottom: calc(
-      80px + var(--corvux-safe-area-bottom, 0px) + var(--corvux-keyboard-inset, 0px) +
-        var(--corvux-format-bar-inset, 0px)
-    );
-  }
+   the floating MobileBottomBar doesn't clip the last lines of a note.
+   Keyed on the device (`data-mobile`, set by markMobilePage), not on the
+   screen width: a phone held sideways and every tablet are wider than any
+   phone breakpoint but show the same bars. */
+:root[data-mobile] .cm-editor .cm-content {
+  /* 80px clears the floating MobileBottomBar's height; + the bottom
+     safe-area inset because the bar is docked at `safe-area + 10px`, so
+     on a home-indicator device its top sits ~(safe-area) higher than the
+     80px alone accounts for — without this the last line lands behind the
+     bar. The format bar inset covers MobileFormatBar, which is also
+     `position: fixed` and overlays the editor in BOTH its states — parked
+     above the bottom bar, or docked on top of the keyboard. The keyboard
+     itself needs no room here: the shell (`body, #root`) already ends where
+     it starts. All extra room sits BELOW the content, so growing it never
+     moves visible text. */
+  padding-bottom: calc(
+    80px + var(--corvux-safe-area-bottom, 0px) + var(--corvux-format-bar-inset, 0px)
+  );
 }
 
 .cm-editor.cm-focused {

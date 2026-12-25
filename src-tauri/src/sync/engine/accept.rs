@@ -19,6 +19,29 @@ use tracing::{info, warn};
 /// simultaneous-pairing need; a real peer only ever opens one at a time.
 const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 32;
 
+/// Wall-clock bound on getting an inbound connection to the point where the
+/// pairing handshake starts (transport handshake + opening the message
+/// stream). Before N9 (audit 2026-12-12) only the pairing handshake itself
+/// was bounded: a dialer that completed QUIC but never opened the stream held
+/// one of the 32 slots forever (our keep-alive even kept it alive), so 32
+/// such connections — anyone who can see our mDNS record — blocked every
+/// inbound session and all pairing until restart.
+const INBOUND_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Run the pre-handshake stage of an inbound connection under
+/// [`INBOUND_OPEN_TIMEOUT`].
+async fn within_open_timeout<T>(
+    stage: impl std::future::Future<Output = SyncResult<T>>,
+) -> SyncResult<T> {
+    tokio::time::timeout(INBOUND_OPEN_TIMEOUT, stage)
+        .await
+        .map_err(|_| {
+            SyncError::Transport(TransportError::Iroh(
+                "inbound connection did not open its stream in time".into(),
+            ))
+        })?
+}
+
 use crate::sync::crypto::fingerprint::Fingerprint;
 use crate::sync::crypto::pairing::Pin;
 use crate::sync::error::{SyncError, SyncResult, TransportError};
@@ -126,9 +149,12 @@ async fn handle_iroh_incoming(
     // The QUIC handshake completes here. After this `await` returns, the
     // peer has proven possession of their Ed25519 private key — the
     // remote NodeId on the resulting connection is authenticated.
-    let connection = incoming
-        .await
-        .map_err(|e| SyncError::Transport(TransportError::Iroh(format!("incoming: {e}"))))?;
+    let connection = within_open_timeout(async {
+        incoming
+            .await
+            .map_err(|e| SyncError::Transport(TransportError::Iroh(format!("incoming: {e}"))))
+    })
+    .await?;
     // Pull the peer's NodeId out of the connection before we move it into
     // the transport. iroh has already verified this — it's the
     // store-and-forward queue's authoritative recipient address.
@@ -140,7 +166,8 @@ async fn handle_iroh_incoming(
     // for the store-and-forward queue address and the AUDIT-081 weld below.
     let peer_node_id = connection.remote_id();
     let peer_node_id_bytes: Option<[u8; 32]> = Some(*peer_node_id.as_bytes());
-    let transport = IrohTransport::accept(connection).await?;
+    let transport =
+        within_open_timeout(async { Ok(IrohTransport::accept(connection).await?) }).await?;
     let device_id = engine.identity().device_id();
     let display = engine.device_name().to_string();
     let roost_name = engine.roost_name().to_string();
@@ -218,6 +245,7 @@ async fn handle_iroh_incoming(
         engine.events_sender(),
         engine.tracker_clone(),
         engine.child_cancel_token(),
+        engine.relay(),
     )
     .await?;
     let peer_device = handle.device_id;
@@ -286,9 +314,23 @@ async fn handle_iroh_incoming(
         // stored redial ticket/PIN — that wipe left this side unable to dial
         // the peer back after a restart ("re-pair needed"). It also erased
         // the SEC-2 resumption token on every non-first-pair reconnect.
-        store.ensure_peer(peer_device, [0u8; 32], peer_name.clone())?;
-        store.remember_queue_pair(peer_device, peer_node_id_bytes, Some(queue_pair_key))?;
-        store.remember_peer_vault_id(peer_device, peer_vault_id)?;
+        //
+        // N10 (audit 2026-12-12): the session is already registered and
+        // live, so a failed write here (e.g. the OS keychain refusing) must
+        // not abort this function — that skipped `Connected` + `PeerConnected`
+        // and showed a working session as not connected. Warn, like the dial
+        // side (twin) does, and carry on.
+        if let Err(e) = store.ensure_peer(peer_device, [0u8; 32], peer_name.clone()) {
+            tracing::warn!(error = %e, "accept: failed to persist the peer record");
+        }
+        if let Err(e) =
+            store.remember_queue_pair(peer_device, peer_node_id_bytes, Some(queue_pair_key))
+        {
+            tracing::warn!(error = %e, "accept: failed to persist the queue pair key");
+        }
+        if let Err(e) = store.remember_peer_vault_id(peer_device, peer_vault_id) {
+            tracing::warn!(error = %e, "accept: failed to persist the peer roost id");
+        }
         // Symmetric redial: persist the dialer's offered ticket + PIN so our
         // reconnect supervisor can dial it back (makes `can_auto_reconnect`
         // true for an inbound-paired peer — previously only the dialer could
@@ -324,7 +366,10 @@ async fn handle_incoming(
     our_fp: Fingerprint,
     pin: Pin,
 ) -> SyncResult<()> {
-    let (transport, addr) = TcpTlsTransport::accept(&acceptor, tcp, our_fp).await?;
+    // Twin of the iroh path (N9): bound the TLS handshake too.
+    let (transport, addr) =
+        within_open_timeout(async { Ok(TcpTlsTransport::accept(&acceptor, tcp, our_fp).await?) })
+            .await?;
     let device_id = engine.identity().device_id();
     let display = engine.device_name().to_string();
     let roost_name = engine.roost_name().to_string();
@@ -348,6 +393,7 @@ async fn handle_incoming(
         engine.events_sender(),
         engine.tracker_clone(),
         engine.child_cancel_token(),
+        engine.relay(),
     )
     .await?;
     let peer_device = handle.device_id;
@@ -383,13 +429,20 @@ async fn handle_incoming(
         let mut store = engine.peer_store_lock().await;
         // Credential-preserving — same rationale as the iroh accept block:
         // a reconnect must not blank stored redial credentials.
-        store.ensure_peer(peer_device, [0u8; 32], peer_name.clone())?;
+        // N10 twin: warn, don't abort a registered, live session.
+        if let Err(e) = store.ensure_peer(peer_device, [0u8; 32], peer_name.clone()) {
+            tracing::warn!(error = %e, "accept: failed to persist the peer record");
+        }
         // TLS-only pairings have no iroh NodeId — the queue can still
         // hold the pair key for symmetry, but a TLS-only peer has no
         // queue address to receive at. Persist the key anyway; the
         // engine's push code skips peers with `peer_node_id == None`.
-        store.remember_queue_pair(peer_device, None, Some(queue_pair_key))?;
-        store.remember_peer_vault_id(peer_device, peer_vault_id)?;
+        if let Err(e) = store.remember_queue_pair(peer_device, None, Some(queue_pair_key)) {
+            tracing::warn!(error = %e, "accept: failed to persist the queue pair key");
+        }
+        if let Err(e) = store.remember_peer_vault_id(peer_device, peer_vault_id) {
+            tracing::warn!(error = %e, "accept: failed to persist the peer roost id");
+        }
     }
     engine
         .set_peer_state(peer_device, PeerConnectionState::Connected)
@@ -446,5 +499,23 @@ mod rate_limit_key_tests {
         let a = tcp_rate_limit_key(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
         let b = tcp_rate_limit_key(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)));
         assert_ne!(a, b, "distinct IPv4 hosts are distinct keys");
+    }
+}
+
+#[cfg(test)]
+mod open_timeout_tests {
+    use super::*;
+
+    /// N9: a connection that never reaches the pairing handshake is dropped
+    /// (freeing its slot) instead of holding it forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_stage_that_never_finishes_is_cut_off() {
+        let r: SyncResult<()> = within_open_timeout(std::future::pending::<SyncResult<()>>()).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_stage_passes_through() {
+        assert_eq!(within_open_timeout(async { Ok(7) }).await.unwrap(), 7);
     }
 }

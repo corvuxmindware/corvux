@@ -138,6 +138,8 @@ pub fn build() -> Builder<tauri::Wry> {
             crate::commands::ai::chat::chat_stop,
             // ── sync.rs ───────────────────────────────────────────
             crate::commands::sync::sync_init,
+            crate::commands::sync::sync_external_delete_limit,
+            crate::commands::sync::sync_roost_identity,
             crate::commands::sync::sync_try_autostart,
             crate::commands::sync::sync_start_listening,
             crate::commands::sync::sync_listen_iroh,
@@ -159,6 +161,10 @@ pub fn build() -> Builder<tauri::Wry> {
             // ── mcp.rs (Connect to Claude Desktop) ────────────────
             crate::commands::mcp::claude_desktop_mcp,
             crate::commands::mcp::mcp_config_json,
+            // ── agent_skill.rs (Corvux skill for AI coding tools) ──
+            crate::commands::agent_skill::agent_skill_status,
+            crate::commands::agent_skill::agent_skill_install,
+            crate::commands::agent_skill::agent_skill_remove,
         ])
         .events(collect_events![
             // ── AI streaming ──────────────────────────────────────────

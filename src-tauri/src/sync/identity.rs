@@ -129,7 +129,10 @@ impl Identity {
     /// filesystem's own atomic rename.
     pub fn load_or_create(dir: &Path) -> SyncResult<Self> {
         let path = identity_path(dir);
-        let id = if path.exists() {
+        // A failed probe is an error, never "no identity": generating a second
+        // one would REPLACE the device's key at the next `persist`, and every
+        // pairing (peers pin this device's id) would be lost (F6 class).
+        let id = if path.try_exists()? {
             Self::load(&path)?
         } else {
             fs::create_dir_all(dir)?;
@@ -259,5 +262,19 @@ mod tests {
         // Sanity: the file is still readable as the writer.
         let bytes = std::fs::read(dir.path().join("identity.bin")).unwrap();
         assert!(!bytes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod d10_tests {
+    use super::*;
+
+    /// D10: log lines print a peer as `DeviceId`'s short form, which is derived
+    /// from the key alone — no device name can appear in it.
+    #[test]
+    fn device_id_display_is_short_hex_only() {
+        let id = DeviceId([0xab; 16]);
+        assert_eq!(id.to_string(), "abababab…");
+        assert!(!id.to_string().contains("Alex"));
     }
 }

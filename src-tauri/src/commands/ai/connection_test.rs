@@ -31,13 +31,12 @@
 
 use std::time::{Duration, Instant};
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use super::ollama_models::{
-    authorize_ollama_probe, resolve_ollama_probe, saved_settings, OLLAMA_MOBILE_UNSUPPORTED,
-    OLLAMA_PROBE_TIMEOUT, PROBE_APPROVALS,
+    authorize_ollama_probe, resolve_ollama_probe, saved_settings, OLLAMA_PROBE_TIMEOUT,
+    PROBE_APPROVALS,
 };
 use super::settings::effective_probe_key;
 use super::types::SettingsState;
@@ -90,16 +89,105 @@ impl ConnectionTestResult {
     }
 }
 
-/// The model-catalogue shapes the cloud probes count. Entries are skipped, not
-/// materialized: only the length matters.
+/// The model-catalogue shapes the cloud probes read: how many models the key
+/// reaches, and their ids, so the probe can say whether the SAVED model is one
+/// of them (a green key with a retired or mistyped model still fails on the
+/// first message).
 #[derive(Debug, Default, Deserialize)]
 struct ModelCatalogue {
-    /// Gemini: `{"models": [...]}`.
+    /// Gemini: `{"models": [{"name": "models/gemini-3.8-flash"}, ...]}`.
     #[serde(default)]
-    models: Vec<IgnoredAny>,
-    /// OpenRouter / OpenAI / Anthropic: `{"data": [...]}`.
+    models: Vec<CatalogueEntry>,
+    /// OpenRouter / OpenAI / Anthropic: `{"data": [{"id": "..."}, ...]}`.
     #[serde(default)]
-    data: Vec<IgnoredAny>,
+    data: Vec<CatalogueEntry>,
+    /// Gemini: present when more pages follow.
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+    /// Anthropic: `true` when more pages follow.
+    #[serde(default)]
+    has_more: bool,
+}
+
+/// One catalogue row; only the id is read (`id`, or Gemini's `name`).
+#[derive(Debug, Default, Deserialize)]
+struct CatalogueEntry {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl ModelCatalogue {
+    /// The list is the key's whole catalogue (no further page). Only then can
+    /// "not in the list" be trusted.
+    fn is_complete(&self) -> bool {
+        self.next_page_token.as_deref().is_none_or(str::is_empty) && !self.has_more
+    }
+}
+
+/// Whether `model` is in the catalogue. Gemini lists `models/<id>`; Anthropic
+/// lists dated snapshots (`claude-haiku-4-5-20251001`) that an undated alias
+/// (`claude-haiku-4-5`) points at, so `<model>-<date>` counts too — but only a
+/// whole date ([`is_snapshot_date`]): `claude-sonnet` must not match
+/// `claude-sonnet-5`, nor `claude-haiku-4` match `claude-haiku-4-5-20251001`.
+fn model_listed(entries: &[CatalogueEntry], model: &str) -> bool {
+    let want = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    entries.iter().any(|e| {
+        let Some(id) = e.id.as_deref().or(e.name.as_deref()) else {
+            return false;
+        };
+        let id = id.strip_prefix("models/").unwrap_or(id);
+        if id == want {
+            return true;
+        }
+        id.strip_prefix(want)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(is_snapshot_date)
+    })
+}
+
+/// A snapshot date suffix: `20251001` (Anthropic) or `2026-04-23` (OpenAI).
+fn is_snapshot_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: &[u8]| r.iter().all(u8::is_ascii_digit);
+    (b.len() == 8 && digits(b))
+        || (b.len() == 10
+            && digits(&b[..4])
+            && b[4] == b'-'
+            && digits(&b[5..7])
+            && b[7] == b'-'
+            && digits(&b[8..]))
+}
+
+/// The probe's one-line summary: how many models the key reaches, plus a
+/// warning when the saved model is not among them.
+fn catalogue_summary(
+    catalogue: &ModelCatalogue,
+    field: CatalogueField,
+    saved_model: &str,
+) -> String {
+    let entries = match field {
+        CatalogueField::Models => &catalogue.models,
+        CatalogueField::Data => &catalogue.data,
+    };
+    let count = entries.len();
+    let base = format!(
+        "{count} model{} reachable",
+        if count == 1 { "" } else { "s" }
+    );
+    let saved = saved_model.trim();
+    if saved.is_empty() || entries.is_empty() || !catalogue.is_complete() {
+        return base;
+    }
+    if model_listed(entries, saved) {
+        base
+    } else {
+        format!(
+            "{base} — but the saved model \"{}\" isn't one of them; chat will fail until you pick another",
+            truncate(saved.to_string(), 80)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +203,7 @@ async fn run_catalogue_probe(
     name: &'static str,
     req: reqwest::RequestBuilder,
     field: CatalogueField,
+    saved_model: &str,
 ) -> ConnectionTestResult {
     let started = Instant::now();
     match req.timeout(CLOUD_PROBE_TIMEOUT).send().await {
@@ -135,22 +224,10 @@ async fn run_catalogue_probe(
                     bounded_json(resp, MAX_MODEL_LIST_BYTES, CLOUD_PROBE_TIMEOUT)
                         .await
                         .unwrap_or_default();
-                let count = match field {
-                    CatalogueField::Models => catalogue.models.len(),
-                    CatalogueField::Data => catalogue.data.len(),
-                };
-                tracing::debug!(
-                    latency_ms,
-                    models = count,
-                    probe = name,
-                    "connection probe: ok"
-                );
+                tracing::debug!(latency_ms, probe = name, "connection probe: ok");
                 ConnectionTestResult::ok_with(
                     latency_ms,
-                    format!(
-                        "{count} model{} reachable",
-                        if count == 1 { "" } else { "s" }
-                    ),
+                    catalogue_summary(&catalogue, field, saved_model),
                 )
             } else {
                 let body_excerpt = error_body(resp).await;
@@ -181,11 +258,11 @@ pub async fn test_gemini_connection(
     api_key: String,
     settings_state: State<'_, SettingsState>,
 ) -> Result<ConnectionTestResult, String> {
-    let saved = settings_state
+    let (saved, saved_model) = settings_state
         .settings
         .lock()
-        .map(|g| g.gemini_api_key.clone())
-        .unwrap_or(None);
+        .map(|g| (g.gemini_api_key.clone(), g.model.clone()))
+        .unwrap_or((None, String::new()));
     let key = effective_probe_key(&api_key, &saved);
     let key = key.as_str();
     if key.is_empty() {
@@ -195,11 +272,13 @@ pub async fn test_gemini_connection(
             "API key field is empty",
         ));
     }
-    let url = "https://generativelanguage.googleapis.com/v1beta/models";
+    // pageSize=1000 (the maximum) so the whole catalogue fits one page and the
+    // saved-model check sees every id.
+    let url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
     let client = no_redirect_client()?;
     // AK-9: the key header is marked sensitive (kept out of Debug output).
     let req = crate::ai::http::secret_header(client.get(url), "x-goog-api-key", key)?;
-    Ok(run_catalogue_probe("gemini", req, CatalogueField::Models).await)
+    Ok(run_catalogue_probe("gemini", req, CatalogueField::Models, &saved_model).await)
 }
 
 /// Probe the OpenRouter key against `GET /api/v1/models` with
@@ -211,11 +290,11 @@ pub async fn test_openrouter_connection(
     api_key: String,
     settings_state: State<'_, SettingsState>,
 ) -> Result<ConnectionTestResult, String> {
-    let saved = settings_state
+    let (saved, saved_model) = settings_state
         .settings
         .lock()
-        .map(|g| g.openrouter_api_key.clone())
-        .unwrap_or(None);
+        .map(|g| (g.openrouter_api_key.clone(), g.openrouter_model.clone()))
+        .unwrap_or((None, String::new()));
     let key = effective_probe_key(&api_key, &saved);
     let key = key.as_str();
     if key.is_empty() {
@@ -240,7 +319,7 @@ pub async fn test_openrouter_connection(
     let req = client
         .get(format!("{}/models", crate::ai::openrouter::OPENROUTER_BASE))
         .bearer_auth(key);
-    Ok(run_catalogue_probe("openrouter", req, CatalogueField::Data).await)
+    Ok(run_catalogue_probe("openrouter", req, CatalogueField::Data, &saved_model).await)
 }
 
 /// Ollama's `/api/version` answer. Only the version string is read.
@@ -333,11 +412,6 @@ pub async fn test_ollama_connection(
     api_key: Option<String>,
     settings_state: State<'_, SettingsState>,
 ) -> Result<ConnectionTestResult, String> {
-    // Desktop-only, like `list_ollama_models` and chat (Audit 2026-06-08,
-    // LOW-9): a phone must not dial a plaintext LAN address from Rust.
-    if !crate::ai::ollama::ollama_supported() {
-        return Err(OLLAMA_MOBILE_UNSUPPORTED.into());
-    }
     // Same address policy as save_settings; the saved token only ever goes to
     // the saved server (see `resolve_ollama_probe`).
     let probe = match resolve_ollama_probe(
@@ -354,6 +428,12 @@ pub async fn test_ollama_connection(
             ))
         }
     };
+    // Same rule as chat and the model list: a phone never dials plaintext
+    // http:// from Rust (Audit 2026-06-08, LOW-9); https:// (Ollama Cloud) is
+    // fine anywhere.
+    if !crate::ai::ollama::ollama_allowed(probe.plaintext) {
+        return Err(crate::ai::ollama::OLLAMA_MOBILE_NEEDS_HTTPS.into());
+    }
     authorize_ollama_probe(&probe, &OsDialog(app), &PROBE_APPROVALS).await?;
     let client = no_redirect_client()?;
     Ok(probe_ollama_version(&client, &probe.url, probe.key.as_deref()).await)
@@ -369,11 +449,11 @@ pub async fn test_openai_connection(
     api_key: String,
     settings_state: State<'_, SettingsState>,
 ) -> Result<ConnectionTestResult, String> {
-    let saved = settings_state
+    let (saved, saved_model) = settings_state
         .settings
         .lock()
-        .map(|g| g.openai_api_key.clone())
-        .unwrap_or(None);
+        .map(|g| (g.openai_api_key.clone(), g.openai_model.clone()))
+        .unwrap_or((None, String::new()));
     let key = effective_probe_key(&api_key, &saved);
     let key = key.as_str();
     if key.is_empty() {
@@ -387,7 +467,7 @@ pub async fn test_openai_connection(
     let req = client
         .get(format!("{}/models", crate::ai::openai::OPENAI_BASE))
         .bearer_auth(key);
-    Ok(run_catalogue_probe("openai", req, CatalogueField::Data).await)
+    Ok(run_catalogue_probe("openai", req, CatalogueField::Data, &saved_model).await)
 }
 
 /// Probe an Anthropic (Claude) key against `GET /v1/models` with the
@@ -399,11 +479,11 @@ pub async fn test_anthropic_connection(
     api_key: String,
     settings_state: State<'_, SettingsState>,
 ) -> Result<ConnectionTestResult, String> {
-    let saved = settings_state
+    let (saved, saved_model) = settings_state
         .settings
         .lock()
-        .map(|g| g.anthropic_api_key.clone())
-        .unwrap_or(None);
+        .map(|g| (g.anthropic_api_key.clone(), g.anthropic_model.clone()))
+        .unwrap_or((None, String::new()));
     let key = effective_probe_key(&api_key, &saved);
     let key = key.as_str();
     if key.is_empty() {
@@ -416,7 +496,12 @@ pub async fn test_anthropic_connection(
     let client = no_redirect_client()?;
     // AK-9: the key header is marked sensitive (kept out of Debug output).
     let req = crate::ai::http::secret_header(
-        client.get(format!("{}/models", crate::ai::anthropic::ANTHROPIC_BASE)),
+        // limit=1000 (the maximum; the default page is 20) so the saved-model
+        // check sees every id.
+        client.get(format!(
+            "{}/models?limit=1000",
+            crate::ai::anthropic::ANTHROPIC_BASE
+        )),
         "x-api-key",
         key,
     )?
@@ -424,7 +509,7 @@ pub async fn test_anthropic_connection(
         "anthropic-version",
         crate::ai::tool_translator::anthropic::ANTHROPIC_VERSION,
     );
-    Ok(run_catalogue_probe("anthropic", req, CatalogueField::Data).await)
+    Ok(run_catalogue_probe("anthropic", req, CatalogueField::Data, &saved_model).await)
 }
 
 /// Translate the HTTP status into a one-line summary the user can act on.
@@ -475,7 +560,7 @@ mod tests {
         let req = client
             .get(format!("http://{first}/v1/models"))
             .header("x-api-key", "sk-ant-secret");
-        let r = run_catalogue_probe("test", req, CatalogueField::Data).await;
+        let r = run_catalogue_probe("test", req, CatalogueField::Data, "").await;
         assert!(!r.ok);
         assert_eq!(r.summary, "Redirected — not followed");
         assert_never_dialed(&hits).await;
@@ -491,6 +576,7 @@ mod tests {
             "test",
             client.get(format!("http://{addr}/models")),
             CatalogueField::Data,
+            "",
         )
         .await;
         assert!(!r.ok);
@@ -509,6 +595,7 @@ mod tests {
             "test",
             client.get(format!("http://{addr}/models")),
             CatalogueField::Data,
+            "",
         )
         .await;
         assert!(r.ok);
@@ -525,6 +612,7 @@ mod tests {
             "test",
             client.get(format!("http://{addr}/models")),
             CatalogueField::Data,
+            "",
         )
         .await;
         assert_eq!(r.summary, "2 models reachable");
@@ -554,5 +642,60 @@ mod tests {
             format!("{}\u{2026}", "\u{754c}".repeat(79))
         );
         assert_eq!(super::truncate("\u{1f600}".into(), 0), "\u{2026}");
+    }
+
+    fn catalogue(json: serde_json::Value) -> ModelCatalogue {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_probe_flags_a_saved_model_the_key_cannot_reach() {
+        // Gemini lists `models/<id>`; gemini-2.5-flash was shut down 2026-12-01.
+        let g = catalogue(serde_json::json!({"models":[
+            {"name":"models/gemini-3.8-flash"},{"name":"models/gemini-3.5-flash-lite"}
+        ]}));
+        let ok = catalogue_summary(&g, CatalogueField::Models, "gemini-3.8-flash");
+        assert_eq!(ok, "2 models reachable");
+        let bad = catalogue_summary(&g, CatalogueField::Models, "gemini-2.5-flash");
+        assert!(
+            bad.contains("isn't one of them") && bad.contains("gemini-2.5-flash"),
+            "{bad}"
+        );
+
+        // Anthropic lists dated snapshots; the undated alias still counts.
+        let a = catalogue(serde_json::json!({"data":[
+            {"id":"claude-haiku-4-5-20251001"},{"id":"claude-sonnet-5"}
+        ],"has_more":false}));
+        assert!(!catalogue_summary(&a, CatalogueField::Data, "claude-haiku-4-5").contains("isn't"));
+        assert!(!catalogue_summary(&a, CatalogueField::Data, "claude-sonnet-5").contains("isn't"));
+        // ...but a shorter name is not a snapshot of a longer one.
+        assert!(catalogue_summary(&a, CatalogueField::Data, "claude-sonnet").contains("isn't"));
+        assert!(catalogue_summary(&a, CatalogueField::Data, "claude-haiku-4").contains("isn't"));
+        // OpenAI dated snapshot form.
+        let o = catalogue(serde_json::json!({"data":[{"id":"gpt-5.5-2026-04-23"}]}));
+        assert!(!catalogue_summary(&o, CatalogueField::Data, "gpt-5.5").contains("isn't"));
+    }
+
+    #[test]
+    fn a_partial_list_or_no_saved_model_never_warns() {
+        let paged = catalogue(serde_json::json!({"data":[{"id":"gpt-5.5"}],"has_more":true}));
+        assert_eq!(
+            catalogue_summary(&paged, CatalogueField::Data, "gpt-6.3-astra"),
+            "1 model reachable"
+        );
+        let gpaged = catalogue(serde_json::json!({
+            "models":[{"name":"models/a"}],"nextPageToken":"x"
+        }));
+        assert!(!catalogue_summary(&gpaged, CatalogueField::Models, "b").contains("isn't"));
+        let full = catalogue(serde_json::json!({"data":[{"id":"gpt-5.5"}]}));
+        assert_eq!(
+            catalogue_summary(&full, CatalogueField::Data, ""),
+            "1 model reachable"
+        );
+        // An unreadable body still proves the key: no warning.
+        assert_eq!(
+            catalogue_summary(&ModelCatalogue::default(), CatalogueField::Data, "x"),
+            "0 models reachable"
+        );
     }
 }

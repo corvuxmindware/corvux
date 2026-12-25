@@ -7,6 +7,7 @@ import { appInvoke as invoke, isTauri, setBrowserRoost, commands, unwrap } from 
 import { errMsg, isSecurityCancel } from "../../lib/error";
 import { confirmDialog } from "../../lib/confirm";
 import { isAndroid as platformIsAndroid, isIOS as platformIsIOS } from "../../lib/platform";
+import { createAndroidBackClose } from "../../app/android-back-close";
 import { toastStore } from "../Toast/Toast";
 import CreateRoostModal from "./CreateRoostModal";
 
@@ -23,6 +24,8 @@ export default function ManageRoostsModal(props: ManageRoostsModalProps) {
   function handleKey(e: KeyboardEvent) {
     if (e.key === "Escape") props.onClose();
   }
+  createAndroidBackClose(() => true, () => props.onClose());
+
   onMount(() => {
     document.addEventListener("keydown", handleKey);
     onCleanup(() => document.removeEventListener("keydown", handleKey));

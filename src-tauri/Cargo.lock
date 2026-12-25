@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "corvux"
-version = "0.2.8"
+version = "0.2.12"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1185,7 +1185,9 @@ dependencies = [
  "notify-debouncer-full",
  "objc",
  "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
+ "objc2-ui-kit",
  "objc2-user-notifications",
  "postcard",
  "proptest",
@@ -1209,6 +1211,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
+ "tauri-plugin-ios-bonjour",
  "tauri-plugin-ios-picker",
  "tauri-plugin-multicast-lock",
  "tauri-plugin-notification",
@@ -7732,6 +7735,18 @@ dependencies = [
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "tauri-plugin-ios-bonjour"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

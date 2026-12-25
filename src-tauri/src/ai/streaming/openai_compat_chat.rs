@@ -35,7 +35,9 @@ use super::{
     MAX_STREAMED_TOOL_ARG_BYTES, MAX_STREAMED_TOOL_CALLS,
 };
 use crate::ai::tool_protocol::{StopReason, StreamEvent, ToolCall as ProtoToolCall};
-use crate::ai::tool_translator::openai_compat::{PartialCall, ToolsDeltaCall, ToolsStreamChunk};
+use crate::ai::tool_translator::openai_compat::{
+    PartialCall, ToolsDeltaCall, ToolsStreamChunk, REASONING_DETAILS_KEY,
+};
 
 /// Channel capacity for `StreamEvent` delivery. Small enough to
 /// backpressure a runaway stream, large enough that normal token-rate
@@ -59,9 +61,8 @@ impl ToolCallAccumulator {
     /// Fold one delta in. `Err` carries the user-visible reason the reply must
     /// be stopped (too many calls, or too much argument data).
     fn apply(&mut self, delta: ToolsDeltaCall) -> Result<(), String> {
-        if !self.partials.contains_key(&delta.index)
-            && self.partials.len() >= MAX_STREAMED_TOOL_CALLS
-        {
+        let index = self.resolve_index(&delta);
+        if !self.partials.contains_key(&index) && self.partials.len() >= MAX_STREAMED_TOOL_CALLS {
             return Err(too_many_tool_calls_error());
         }
         let incoming = delta.id.as_ref().map_or(0, String::len)
@@ -75,7 +76,7 @@ impl ToolCallAccumulator {
 
         // Names and ids arrive on the FIRST delta for that index; later deltas
         // only carry argument fragments to concatenate.
-        let entry = self.partials.entry(delta.index).or_default();
+        let entry = self.partials.entry(index).or_default();
         if let Some(id) = delta.id {
             if entry.id.is_empty() {
                 entry.id = id;
@@ -94,12 +95,104 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
+    /// The slot a delta belongs to. OpenAI always sends `index`; for a shim
+    /// that omits it, a delta carrying an id we have seen joins that call, a
+    /// delta carrying a NEW id (or a name, which only a call's first delta
+    /// has) opens the next slot, and a bare argument fragment continues the
+    /// latest call.
+    fn resolve_index(&self, delta: &ToolsDeltaCall) -> usize {
+        if let Some(i) = delta.index {
+            return i;
+        }
+        if let Some(id) = delta.id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some((k, _)) = self.partials.iter().find(|(_, p)| p.id == id) {
+                return *k;
+            }
+        }
+        let next = self.partials.keys().next_back().map_or(0, |k| k + 1);
+        let opens_a_call = delta.id.as_deref().is_some_and(|s| !s.is_empty())
+            || delta
+                .function
+                .as_ref()
+                .and_then(|f| f.name.as_deref())
+                .is_some_and(|n| !n.is_empty());
+        if opens_a_call {
+            next
+        } else {
+            self.partials.keys().next_back().copied().unwrap_or(0)
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.partials.is_empty()
     }
 
     fn into_partials(self) -> std::collections::BTreeMap<usize, PartialCall> {
         self.partials
+    }
+}
+
+/// OpenRouter's streamed `reasoning_details`, rebuilt into whole blocks.
+///
+/// OpenRouter: "The complete reasoning sequence is built by concatenating all
+/// chunks in order". A block arrives as several pieces sharing an `index` and
+/// `type`; consecutive pieces of the same block are joined (their `text`,
+/// `summary` and `data` strings concatenated, any other non-null field such
+/// as `signature`, `id` or `format` taken from the piece that carries it), so
+/// the array sent back matches what a non-streaming reply would hold. Pieces
+/// are never reordered. Bounded like the text (AT-6).
+#[derive(Default)]
+pub(crate) struct ReasoningCapture {
+    blocks: Vec<serde_json::Value>,
+    bytes: ByteCounter,
+}
+
+impl ReasoningCapture {
+    pub(crate) fn push(&mut self, piece: serde_json::Value) -> Result<(), String> {
+        self.bytes.add(
+            piece.to_string().len(),
+            MAX_STREAMED_TEXT_BYTES,
+            "reasoning data",
+        )?;
+        let joins = match (self.blocks.last(), &piece) {
+            (Some(prev), serde_json::Value::Object(p)) => {
+                p.contains_key("index")
+                    && prev.get("index") == p.get("index")
+                    && prev.get("type") == p.get("type")
+            }
+            _ => false,
+        };
+        if !joins {
+            self.blocks.push(piece);
+            return Ok(());
+        }
+        let (Some(serde_json::Value::Object(prev)), serde_json::Value::Object(piece)) =
+            (self.blocks.last_mut(), piece)
+        else {
+            return Ok(());
+        };
+        for (k, v) in piece {
+            match (k.as_str(), v) {
+                ("text" | "summary" | "data", serde_json::Value::String(add)) => {
+                    match prev.get_mut(&k) {
+                        Some(serde_json::Value::String(have)) => have.push_str(&add),
+                        _ => {
+                            prev.insert(k, serde_json::Value::String(add));
+                        }
+                    }
+                }
+                (_, serde_json::Value::Null) => {}
+                (_, v) => {
+                    prev.insert(k, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The captured array, or `None` when the model streamed none.
+    pub(crate) fn into_value(self) -> Option<serde_json::Value> {
+        (!self.blocks.is_empty()).then_some(serde_json::Value::Array(self.blocks))
     }
 }
 
@@ -131,6 +224,8 @@ pub fn spawn_openai_compat_chat<R: tauri::Runtime + 'static>(
         // forwards it, so nothing else would notice a runaway.
         let mut text_bytes = ByteCounter::default();
         let mut finish_reason: Option<String> = None;
+        // OpenRouter's reasoning pieces, sent back with this turn's tool calls.
+        let mut reasoning = ReasoningCapture::default();
 
         'outer: loop {
             let event = match events.next_event().await {
@@ -191,6 +286,13 @@ pub fn spawn_openai_compat_chat<R: tauri::Runtime + 'static>(
                     }
                 }
 
+                for piece in delta.reasoning_details {
+                    if let Err(msg) = reasoning.push(piece) {
+                        let _ = tx.send(StreamEvent::Stop(StopReason::Other(msg))).await;
+                        return;
+                    }
+                }
+
                 // Tool-call deltas: accumulate per-index (bounded — a reply
                 // that runs past the caps is stopped, never held).
                 for call_delta in delta.tool_calls {
@@ -209,6 +311,9 @@ pub fn spawn_openai_compat_chat<R: tauri::Runtime + 'static>(
         let emit_tools =
             matches!(finish_reason.as_deref(), Some("tool_calls")) || !accumulator.is_empty();
         if emit_tools {
+            // The turn's reasoning rides on its FIRST call (like Claude's
+            // thinking blocks); only OpenRouter's builder sends it back.
+            let mut reasoning = reasoning.into_value();
             for (idx, partial) in accumulator.into_partials() {
                 // Empty-string arguments → empty object. Some models
                 // emit `tool_calls` with no arguments field for
@@ -238,10 +343,11 @@ pub fn spawn_openai_compat_chat<R: tauri::Runtime + 'static>(
                     id,
                     name: partial.name,
                     args,
-                    // OpenAI-shape tool_calls have no per-call
-                    // round-trip blob — the `id` carries everything
-                    // the next request needs.
-                    provider_metadata: None,
+                    // The `id` carries the pairing; the only extra
+                    // round-trip data is OpenRouter's reasoning_details.
+                    provider_metadata: reasoning
+                        .take()
+                        .map(|r| serde_json::json!({ REASONING_DETAILS_KEY: r })),
                 };
                 if tx.send(StreamEvent::ToolCall(call)).await.is_err() {
                     return;
@@ -334,5 +440,89 @@ mod tests {
         let partials = acc.into_partials();
         assert_eq!(partials[&0].arguments.len(), MAX_STREAMED_TOOL_ARG_BYTES);
         assert!(!partials[&0].arguments.ends_with('y'));
+    }
+
+    /// A shim that omits `index` (the field is optional in this parser because
+    /// a chunk that fails to parse is dropped whole, tool calls included).
+    #[test]
+    fn deltas_without_an_index_still_become_separate_calls() {
+        let no_index = |id: Option<&str>, name: Option<&str>, args: Option<&str>| {
+            serde_json::from_value::<ToolsDeltaCall>(json!({
+                "id": id,
+                "function": { "name": name, "arguments": args },
+            }))
+            .unwrap()
+        };
+        let mut acc = ToolCallAccumulator::default();
+        // Two whole calls in a row, Ollama style.
+        acc.apply(no_index(Some("a"), Some("roost_search"), Some("{\"q\":1}")))
+            .unwrap();
+        acc.apply(no_index(Some("b"), Some("roost_read"), Some("{\"p\"")))
+            .unwrap();
+        // A bare fragment continues the latest call; a known id rejoins its own.
+        acc.apply(no_index(None, None, Some(":2}"))).unwrap();
+        acc.apply(no_index(Some("a"), None, None)).unwrap();
+        let p = acc.into_partials();
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[&0].id.as_str(), p[&0].arguments.as_str()),
+            ("a", "{\"q\":1}")
+        );
+        assert_eq!(
+            (p[&1].id.as_str(), p[&1].arguments.as_str()),
+            ("b", "{\"p\":2}")
+        );
+    }
+
+    #[test]
+    fn a_chunk_with_null_reasoning_details_still_parses() {
+        let raw = r#"{"choices":[{"delta":{"content":"hi","reasoning_details":null,"tool_calls":[{"id":"x","function":{"name":"t","arguments":"{}"}}]}}]}"#;
+        let chunk: ToolsStreamChunk = serde_json::from_str(raw).unwrap();
+        let d = chunk.choices[0].delta.as_ref().unwrap();
+        assert_eq!(d.content.as_deref(), Some("hi"));
+        assert!(d.reasoning_details.is_empty());
+        assert_eq!(d.tool_calls[0].index, None);
+    }
+
+    /// OpenRouter streams one reasoning block as several pieces; they are
+    /// rebuilt into whole blocks in arrival order, never reordered.
+    #[test]
+    fn reasoning_pieces_are_joined_per_block_in_order() {
+        let mut cap = ReasoningCapture::default();
+        for piece in [
+            json!({"type":"reasoning.text","index":0,"text":"Let me ","signature":null}),
+            json!({"type":"reasoning.text","index":0,"text":"think.","signature":"sig-1"}),
+            json!({"type":"reasoning.encrypted","index":1,"data":"AAA"}),
+            json!({"type":"reasoning.encrypted","index":1,"data":"BBB","id":"r-2"}),
+            json!({"type":"reasoning.text","index":2,"text":"More."}),
+        ] {
+            cap.push(piece).unwrap();
+        }
+        let v = cap.into_value().unwrap();
+        let a = v.as_array().unwrap();
+        assert_eq!(a.len(), 3, "{v}");
+        assert_eq!(a[0]["text"], "Let me think.");
+        assert_eq!(a[0]["signature"], "sig-1");
+        assert_eq!(a[1]["data"], "AAABBB");
+        assert_eq!(a[1]["id"], "r-2");
+        assert_eq!(a[2]["index"], 2);
+        assert!(ReasoningCapture::default().into_value().is_none());
+    }
+
+    #[test]
+    fn reasoning_capture_is_bounded() {
+        let mut cap = ReasoningCapture::default();
+        let big = "x".repeat(1024 * 1024);
+        let mut stopped = false;
+        for _ in 0..(MAX_STREAMED_TEXT_BYTES / big.len() + 2) {
+            if cap
+                .push(json!({"type":"reasoning.text","index":0,"text":big}))
+                .is_err()
+            {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "an endless reasoning stream must be stopped");
     }
 }

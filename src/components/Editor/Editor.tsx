@@ -1,9 +1,9 @@
 import { onMount, onCleanup, createEffect, on, type Accessor } from "solid-js";
 import { isMobile } from "../../lib/platform";
-import { keyboardInset } from "../../lib/keyboard-inset";
-import { formatBarInset } from "../../lib/format-bar-inset";
+import { pageSize, readPageSize } from "../../lib/keyboard-inset";
+import { formatBarReach } from "../../lib/format-bar-inset";
 import { log } from "../../lib/log";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import {
   EditorView,
   keymap,
@@ -178,19 +178,17 @@ function createExtensions(
         onChange(update.state.doc.toString());
       }
     }),
-    // Keep the caret clear of the on-screen keyboard AND of the mobile
-    // format bar. Under `interactive-widget=overlays-content` (Android) the
-    // layout viewport no longer shrinks for the keyboard, so CM would
-    // consider a caret sitting behind the keyboard "already visible" and
-    // never scroll it up. Reporting the height as a bottom scroll margin
-    // makes every scroll-into-view (which CM runs on user input) land the
-    // caret above it. The format bar stacks on top of the keyboard, so its
-    // height adds to the same margin — without it the caret hides behind the
-    // toolbar on the last visible line. Returns null when neither is present
-    // so desktop is untouched.
+    // Keep the caret clear of the mobile format bar, which floats over the
+    // bottom of the editor. Reporting how far up it reaches as a bottom scroll
+    // margin makes every scroll-into-view (which CM runs on user input) land
+    // the caret above it instead of behind it. The keyboard must NOT be added:
+    // the app shell is sized to the space above it (`--corvux-app-height`),
+    // so the editor already ends there. Counting it twice threw the typed
+    // line up the screen, and off the top with the phone held sideways.
+    // Returns null without a bar so desktop is untouched.
     EditorView.scrollMargins.of(() => {
-      const inset = keyboardInset() + formatBarInset();
-      return inset > 0 ? { bottom: inset } : null;
+      const reach = formatBarReach();
+      return reach > 0 ? { bottom: reach } : null;
     }),
     EditorView.lineWrapping,
     // Image paste handler — save to roost/.attachments and insert a plain
@@ -301,10 +299,10 @@ export default function Editor(props: EditorProps) {
   // `readOnly` mutations go through `readOnlyCompartment`, not extension
   // recreation. Lifetime is the Editor component instance — when the
   // component unmounts, the cache goes with it.
-  let cachedExtensions: ReturnType<typeof createExtensions> | null = null;
+  let cachedExtensions: Extension[] | null = null;
   function getExtensions() {
     if (cachedExtensions === null) {
-      cachedExtensions = createExtensions(
+      const base = createExtensions(
         (val) => {
           skipNextUpdate = true;
           props.onChange(val);
@@ -318,9 +316,45 @@ export default function Editor(props: EditorProps) {
         props.onLoadAudio,
         props.onDeleteAudio,
       );
+      cachedExtensions = isMobile() ? [base, watchCaret] : base;
     }
     return cachedExtensions;
   }
+
+  // Can the user see the line they are typing on, or did they scroll away from
+  // it? Asked after every scroll and caret move, because once the page has
+  // changed size it is too late to ask. Lying behind a bar is not "scrolled
+  // away": the format bar slides over the line whenever the keyboard opens.
+  let caretSeen = false;
+  const checkCaret = {
+    key: "corvux-caret-seen",
+    read: (v: EditorView) => {
+      // Halfway through a change of size: keep the answer from before it.
+      const now = readPageSize();
+      if (now.width !== pageSize().width || now.height !== pageSize().height) {
+        return;
+      }
+      const at = v.coordsAtPos(v.state.selection.main.head);
+      caretSeen =
+        at !== null &&
+        document
+          .elementsFromPoint(at.left, (at.top + at.bottom) / 2)
+          .some((el) => v.dom.contains(el));
+    },
+  };
+  const watchCaret: Extension = [
+    EditorView.updateListener.of((u) => {
+      if (u.docChanged || u.selectionSet || u.focusChanged) {
+        u.view.requestMeasure(checkCaret);
+      }
+    }),
+    EditorView.domEventHandlers({
+      scroll: (_event, v) => {
+        // Not while only reading: getting the focus back asks again.
+        if (v.hasFocus) v.requestMeasure(checkCaret);
+      },
+    }),
+  ];
 
   // Mobile WebView budgets are tighter — let the parser block longer on
   // desktop where the user is more sensitive to "first paint shows raw
@@ -404,6 +438,8 @@ export default function Editor(props: EditorProps) {
               extensions: getExtensions(),
             })
           );
+          // That was about the previous note, and `setState` tells no listener.
+          caretSeen = false;
           // Force CM6 to recompute viewport + line geometry after layout
           // settles. Without this, switching tabs leaves CM6 with a stale
           // viewport — editor body renders blank.
@@ -450,24 +486,28 @@ export default function Editor(props: EditorProps) {
     )
   );
 
-  // When the keyboard opens (inset grows), the caret may already be sitting
-  // behind it — CM only re-scrolls on transactions, so without a nudge the
-  // caret stays hidden until the next keystroke. Scroll it into view once on
-  // the open transition. We only react to meaningful growth (not shrink or
-  // per-frame jitter) so this never fights the user's own scrolling.
-  let prevInset = 0;
+  // Opening the keyboard, turning the phone or splitting its screen can leave
+  // the typed line below the edge or behind the format bar, and CM only scrolls
+  // when something is typed. So scroll the line into view when the page or the
+  // bar changes size. Only if the user could see it before: someone who
+  // scrolled away to read keeps their place. Don't ask whether the keyboard
+  // just opened instead. Turning a phone back upright looks the same, and
+  // pulled readers back to the typed line (OnePlus 7, 2026-12-22).
+  // (Both sizes stay 0 on desktop, so this never runs there.)
   createEffect(
-    on(keyboardInset, (inset) => {
-      const grew = inset > prevInset + 8;
-      prevInset = inset;
-      if (!grew || !view || !view.hasFocus) return;
-      const head = view.state.selection.main.head;
-      requestAnimationFrame(() => {
-        view?.dispatch({
-          effects: EditorView.scrollIntoView(head, { y: "nearest" }),
+    on(
+      [pageSize, formatBarReach],
+      () => {
+        if (!caretSeen || !view?.hasFocus) return;
+        const head = view.state.selection.main.head;
+        requestAnimationFrame(() => {
+          view?.dispatch({
+            effects: EditorView.scrollIntoView(head, { y: "nearest" }),
+          });
         });
-      });
-    })
+      },
+      { defer: true },
+    )
   );
 
   onCleanup(() => {

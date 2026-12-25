@@ -17,6 +17,17 @@
  * "settings". Future log viewer can filter on scope.
  */
 
+import {
+  DETAILS_SEP_BYTES,
+  MAX_ENTRY_BYTES,
+  MAX_SCOPE_BYTES,
+  isPlainErrorInstance,
+  omittedOverLimitText,
+  omittedText,
+  safeSerializeDetails,
+  utf8ByteLength,
+} from "./diagnostic-limits";
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 export interface LogEntry {
@@ -31,7 +42,79 @@ const RING_MAX = 500;
 const ring: LogEntry[] = [];
 
 function record(entry: LogEntry): void {
-  ring.push(entry);
+  // Bounded here as ONE complete entry (`message` + ` — ` + `details` <= 8 KiB
+  // UTF-8), never capping message and details separately. An entry over the
+  // limit is replaced WHOLE by its stand-in with `details` dropped.
+  // Non-Error object details are snapshotted without calling getters, `toJSON`,
+  // `toString`, `Symbol.toStringTag`, or unbounded `JSON.stringify`, so the ring
+  // holds no giant live graphs. Plain Error instances keep their reference when
+  // the entry fits (existing callers/tests inspect `details`), while oversized
+  // ones are omitted whole.
+  const scope =
+    entry.scope.length > MAX_SCOPE_BYTES || utf8ByteLength(entry.scope) > MAX_SCOPE_BYTES
+      ? "[omitted-scope]"
+      : entry.scope;
+  if (entry.message.length > MAX_ENTRY_BYTES) {
+    ring.push({
+      ts: entry.ts,
+      level: entry.level,
+      scope,
+      message: omittedOverLimitText(),
+      details: undefined,
+    });
+  } else {
+    const msgBytes = utf8ByteLength(entry.message);
+    if (msgBytes > MAX_ENTRY_BYTES) {
+      ring.push({
+        ts: entry.ts,
+        level: entry.level,
+        scope,
+        message: omittedText(msgBytes),
+        details: undefined,
+      });
+    } else if (entry.details === undefined) {
+      ring.push({
+        ts: entry.ts,
+        level: entry.level,
+        scope,
+        message: entry.message,
+        details: undefined,
+      });
+    } else {
+      const remaining = MAX_ENTRY_BYTES - msgBytes - DETAILS_SEP_BYTES;
+      if (remaining < 0) {
+        ring.push({
+          ts: entry.ts,
+          level: entry.level,
+          scope,
+          message: omittedText(msgBytes + DETAILS_SEP_BYTES),
+          details: undefined,
+        });
+      } else {
+        const det = safeSerializeDetails(entry.details, remaining);
+        if (det.omitted) {
+          const isStringOrError = typeof entry.details === "string" || isPlainErrorInstance(entry.details);
+          ring.push({
+            ts: entry.ts,
+            level: entry.level,
+            scope,
+            message: det.exact && isStringOrError
+              ? omittedText(msgBytes + DETAILS_SEP_BYTES + det.bytes)
+              : omittedOverLimitText(),
+            details: undefined,
+          });
+        } else {
+          ring.push({
+            ts: entry.ts,
+            level: entry.level,
+            scope,
+            message: entry.message,
+            details: isPlainErrorInstance(entry.details) ? entry.details : det.text,
+          });
+        }
+      }
+    }
+  }
   // FIFO eviction — keep only the most recent RING_MAX. Long sessions
   // (hours of edits) don't accumulate unbounded memory.
   if (ring.length > RING_MAX) ring.shift();

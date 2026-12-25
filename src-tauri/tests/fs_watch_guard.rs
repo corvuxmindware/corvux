@@ -27,6 +27,9 @@
 //! Verified red against the pre-fix tree (all three watcher files flagged)
 //! and green after it.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,10 +67,7 @@ fn read(rel: &str) -> String {
 /// very names this guard looks for).
 fn code_lines(text: &str) -> Vec<String> {
     text.lines()
-        .map(|raw| match raw.find("//") {
-            Some(i) => raw[..i].to_string(),
-            None => raw.to_string(),
-        })
+        .map(|raw| support::strip_line_comment(raw).to_string())
         .collect()
 }
 

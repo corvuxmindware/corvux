@@ -5,12 +5,24 @@
   tauri.conf.json and MERGES it into the generated bundle Info.plist — for the
   macOS desktop bundle AND (alongside Info.ios.plist) the iOS build.
 
-  These two TCC usage strings are the macOS counterpart to the entitlements in
-  Entitlements.plist: under Hardened Runtime, mic/camera need BOTH the
-  entitlement and a usage string or the OS silently denies the request on a
-  signed build. iOS already declares identical strings in
+  The mic/camera TCC usage strings are the macOS counterpart to the
+  entitlements in Entitlements.plist: under Hardened Runtime, mic/camera need
+  BOTH the entitlement and a usage string or the OS silently denies the request
+  on a signed build. iOS already declares identical strings in
   gen/apple/corvux_iOS/Info.plist, so the wording here is kept byte-identical —
   the shared-file merge is a no-op on iOS and adds the strings on macOS.
+
+  NSLocalNetworkUsageDescription + NSBonjourServices (added 2026-12-14): macOS
+  15+ applies Local Network privacy to apps that browse or connect on the LAN,
+  and Corvux's LAN discovery (src/sync/discovery/mdns.rs) browses and
+  advertises `_corvux-sync._tcp`. Without these keys the macOS prompt has no
+  purpose string and the Bonjour service type is undeclared. No multicast
+  entitlement is needed on macOS (that is iOS-only). The prompt text must stay
+  byte-identical to gen/apple/corvux_iOS/Info.plist and gen/apple/project.yml
+  and must stay true: LAN discovery is what the prompt covers, while optional
+  encrypted forwarding and offline delivery are explained separately in
+  Settings → Sync (guarded by tests/macos_bundle_config.rs and
+  tests/ios_bundle_config.rs).
 
   ITSAppUsesNonExemptEncryption = false (revised 2026-11-07): Corvux uses only
   standard algorithms (XChaCha20-Poly1305 + X25519 E2E sync, rustls TLS) and is
@@ -24,8 +36,14 @@
 <dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_corvux-sync._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Corvux uses the camera only when you tap "Scan QR code" to pair a device for sync. It reads the pairing code shown on your other device — nothing is recorded or saved.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Corvux uses your local network to find your other devices and sync notes directly with them.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Corvux uses your microphone only when you tap the voice-memo button. The recording is saved as an attachment in your roost. No background or always-on listening.</string>
 </dict>

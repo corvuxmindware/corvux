@@ -44,6 +44,14 @@ function deviceNameFromUA(): string {
   return "This device";
 }
 
+/** The short form of a DeviceId the backend logs (its `Display`: the first
+ *  8 hex characters and an ellipsis). Enough to follow one peer through a
+ *  report; a device's display name is personal text and never goes into a
+ *  log line (D10, I07). */
+export function shortDeviceId(deviceId: string): string {
+  return deviceId.length > 8 ? `${deviceId.slice(0, 8)}…` : deviceId;
+}
+
 // Lightweight sync state for the TopBar indicator. The Settings panel
 // owns the authoritative SyncStatus; this store tracks the parts the
 // indicator needs (listening/peers/activity) and runs the auto-reconnect
@@ -68,10 +76,29 @@ function createSyncStatusStore() {
   const [noteSyncFailures, setNoteSyncFailures] = createStore<
     Record<string, { reason: string; at: number }>
   >({});
+  // The sync engine's note identity is the NFC form of the path, while the file
+  // tree can hold the decomposed spelling (NTFS / Linux). Key the map by NFC and
+  // look it up with `noteSyncFailureFor`, so a failure on such a note still marks it.
+  // Events carry the roost-relative NFC name (peer-origin failures) or the
+  // absolute exact path (a local write's `note_written`), and the tree entry is
+  // absolute with platform separators: reduce them all to one key.
+  function noteFailureKey(path: string): string {
+    let p = path.normalize("NFC").replace(/\\/g, "/");
+    const roost = (roostStore.roostPath() ?? "")
+      .normalize("NFC")
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    if (roost && p.startsWith(`${roost}/`)) p = p.slice(roost.length + 1);
+    return p;
+  }
   function clearNoteSyncFailure(path: string) {
-    if (path in noteSyncFailures) {
-      setNoteSyncFailures(produce((s) => void delete s[path]));
+    const key = noteFailureKey(path);
+    if (key in noteSyncFailures) {
+      setNoteSyncFailures(produce((s) => void delete s[key]));
     }
+  }
+  function noteSyncFailureFor(path: string) {
+    return noteSyncFailures[noteFailureKey(path)];
   }
 
   let unlistenEvent: UnlistenFn | undefined;
@@ -252,9 +279,11 @@ function createSyncStatusStore() {
       const fails = (peerConsecutiveFails.get(peer.device_id) ?? 0) + 1;
       peerConsecutiveFails.set(peer.device_id, fails);
       peerNextRetryAt.set(peer.device_id, Date.now() + nextBackoffMs(fails));
+      // The peer is named by its short DeviceId, never by `display_name`
+      // (I07): the report would otherwise carry the device's personal name.
       log.warn(
         "sync",
-        `auto-reconnect to ${peer.display_name || peer.device_id} failed (attempt ${fails}, next in ${Math.round(nextBackoffMs(fails) / 1000)}s)`,
+        `auto-reconnect to peer ${shortDeviceId(peer.device_id)} failed (attempt ${fails}, next in ${Math.round(nextBackoffMs(fails) / 1000)}s)`,
         e,
       );
     } finally {
@@ -353,7 +382,7 @@ function createSyncStatusStore() {
       case "note_sync_failed":
         // A peer's change for this note couldn't be applied locally. Record it
         // so the UI can surface a per-note "sync issue" marker.
-        setNoteSyncFailures(ev.path, { reason: ev.reason, at: Date.now() });
+        setNoteSyncFailures(noteFailureKey(ev.path), { reason: ev.reason, at: Date.now() });
         // An empty path is the engine's roost-wide safety notice: it saw a
         // missing/empty roost folder or a mass vanish and deliberately did NOT
         // propagate any deletes (SY-2 breaker). Silence would hide why notes
@@ -564,8 +593,9 @@ function createSyncStatusStore() {
       // Engine is down. If the user has never paired anyone OR has no
       // persisted sync prefs, nudge them into Settings to set it up.
       // `corvux:syncEnabled` is our fast local-only hint; the backend
-      // prefs.json is the real source of truth and `sync_try_autostart`
-      // will silently no-op if it's missing.
+      // prefs.json is the real source of truth: `sync_try_autostart` starts
+      // nothing and answers `running: false` when it is missing or names
+      // another roost.
       if (lsGet("corvux:syncEnabled") !== "1") {
         return "needs-setup";
       }
@@ -574,7 +604,9 @@ function createSyncStatusStore() {
       try {
         // Note: `deviceName` is no longer accepted by the Rust signature;
         // specta caught the extra arg the old call site was passing.
-        await unwrap(commands.syncTryAutostart(roost));
+        const started = await unwrap(commands.syncTryAutostart(roost));
+        // Sync was set up in another roost: nothing started for this one.
+        if (!started.running) return "needs-setup";
       } catch (e) {
         log.warn("sync", "triggerSync autostart failed", e);
         return "error";
@@ -600,6 +632,7 @@ function createSyncStatusStore() {
     lastActivityAt,
     connecting,
     noteSyncFailures,
+    noteSyncFailureFor,
     clearNoteSyncFailure,
     triggerSync,
     kickRetry,

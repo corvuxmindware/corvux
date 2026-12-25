@@ -27,8 +27,9 @@ const PROVIDERS: [&str; 5] = [
 const BASELINE: [(&str, usize); 3] = [
     // The five arms of build_chat_provider (the choke point).
     ("commands/ai/chat.rs", 5),
-    // #[cfg(test)] unit tests inside the provider modules.
-    ("ai/ollama.rs", 2),
+    // #[cfg(test)] unit tests inside the provider modules (ollama: +1 on
+    // 2026-12-12 for `ollama_cloud_is_not_local`).
+    ("ai/ollama.rs", 3),
     ("ai/anthropic.rs", 1),
 ];
 

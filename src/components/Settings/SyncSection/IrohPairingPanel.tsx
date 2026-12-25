@@ -8,6 +8,7 @@ import {
   Switch,
 } from "solid-js";
 import { Portal } from "solid-js/web";
+import { createAndroidBackClose } from "../../../app/android-back-close";
 import { commands, unwrap } from "../../../lib/invoke";
 import { isSecurityCancel } from "../../../lib/error";
 import { reportActionError } from "../../../lib/action-error";
@@ -221,6 +222,7 @@ export default function IrohPairingPanel() {
   createEffect(() => {
     if (!showing()) setEnlarged(false);
   });
+  createAndroidBackClose(enlarged, () => setEnlarged(false));
   // Esc closes the enlarged view — in the capture phase, and stopped there,
   // so the same key press doesn't also close the Settings panel behind it.
   createEffect(() => {

@@ -13,17 +13,21 @@ use tauri_specta::Event;
 
 use crate::events;
 
-use super::provider::{ChatMessage, ChatRole, LLMProvider};
+use super::provider::{plain_text_turns, ChatMessage, ChatRole, LLMProvider};
 use super::streaming::consumer::SseEvents;
 use super::streaming::{
     push_capped, too_many_tool_calls_error, ByteCounter, MAX_STREAMED_TEXT_BYTES,
     MAX_STREAMED_TOOL_ARG_BYTES, MAX_STREAMED_TOOL_CALLS,
 };
-use super::tool_protocol::{StopReason, StreamEvent, ToolCall as ProtoToolCall, ToolDef};
+#[cfg(test)]
+use super::tool_protocol::ToolCall as ProtoToolCall;
+use super::tool_protocol::{StopReason, StreamEvent, ToolDef};
+#[cfg(test)]
+use super::tool_translator::gemini::next_gemini_call_id;
 use super::tool_translator::gemini::{
-    build_gemini_contents, build_gemini_tools, next_gemini_call_id, GeminiError, GeminiPart,
-    GeminiSystemInstruction, GeminiToolsGenerationConfig, GeminiToolsRequest,
-    GeminiToolsStreamResponse,
+    build_gemini_contents, build_gemini_tools, proto_call_from_gemini, thinking_config_for,
+    GeminiError, GeminiPart, GeminiSystemInstruction, GeminiThinkingConfig,
+    GeminiToolsGenerationConfig, GeminiToolsRequest, GeminiToolsStreamResponse,
 };
 // Test-only — the migration-dummy is only referenced by the round-trip
 // fixtures in this file's `tests` module (it's the placeholder that
@@ -139,6 +143,9 @@ struct GeminiGenerationConfig {
     /// the closing tag before parsing so the regex still matches.
     #[serde(rename = "stopSequences", skip_serializing_if = "Vec::is_empty")]
     stop_sequences: Vec<String>,
+    /// Same rule as the tools path ([`thinking_config_for`]).
+    #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
 }
 
 #[derive(Deserialize)]
@@ -174,22 +181,16 @@ async fn stream_chat_impl<R: tauri::Runtime>(
         model
     );
 
-    let contents: Vec<GeminiContent> = messages
-        .iter()
+    // `plain_text_turns`: Tool results become user text, empty turns are
+    // dropped (Gemini refuses a content with nothing in it) and roles alternate.
+    let contents: Vec<GeminiContent> = plain_text_turns(messages)
+        .into_iter()
         .map(|m| GeminiContent {
             role: match m.role {
-                ChatRole::User => "user".to_string(),
                 ChatRole::Model => "model".to_string(),
-                // Legacy `stream_chat` doesn't speak native tool_use —
-                // it expects tool results to be inlined as user turns.
-                // Map Tool messages onto "user" so the model still sees
-                // them. The native `stream_chat_with_tools` (to be
-                // added) will handle Tool messages properly.
-                ChatRole::Tool => "user".to_string(),
+                ChatRole::User | ChatRole::Tool => "user".to_string(),
             },
-            parts: vec![GeminiPart {
-                text: m.content.clone(),
-            }],
+            parts: vec![GeminiPart { text: m.content }],
         })
         .collect();
 
@@ -212,6 +213,7 @@ async fn stream_chat_impl<R: tauri::Runtime>(
             // instead of dead-ending.
             max_output_tokens: 10_000,
             stop_sequences: vec!["</tool_call>".to_string()],
+            thinking_config: thinking_config_for(model),
         },
     };
 
@@ -286,8 +288,9 @@ async fn stream_chat_impl<R: tauri::Runtime>(
 // - Model emits `parts[].functionCall: { name, args }` — args is a JSON
 //   object delivered whole (not chunked), so accumulation logic is
 //   simpler than OpenAI-shape providers.
-// - Tool responses round-trip as a `role: "function"` message with
-//   `parts[].functionResponse: { name, response: <obj> }`.
+// - Tool responses go back as `role: "user"` with
+//   `parts[].functionResponse: { id?, name, response: <obj> }`, one content
+//   for all the answers to a turn's parallel calls.
 // - Finish reason `STOP` lands at end of every successful generation;
 //   tool use is detected by inspecting whether any part carried a
 //   `functionCall`, not by a special finish reason.
@@ -343,6 +346,7 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
             // packs the whole note body into the function_call.args
             // JSON, which counts against output tokens.
             max_output_tokens: 10_000,
+            thinking_config: thinking_config_for(&model),
         },
     };
 
@@ -466,15 +470,10 @@ async fn stream_chat_with_tools_impl<R: tauri::Runtime + 'static>(
                         // assistant ChatMessage; `build_gemini_contents`
                         // reads it back when replaying history. Drop
                         // it and the next request hits 400 INVALID_ARGUMENT.
-                        let provider_metadata = part
-                            .thought_signature
-                            .map(|sig| serde_json::json!({ "gemini_thought_signature": sig }));
-                        let call = ProtoToolCall {
-                            id: next_gemini_call_id(),
-                            name: fc.name,
-                            args: fc.args,
-                            provider_metadata,
-                        };
+                        // Gemini 3+ also sends a `functionCall.id`, which
+                        // must be echoed on the reply; both ride in
+                        // provider_metadata (`proto_call_from_gemini`).
+                        let call = proto_call_from_gemini(fc, part.thought_signature);
                         if tx.send(StreamEvent::ToolCall(call)).await.is_err() {
                             break 'outer;
                         }
@@ -718,14 +717,140 @@ mod tools_tests {
     }
 
     #[test]
-    fn tool_response_uses_function_role_and_parses_json_when_possible() {
+    fn dummy_signature_is_the_documented_value() {
+        // Google documents exactly two skip values; anything else is checked as
+        // a real signature and refused. This constant once read "...the_way to_go"
+        // (a space), and every test compared against the constant, so nothing
+        // could notice. Spell the documented string out here.
+        assert_eq!(
+            MIGRATION_DUMMY_SIGNATURE,
+            "context_engineering_is_the_way_to_go"
+        );
+    }
+
+    #[test]
+    fn parallel_answers_share_one_user_content_and_echo_gemini_ids() {
+        // Gemini 3 always sends `functionCall.id`; the answers to one turn's
+        // parallel calls go back in ONE `user` content, each echoing its id.
+        let fc = |id: &str, name: &str| {
+            serde_json::from_value::<
+                crate::ai::tool_translator::gemini::GeminiIncomingFunctionCall,
+            >(json!({"id": id, "name": name, "args": {}}))
+            .unwrap()
+        };
+        let a = proto_call_from_gemini(fc("g-a", "roost_search"), Some("SIG".into()));
+        let b = proto_call_from_gemini(fc("g-b", "roost_read"), None);
+        assert_ne!(
+            a.id, "g-a",
+            "our id stays process-unique, Gemini's rides along"
+        );
+        let msgs = vec![
+            ChatMessage::user("q"),
+            ChatMessage::model_with_tools("", vec![a.clone(), b.clone()]),
+            ChatMessage::tool_response(a.id.clone(), "roost_search", r#"{"n":1}"#),
+            ChatMessage::tool_response(b.id.clone(), "roost_read", r#"{"n":2}"#),
+            ChatMessage::user("[be concise]"),
+        ];
+        let out = build_gemini_contents(&msgs);
+        let wire = serde_json::to_value(&out).unwrap();
+        assert_eq!(out.len(), 4, "{wire}");
+        assert_eq!(wire[1]["role"], "model");
+        assert_eq!(wire[1]["parts"][0]["functionCall"]["id"], "g-a");
+        assert_eq!(wire[1]["parts"][0]["thoughtSignature"], "SIG");
+        assert_eq!(wire[1]["parts"][1]["functionCall"]["id"], "g-b");
+        assert_eq!(wire[2]["role"], "user");
+        assert_eq!(wire[2]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(wire[2]["parts"][0]["functionResponse"]["id"], "g-a");
+        assert_eq!(wire[2]["parts"][1]["functionResponse"]["id"], "g-b");
+        assert_eq!(wire[3]["parts"][0]["text"], "[be concise]");
+        // No content anywhere uses the undocumented `function` role.
+        assert!(out.iter().all(|c| c.role == "user" || c.role == "model"));
+    }
+
+    #[test]
+    fn calls_without_a_gemini_id_never_echo_an_invented_one() {
+        let call = ProtoToolCall {
+            id: "gemini_call_7".into(),
+            name: "t".into(),
+            args: json!({}),
+            provider_metadata: None,
+        };
+        let msgs = vec![
+            ChatMessage::model_with_tools("", vec![call]),
+            ChatMessage::tool_response("gemini_call_7", "t", "{}"),
+        ];
+        let wire = serde_json::to_value(build_gemini_contents(&msgs)).unwrap();
+        assert!(
+            wire[0]["parts"][0]["functionCall"].get("id").is_none(),
+            "{wire}"
+        );
+        assert!(
+            wire[1]["parts"][0]["functionResponse"].get("id").is_none(),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn an_empty_assistant_turn_is_left_out() {
+        let msgs = vec![
+            ChatMessage::user("a"),
+            ChatMessage::model(""),
+            ChatMessage::user("b"),
+        ];
+        let out = build_gemini_contents(&msgs);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|c| !c.parts.is_empty()));
+    }
+
+    #[test]
+    fn gemini_4_gets_a_thinking_level_and_3_x_is_unchanged() {
+        use crate::ai::tool_translator::gemini::thinking_config_for;
+        for m in [
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "models/gemini-4-neon",
+        ] {
+            assert_eq!(
+                thinking_config_for(m).map(|c| c.thinking_level),
+                Some("low"),
+                "{m}"
+            );
+        }
+        for m in [
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-flash-lite",
+        ] {
+            assert!(thinking_config_for(m).is_none(), "{m}");
+        }
+        let cfg = GeminiToolsGenerationConfig {
+            temperature: 0.7,
+            max_output_tokens: 10,
+            thinking_config: thinking_config_for("gemini-4-hydrogen"),
+        };
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["thinkingConfig"]["thinkingLevel"], "low");
+        assert!(v.get("thinkingBudget").is_none());
+        let cfg3 = GeminiToolsGenerationConfig {
+            temperature: 0.7,
+            max_output_tokens: 10,
+            thinking_config: thinking_config_for("gemini-3.8-flash"),
+        };
+        assert!(serde_json::to_value(&cfg3)
+            .unwrap()
+            .get("thinkingConfig")
+            .is_none());
+    }
+
+    #[test]
+    fn tool_response_uses_user_role_and_parses_json_when_possible() {
         let msg = ChatMessage::tool_response(
             "gemini_call_0",
             "roost_search",
             r#"{"hits":[{"path":"a"}]}"#,
         );
         let out = build_gemini_contents(&[msg]);
-        assert_eq!(out[0].role, "function");
+        assert_eq!(out[0].role, "user");
         let fr = out[0].parts[0]
             .function_response
             .as_ref()

@@ -551,7 +551,10 @@ function createTabStore() {
         ),
       );
     } catch (e) {
-      log.warn("tabs", `reloadTabFromDisk(${path}) failed`, e);
+      // The note's path travels as a structured `path` field, never inside
+      // the message text (I07): the report masks a recognised field whole,
+      // even for a name with no directory in front of it.
+      log.warn("tabs", "reloadTabFromDisk failed", { path, e });
     }
   }
 

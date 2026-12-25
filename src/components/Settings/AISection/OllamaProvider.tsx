@@ -7,9 +7,14 @@
  *
  * Differs from the cloud-provider components in three ways:
  *  - Base URL is configurable (defaults to localhost:11434)
- *  - No mandatory API key (auth proxy is the rare case)
- *  - Model picker is a dropdown of `ollama list` output, with a
- *    freeform fallback when Ollama isn't reachable
+ *  - The API key is optional: a local server needs none; Ollama Cloud
+ *    (https://ollama.com) and auth proxies do. Pointing the URL at
+ *    ollama.com opens the key field by itself.
+ *  - Model picker is a dropdown of the server's `/api/tags` list, with a
+ *    freeform fallback when it can't be fetched
+ *
+ * On a phone only an https:// address works (the backend refuses plain
+ * http:// there), so the panel offers Ollama Cloud first.
  */
 
 import { For, Show, createSignal, onMount } from "solid-js";
@@ -20,8 +25,23 @@ import { confirmDialog } from "../../../lib/confirm";
 import { settingsStore } from "../../../stores/settings";
 import { toastStore } from "../../Toast/Toast";
 import { reportProviderSaveFailure } from "./saveOutcome";
+import { isMobile } from "../../../lib/platform";
 
 const DEFAULT_BASE_URL = "http://localhost:11434";
+
+/** Ollama Cloud's address for direct API calls (Bearer key required). */
+export const OLLAMA_CLOUD_URL = "https://ollama.com";
+
+/** True when the address points at Ollama Cloud. Cloud model names come from
+ *  its own list (e.g. `gpt-oss:120b`, no `-cloud` suffix) and need a key. */
+export function isOllamaCloudUrl(url: string): boolean {
+  try {
+    const host = new URL(url.trim()).hostname.toLowerCase();
+    return host === "ollama.com" || host === "www.ollama.com";
+  } catch {
+    return false;
+  }
+}
 
 /** True when an address carries `user:password@`. A value saved by an older
  *  version may; the backend keeps using it as saved (so existing setups don't
@@ -59,6 +79,19 @@ export default function OllamaProvider() {
 
   // The saved bearer token never reaches the webview — only "is one saved?".
   const hasSavedToken = () => settingsStore.keyStatus().ollama;
+  /** The address in the box (or the saved one) is Ollama Cloud. */
+  const isCloud = () =>
+    isOllamaCloudUrl(ollamaBaseInput().trim() || settingsStore.settings().ollama_base_url);
+  /** Switch the address to Ollama Cloud and open the key field. Saving still
+   *  goes through the normal Save (an internet host asks for a native
+   *  confirmation there). */
+  function useOllamaCloud() {
+    setOllamaBaseInput(OLLAMA_CLOUD_URL);
+    setShowOllamaAdvanced(true);
+    setOllamaTest(null);
+    setOllamaModels([]);
+    setOllamaModelsError(null);
+  }
 
   /** Fetch the installed-model list from the user's Ollama server.
    *  Errors are non-fatal — the freeform input still works as a fallback.
@@ -191,7 +224,7 @@ export default function OllamaProvider() {
         <div class="flex gap-2">
           <input
             type="text"
-            placeholder="http://localhost:11434"
+            placeholder={isMobile() ? OLLAMA_CLOUD_URL : DEFAULT_BASE_URL}
             value={ollamaBaseInput()}
             onInput={(e) => setOllamaBaseInput(e.currentTarget.value)}
             onKeyDown={(e) => {
@@ -216,15 +249,40 @@ export default function OllamaProvider() {
             them (and add a token under Advanced if your proxy accepts one).
           </div>
         </Show>
-        <div class="flex items-center justify-between mt-1.5">
-          <a
-            href="https://ollama.com/download"
-            target="_blank"
-            rel="noopener"
-            class="text-xs text-accent hover:underline"
+        <div class="flex items-center justify-between gap-2 mt-1.5">
+          <Show
+            when={!isCloud()}
+            fallback={
+              <span class="text-xs text-text-muted">
+                Ollama Cloud — paste your API key below (create one in your ollama.com account).
+              </span>
+            }
           >
-            Install Ollama and run `ollama serve`
-          </a>
+            <Show
+              when={!isMobile()}
+              fallback={
+                <span class="text-xs text-text-muted">
+                  On a phone only Ollama Cloud (https) works.
+                </span>
+              }
+            >
+              <a
+                href="https://ollama.com/download"
+                target="_blank"
+                rel="noopener"
+                class="text-xs text-accent hover:underline"
+              >
+                Install Ollama and run `ollama serve`
+              </a>
+            </Show>
+            <button
+              onClick={useOllamaCloud}
+              class="text-xs text-accent hover:underline"
+              title="Point Corvux at Ollama Cloud (https://ollama.com); needs an Ollama API key"
+            >
+              Use Ollama Cloud instead
+            </button>
+          </Show>
         </div>
 
         <Show when={ollamaTest()}>
@@ -272,7 +330,7 @@ export default function OllamaProvider() {
             <div class="space-y-1.5">
               <input
                 type="text"
-                placeholder="llama3.2:3b"
+                placeholder={isCloud() ? "gpt-oss:120b" : "llama3.2:3b"}
                 value={ollamaModelInput()}
                 onInput={(e) => setOllamaModelInput(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -283,11 +341,22 @@ export default function OllamaProvider() {
               <Show
                 when={ollamaModelsError()}
                 fallback={
-                  <div class="text-xs text-text-muted">
-                    No installed models found. Pull one with{" "}
-                    <span class="font-mono">ollama pull llama3.2:3b</span>{" "}
-                    then click Refresh.
-                  </div>
+                  <Show
+                    when={!isCloud()}
+                    fallback={
+                      <div class="text-xs text-text-muted">
+                        Save your Ollama Cloud address and key, then click Refresh to
+                        load the cloud model list — or type a model name (without
+                        "-cloud", e.g. <span class="font-mono">gpt-oss:120b</span>).
+                      </div>
+                    }
+                  >
+                    <div class="text-xs text-text-muted">
+                      No installed models found. Pull one with{" "}
+                      <span class="font-mono">ollama pull llama3.2:3b</span>{" "}
+                      then click Refresh.
+                    </div>
+                  </Show>
                 }
               >
                 {(err) => (
@@ -347,21 +416,22 @@ export default function OllamaProvider() {
         </div>
       </div>
 
-      {/* Advanced — collapsed by default. Toggle is intentionally not
-          persisted — if the field has a value, expanding it on every
-          visit would be more noise than help; the saved value sticks
-          in settings regardless. */}
+      {/* API key — collapsed by default for a local server, always open for
+          Ollama Cloud (which needs one). Toggle is intentionally not
+          persisted; the saved value sticks in settings regardless. */}
       <div>
         <button
           onClick={() => setShowOllamaAdvanced(!showOllamaAdvanced())}
           class="text-xs text-text-secondary hover:text-text-primary transition-colors"
         >
-          {showOllamaAdvanced() ? "▾" : "▸"} Advanced (auth proxy)
+          {showOllamaAdvanced() || isCloud() ? "▾" : "▸"} API key (Ollama Cloud or auth proxy)
         </button>
-        <Show when={showOllamaAdvanced()}>
+        <Show when={showOllamaAdvanced() || isCloud()}>
           <div class="mt-2 space-y-1">
             <label class="text-text-muted text-xs block">
-              Bearer token — only needed if you front Ollama with an auth proxy.
+              {isCloud()
+                ? "Ollama Cloud API key — required. It is stored securely on this device."
+                : "API key — needed for Ollama Cloud or an auth proxy; a local Ollama needs none."}
             </label>
             <Show when={hasSavedToken()}>
               <div class="flex items-center gap-2 text-xs text-text-secondary">

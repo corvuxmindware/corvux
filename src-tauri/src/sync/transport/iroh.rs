@@ -35,10 +35,11 @@
 //!
 //! # Framing
 //!
-//! Re-uses [`super::frame::write_frame`] / [`read_frame`] verbatim. Iroh
+//! Re-uses [`super::frame::write_frame`] / [`FrameReader`] verbatim. Iroh
 //! `SendStream` / `RecvStream` implement `tokio::io::AsyncWrite` /
 //! `AsyncRead`, so the existing length-prefixed framing works without
-//! modification.
+//! modification. The `FrameReader` lives in the transport, so `recv` stays
+//! cancel-safe (see `super::Transport`).
 
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -50,8 +51,8 @@ use crate::sync::error::TransportError;
 use crate::sync::identity::{DeviceId, Identity};
 use crate::sync::protocol::{self, Message};
 
-use super::frame::{read_frame, write_frame, PROTOCOL_VERSION};
-use super::Transport;
+use super::frame::{write_frame, FrameReader, ProgressWrite, PROTOCOL_VERSION};
+use super::{Progress, SplitTransport, Transport, TransportRx, TransportTx};
 
 /// ALPN advertised on Iroh QUIC connections.
 ///
@@ -61,6 +62,14 @@ use super::Transport;
 /// finer-grained backwards-compatible upgrades inside an established
 /// session — use that path unless the wire grammar itself changes.
 pub const SYNC_ALPN: &[u8] = b"corvux/sync/1";
+
+/// Incoming bidirectional streams a peer may have open at once. The sync
+/// protocol uses one per connection; one spare covers a reconnect race.
+const MAX_INCOMING_BIDI_STREAMS: u32 = 2;
+
+/// Unread bytes a peer may have in flight across the whole connection.
+/// Above our one stream's 1.25 MB window, so it never throttles sync.
+const CONNECTION_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 
 /// Build an Iroh `SecretKey` seeded from our existing Ed25519 device key.
 ///
@@ -132,6 +141,9 @@ pub struct IrohTransport {
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
+    /// Holds a partly read frame across cancelled `recv` calls (cancel
+    /// safety — see `Transport`).
+    frames: FrameReader,
     peer_node_id: NodeId,
 }
 
@@ -163,6 +175,7 @@ impl IrohTransport {
             connection,
             send,
             recv,
+            frames: FrameReader::for_handshake(),
             peer_node_id,
         })
     }
@@ -189,6 +202,7 @@ impl IrohTransport {
             connection,
             send,
             recv,
+            frames: FrameReader::for_handshake(),
             peer_node_id,
         })
     }
@@ -197,31 +211,111 @@ impl IrohTransport {
 #[async_trait]
 impl Transport for IrohTransport {
     async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
-        let bytes = zeroize::Zeroizing::new(
-            protocol::encode(msg).map_err(|e| TransportError::Iroh(format!("encode: {e}")))?,
-        );
-        write_frame(&mut self.send, PROTOCOL_VERSION, &bytes).await
+        send_frame(&mut self.send, msg).await
     }
 
     async fn recv(&mut self) -> Result<Message, TransportError> {
-        let (ver, bytes) = read_frame(&mut self.recv).await?;
-        if ver != PROTOCOL_VERSION {
-            return Err(TransportError::UnsupportedProtocolVersion {
-                expected: PROTOCOL_VERSION,
-                found: ver,
-            });
-        }
-        protocol::decode(&bytes).map_err(|e| TransportError::Iroh(format!("decode: {e}")))
+        // Cancel-safe: the only await is the FrameReader's.
+        let (ver, bytes) = self.frames.read_frame(&mut self.recv).await?;
+        decode_frame(ver, &bytes)
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {
-        // FIN the send side cleanly so the peer's `recv()` returns EOF,
-        // not a reset. If the peer already hung up, ignore the error —
-        // we're in a teardown path either way.
-        self.send.shutdown().await.ok();
-        // Best-effort QUIC close. Code 0 = normal closure; reason is
-        // human-readable for debugging from packet captures.
-        self.connection.close(0u32.into(), b"corvux: shutting down");
+        close_stream(&mut self.send, &self.connection).await;
+        Ok(())
+    }
+}
+
+/// Exact-version check, then decode. Shared by the handshake and session
+/// receive paths so they can never disagree.
+fn decode_frame(ver: u16, bytes: &[u8]) -> Result<Message, TransportError> {
+    if ver != PROTOCOL_VERSION {
+        return Err(TransportError::UnsupportedProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            found: ver,
+        });
+    }
+    protocol::decode(bytes).map_err(|e| TransportError::Iroh(format!("decode: {e}")))
+}
+
+async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &Message,
+) -> Result<(), TransportError> {
+    let bytes = zeroize::Zeroizing::new(
+        protocol::encode(msg).map_err(|e| TransportError::Iroh(format!("encode: {e}")))?,
+    );
+    write_frame(w, PROTOCOL_VERSION, &bytes).await
+}
+
+/// FIN the send side cleanly so the peer's `recv()` returns EOF, not a
+/// reset, then close the QUIC connection. Best-effort: if the peer already
+/// hung up we're in a teardown path either way.
+async fn close_stream(send: &mut SendStream, connection: &Connection) {
+    send.shutdown().await.ok();
+    // Give the peer a moment to acknowledge our last frames (normally the
+    // `Bye`) before closing the connection — closing discards anything not
+    // yet acknowledged, and the peer would then see an error, not a Bye.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), send.stopped()).await;
+    // Code 0 = normal closure; reason is human-readable for packet captures.
+    connection.close(0u32.into(), b"corvux: shutting down");
+}
+
+/// Receive half of a split [`IrohTransport`] (owned by the session reader).
+pub struct IrohRx {
+    recv: RecvStream,
+    frames: FrameReader,
+    /// Keeps the QUIC connection referenced for as long as we read.
+    _connection: Connection,
+}
+
+/// Send half of a split [`IrohTransport`] (owned by the session writer).
+pub struct IrohTx {
+    send: ProgressWrite<SendStream>,
+    connection: Connection,
+}
+
+impl SplitTransport for IrohTransport {
+    type Rx = IrohRx;
+    type Tx = IrohTx;
+
+    fn split(self, rx_progress: Progress, tx_progress: Progress) -> (IrohRx, IrohTx) {
+        let mut frames = self.frames;
+        // The handshake succeeded (split is only called after it): accept
+        // full-size session frames from now on.
+        frames.lift_handshake_cap();
+        frames.set_progress(rx_progress);
+        (
+            IrohRx {
+                recv: self.recv,
+                frames,
+                _connection: self.connection.clone(),
+            },
+            IrohTx {
+                send: ProgressWrite::new(self.send, tx_progress),
+                connection: self.connection,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl TransportRx for IrohRx {
+    async fn recv(&mut self) -> Result<Message, TransportError> {
+        // Cancel-safe: the only await is the FrameReader's.
+        let (ver, bytes) = self.frames.read_frame(&mut self.recv).await?;
+        decode_frame(ver, &bytes)
+    }
+}
+
+#[async_trait]
+impl TransportTx for IrohTx {
+    async fn send(&mut self, msg: &Message) -> Result<(), TransportError> {
+        send_frame(&mut self.send, msg).await
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        close_stream(self.send.get_mut(), &self.connection).await;
         Ok(())
     }
 }
@@ -287,6 +381,16 @@ pub async fn build_endpoint(
     // detection stays bounded to the 30s idle timeout. Keepalive must be
     // strictly less than the idle timeout of BOTH peers to be effective, so
     // 10s < 30s holds symmetrically.
+    //
+    // Stream limits (memory bound, audit 2026-12-12): Corvux uses exactly
+    // ONE bidirectional stream per connection (the dialer opens it, the
+    // listener accepts it) and no unidirectional streams. noq's defaults
+    // let ANY dialer — paired or not, QUIC only proves key possession —
+    // open 100 bidi + 100 uni streams with a 1.25 MB window each and an
+    // unbounded connection window: ~250 MB of buffers per connection, a
+    // phone-OOM. We allow 2 bidi streams (one spare), no uni streams, and
+    // cap the whole connection at 4 MiB of unread data. Our one stream keeps
+    // its full default 1.25 MB window, so throughput is unchanged.
     let transport_config = iroh::endpoint::QuicTransportConfig::builder()
         .keep_alive_interval(std::time::Duration::from_secs(10))
         .max_idle_timeout(Some(
@@ -294,6 +398,9 @@ pub async fn build_endpoint(
                 .try_into()
                 .map_err(|e| TransportError::Iroh(format!("idle timeout: {e}")))?,
         ))
+        .max_concurrent_bidi_streams(iroh::endpoint::VarInt::from_u32(MAX_INCOMING_BIDI_STREAMS))
+        .max_concurrent_uni_streams(iroh::endpoint::VarInt::from_u32(0))
+        .receive_window(iroh::endpoint::VarInt::from_u32(CONNECTION_RECEIVE_WINDOW))
         .build();
     Endpoint::builder(iroh::endpoint::presets::N0)
         .secret_key(secret)
@@ -817,5 +924,214 @@ mod tests {
             result.is_err(),
             "claiming a device_id not backed by the authenticated NodeId must be rejected"
         );
+    }
+
+    /// Regression (2026-12-12 field report, iPhone <-> Windows on 0.2.8): the
+    /// same shape as `run_sync_loop`, over real QUIC. The receiver races
+    /// `recv()` against a fast timer in `select!` while large frames arrive in
+    /// many packets. Before the fix, a timer win mid-frame threw away the
+    /// half-read bytes and the next read failed with `frame exceeds max size`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recv_survives_select_cancellation_over_real_quic() {
+        use std::time::Duration;
+
+        use crate::sync::protocol::NotePath;
+
+        async fn endpoint() -> (Endpoint, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let id = Identity::load_or_create(dir.path()).unwrap();
+            let ep = build_endpoint(
+                &id,
+                RelayMode::Disabled,
+                iroh::address_lookup::MemoryLookup::new(),
+            )
+            .await
+            .unwrap();
+            (ep, dir)
+        }
+        let (dialer_ep, _d1) = endpoint().await;
+        let (host_ep, _d2) = endpoint().await;
+        let mut host_addr = host_ep.addr();
+        for _ in 0..600 {
+            if host_addr.ip_addrs().next().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host_addr = host_ep.addr();
+        }
+        assert!(
+            host_addr.ip_addrs().next().is_some(),
+            "host endpoint never advertised a direct address"
+        );
+
+        // 16 frames of ~256 KiB: each one spans hundreds of QUIC packets.
+        const FRAMES: usize = 16;
+        let body = |i: usize| vec![(i % 251) as u8; 256 * 1024 + i * 13];
+
+        let host = tokio::spawn({
+            let host_ep = host_ep.clone();
+            async move {
+                let conn = host_ep.accept().await.unwrap().await.unwrap();
+                IrohTransport::accept(conn).await.unwrap()
+            }
+        });
+        let dialer = IrohTransport::connect(&dialer_ep, host_addr).await.unwrap();
+        // Session phase (as after a handshake): split, which also lifts the
+        // handshake frame cap so 256 KiB frames are allowed.
+        let (_dialer_rx, mut dialer_tx) = dialer.split(Progress::new(), Progress::new());
+        let sender = tokio::spawn(async move {
+            for i in 0..FRAMES {
+                let msg = Message::SyncMessage {
+                    path: NotePath(format!("note-{i}.md")),
+                    bytes: body(i),
+                };
+                dialer_tx.send(&msg).await.unwrap();
+            }
+            dialer_tx
+        });
+
+        let host = tokio::time::timeout(Duration::from_secs(30), host)
+            .await
+            .expect("host never accepted the stream")
+            .unwrap();
+        let rx_progress = Progress::new();
+        let (mut host, mut host_tx) = host.split(rx_progress.clone(), Progress::new());
+        let mut timer = tokio::time::interval(Duration::from_millis(1));
+        timer.tick().await; // drop the immediate first tick: count only real interruptions
+        let mut received = 0usize;
+        let mut cancelled = 0u32;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while received < FRAMES {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "only {received} of {FRAMES} frames arrived in time"
+            );
+            tokio::select! {
+                msg = host.recv() => {
+                    match msg.expect("a cancelled recv must not corrupt the stream") {
+                        Message::SyncMessage { path, bytes } => {
+                            assert_eq!(path.0, format!("note-{received}.md"));
+                            assert!(bytes == body(received), "frame {received} payload corrupted");
+                        }
+                        other => panic!("unexpected message: {other:?}"),
+                    }
+                    received += 1;
+                }
+                _ = timer.tick() => {
+                    // Only a cancel that lands mid-frame tests anything: one
+                    // between frames was harmless even for the old reader.
+                    if host.frames.is_mid_frame() {
+                        cancelled += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[recv cancel-safety] {FRAMES} frames intact; timer cancelled recv mid-frame {cancelled} times"
+        );
+        assert!(
+            cancelled > 0,
+            "the timer never cancelled a recv mid-frame, so this run proved nothing"
+        );
+        assert!(
+            rx_progress.idle_for() < Duration::from_secs(5),
+            "receiving must touch the progress clock"
+        );
+        let mut dialer_tx = sender.await.unwrap();
+        dialer_tx.close().await.ok();
+        host_tx.close().await.ok();
+    }
+
+    async fn loopback_pair() -> (Endpoint, Endpoint, NodeAddr, [tempfile::TempDir; 2]) {
+        use std::time::Duration;
+        async fn endpoint() -> (Endpoint, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let id = Identity::load_or_create(dir.path()).unwrap();
+            let ep = build_endpoint(
+                &id,
+                RelayMode::Disabled,
+                iroh::address_lookup::MemoryLookup::new(),
+            )
+            .await
+            .unwrap();
+            (ep, dir)
+        }
+        let (dialer_ep, d1) = endpoint().await;
+        let (host_ep, d2) = endpoint().await;
+        let mut host_addr = host_ep.addr();
+        for _ in 0..600 {
+            if host_addr.ip_addrs().next().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host_addr = host_ep.addr();
+        }
+        assert!(host_addr.ip_addrs().next().is_some());
+        (dialer_ep, host_ep, host_addr, [d1, d2])
+    }
+
+    /// A3 (audit 2026-12-12): before the handshake has succeeded, a dialer —
+    /// who has proved nothing but key possession — cannot make us accept a
+    /// frame above `HANDSHAKE_MAX_FRAME_BYTES`, so it cannot make us allocate
+    /// session-sized buffers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshake_phase_rejects_session_sized_frames() {
+        use std::time::Duration;
+
+        use crate::sync::protocol::NotePath;
+        use crate::sync::transport::frame::HANDSHAKE_MAX_FRAME_BYTES;
+
+        let (dialer_ep, host_ep, host_addr, _dirs) = loopback_pair().await;
+        let host = tokio::spawn({
+            let host_ep = host_ep.clone();
+            async move {
+                let conn = host_ep.accept().await.unwrap().await.unwrap();
+                let mut t = IrohTransport::accept(conn).await.unwrap();
+                t.recv().await
+            }
+        });
+        let mut dialer = IrohTransport::connect(&dialer_ep, host_addr).await.unwrap();
+        dialer
+            .send(&Message::SyncMessage {
+                path: NotePath("big.md".into()),
+                bytes: vec![7; HANDSHAKE_MAX_FRAME_BYTES as usize + 1],
+            })
+            .await
+            .ok();
+        let got = tokio::time::timeout(Duration::from_secs(30), host)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(got, Err(TransportError::FrameTooLarge(_))),
+            "got {got:?}"
+        );
+    }
+
+    /// Memory bound (audit 2026-12-12): a peer cannot open unidirectional
+    /// streams at all (the protocol uses none), so it cannot park unread
+    /// buffers on them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_cannot_open_unidirectional_streams() {
+        use std::time::Duration;
+
+        let (dialer_ep, host_ep, host_addr, _dirs) = loopback_pair().await;
+        let _host = tokio::spawn({
+            let host_ep = host_ep.clone();
+            async move {
+                let conn = host_ep.accept().await.unwrap().await.unwrap();
+                // Hold the connection open; never accept anything.
+                conn.closed().await;
+            }
+        });
+        let conn = dialer_ep.connect(host_addr, SYNC_ALPN).await.unwrap();
+        let opened = tokio::time::timeout(Duration::from_secs(2), conn.open_uni()).await;
+        assert!(
+            opened.is_err(),
+            "opening a uni stream must wait for credit that never comes"
+        );
+        // Control: the one bidi stream the protocol needs is still allowed.
+        let bi = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await;
+        assert!(matches!(bi, Ok(Ok(_))), "the sync stream must still open");
     }
 }
